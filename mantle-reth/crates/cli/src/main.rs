@@ -1,6 +1,5 @@
 #![allow(missing_docs, rustdoc::missing_crate_level_docs)]
 
-use clap::Parser;
 use eyre::ErrReport;
 use mantle_reth_cli::{
     MantleArgs, MantleChainSpecParser, MantleConfigs, MantleNode,
@@ -34,7 +33,10 @@ fn main() {
         }
     }
 
-    if let Err(err) = reth_optimism_cli::Cli::<MantleChainSpecParser, MantleArgs>::parse().run(
+    // op-reth's own entrypoint: defaults state masking to 0 and rejects a nonzero value and the
+    // other arguments op-reth does not support.
+    let cli = reth_optimism_cli::Cli::<MantleChainSpecParser, MantleArgs>::parse_with_denied_args();
+    if let Err(err) = cli.run(
         async move |builder, args| {
             info!(target: "reth::cli", "Launching Mantle node");
             let mut node = MantleNode::new(args.rollup.clone());

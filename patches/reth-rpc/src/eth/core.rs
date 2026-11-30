@@ -727,6 +727,94 @@ mod tests {
         assert_eq!(transaction.inner.signer(), sender);
     }
 
+    #[tokio::test]
+    async fn test_eth_api_settings() {
+        use reth_rpc_eth_api::{
+            helpers::{Call, EthState, EthTransactions, LoadPendingBlock},
+            EthApiTypes,
+        };
+        use reth_rpc_eth_types::{builder::config::PendingBlockKind, EthApiSettings};
+        use std::time::Duration;
+
+        fn settings(api: &impl EthApiTypes) -> &EthApiSettings {
+            api.eth_api_settings()
+        }
+
+        let default_api = build_test_eth_api(MockEthProvider::default());
+        assert_eq!(settings(&default_api), &EthApiSettings::default());
+
+        let expected = EthApiSettings {
+            proof_permits: 3,
+            max_batch_size: 5,
+            max_blocking_io_requests: 7,
+            cache_computed_bals: true,
+            gas_cap: 123_456,
+            max_simulate_blocks: 7,
+            compute_state_root_for_eth_simulate: true,
+            eth_proof_window: 42,
+            pending_block_kind: PendingBlockKind::Empty,
+            send_raw_transaction_sync_timeout: Duration::from_secs(9),
+            evm_memory_limit: 1 << 20,
+            force_blob_sidecar_upcasting: true,
+        };
+        let api = EthApiBuilder::new(
+            MockEthProvider::default(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::mainnet(),
+        )
+        .eth_state_cache_config(reth_rpc_eth_types::EthStateCacheConfig {
+            cache_computed_bals: true,
+            ..Default::default()
+        })
+        .proof_permits(expected.proof_permits)
+        .max_batch_size(expected.max_batch_size)
+        .max_blocking_io_requests(expected.max_blocking_io_requests)
+        .gas_cap(expected.gas_cap.into())
+        .max_simulate_blocks(expected.max_simulate_blocks)
+        .compute_state_root_for_eth_simulate(expected.compute_state_root_for_eth_simulate)
+        .eth_proof_window(expected.eth_proof_window)
+        .pending_block_kind(expected.pending_block_kind)
+        .send_raw_transaction_sync_timeout(expected.send_raw_transaction_sync_timeout)
+        .evm_memory_limit(expected.evm_memory_limit)
+        .force_blob_sidecar_upcasting(expected.force_blob_sidecar_upcasting)
+        .build();
+
+        assert_eq!(settings(&api), &expected);
+        assert_eq!(
+            api.inner.blocking_io_request_semaphore().available_permits(),
+            expected.max_blocking_io_requests
+        );
+        assert_eq!(Call::call_gas_limit(&api), expected.gas_cap);
+        assert_eq!(Call::max_simulate_blocks(&api), expected.max_simulate_blocks);
+        assert_eq!(
+            Call::compute_state_root_for_eth_simulate(&api),
+            expected.compute_state_root_for_eth_simulate
+        );
+        assert_eq!(Call::evm_memory_limit(&api), expected.evm_memory_limit);
+        assert_eq!(EthState::max_proof_window(&api), expected.eth_proof_window);
+        assert_eq!(LoadPendingBlock::pending_block_kind(&api), expected.pending_block_kind);
+        assert_eq!(
+            EthTransactions::send_raw_transaction_sync_timeout(&api),
+            expected.send_raw_transaction_sync_timeout
+        );
+        assert_eq!(api.inner.gas_cap(), expected.gas_cap);
+        assert_eq!(api.inner.max_simulate_blocks(), expected.max_simulate_blocks);
+        assert_eq!(
+            api.inner.compute_state_root_for_eth_simulate(),
+            expected.compute_state_root_for_eth_simulate
+        );
+        assert_eq!(api.inner.eth_proof_window(), expected.eth_proof_window);
+        assert_eq!(api.inner.pending_block_kind(), expected.pending_block_kind);
+        assert_eq!(
+            api.inner.send_raw_transaction_sync_timeout(),
+            expected.send_raw_transaction_sync_timeout
+        );
+        assert_eq!(api.inner.evm_memory_limit(), expected.evm_memory_limit);
+        assert_eq!(api.inner.force_blob_sidecar_upcasting(), expected.force_blob_sidecar_upcasting);
+        assert!(std::ptr::eq(settings(&api), settings(&api.clone())));
+    }
+
     // Function to prepare the EthApi with mock data
     fn prepare_eth_api(
         newest_block: u64,
