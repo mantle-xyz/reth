@@ -1305,4 +1305,15 @@ mod tests {
         assert_eq!(err.message(), "execution reverted");
         assert_eq!(err.data().unwrap().get(), "\"0x\"");
     }
+
+    #[test]
+    fn pruned_state_and_proof_window_use_pruned_history_code() {
+        for err in [
+            EthApiError::ExceedsMaxProofWindow,
+            EthApiError::from(reth_errors::ProviderError::StateAtBlockPruned(7)),
+        ] {
+            let err: jsonrpsee_types::error::ErrorObject<'static> = err.into();
+            assert_eq!(err.code(), 4444);
+        }
+    }
 }
