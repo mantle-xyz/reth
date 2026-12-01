@@ -13,7 +13,7 @@
 #   alloy-evm      → crates.io 0.39.0 (upstream, no Mantle patches; see mantle-v2#359)
 #   alloy base     → crates.io 2.4.2
 #
-# revm and revm-inspectors are pinned by tag; mantle-v2 by rev until its sync is tagged.
+# revm, revm-inspectors and mantle-v2 are pinned by tag.
 
 [workspace.package]
 edition = "2024"
@@ -301,22 +301,20 @@ revm-inspectors = { git = "https://github.com/mantle-xyz/revm-inspectors", tag =
 alloy-evm = { version = "0.39.0", default-features = false }
 
 # ==================== ALLOY-OP-EVM / ALLOY-OP-HARDFORKS (Mantle: mantle-xyz/mantle-v2) ====================
-# TODO: Switch to tag once mantle-v2 Rust crates are tagged
-alloy-op-evm = { git = "https://github.com/mantle-xyz/mantle-v2", rev = "725973cd003531f919a3419a4c4a16deea67aafa", default-features = false }
-alloy-op-hardforks = { git = "https://github.com/mantle-xyz/mantle-v2", rev = "725973cd003531f919a3419a4c4a16deea67aafa", default-features = false }
+alloy-op-evm = { git = "https://github.com/mantle-xyz/mantle-v2", tag = "kona-client/v1.9.0-mantle.1", default-features = false }
+alloy-op-hardforks = { git = "https://github.com/mantle-xyz/mantle-v2", tag = "kona-client/v1.9.0-mantle.1", default-features = false }
 
 # ==================== OP-REVM (Mantle fork: mantle-xyz/revm, same repo as revm) ====================
-op-revm = { git = "https://github.com/mantle-xyz/mantle-v2", rev = "725973cd003531f919a3419a4c4a16deea67aafa", default-features = false }
+op-revm = { git = "https://github.com/mantle-xyz/mantle-v2", tag = "kona-client/v1.9.0-mantle.1", default-features = false }
 
 # ==================== OP-ALLOY (Mantle: mantle-xyz/mantle-v2) ====================
-# TODO: Switch to tag once mantle-v2 Rust crates are tagged
-op-alloy = { git = "https://github.com/mantle-xyz/mantle-v2", rev = "725973cd003531f919a3419a4c4a16deea67aafa", default-features = false }
-op-alloy-consensus = { git = "https://github.com/mantle-xyz/mantle-v2", rev = "725973cd003531f919a3419a4c4a16deea67aafa", default-features = false }
-op-alloy-network = { git = "https://github.com/mantle-xyz/mantle-v2", rev = "725973cd003531f919a3419a4c4a16deea67aafa", default-features = false }
-op-alloy-provider = { git = "https://github.com/mantle-xyz/mantle-v2", rev = "725973cd003531f919a3419a4c4a16deea67aafa", default-features = false }
-op-alloy-rpc-types = { git = "https://github.com/mantle-xyz/mantle-v2", rev = "725973cd003531f919a3419a4c4a16deea67aafa", default-features = false }
-op-alloy-rpc-types-engine = { git = "https://github.com/mantle-xyz/mantle-v2", rev = "725973cd003531f919a3419a4c4a16deea67aafa", default-features = false }
-op-alloy-rpc-jsonrpsee = { git = "https://github.com/mantle-xyz/mantle-v2", rev = "725973cd003531f919a3419a4c4a16deea67aafa", default-features = false }
+op-alloy = { git = "https://github.com/mantle-xyz/mantle-v2", tag = "kona-client/v1.9.0-mantle.1", default-features = false }
+op-alloy-consensus = { git = "https://github.com/mantle-xyz/mantle-v2", tag = "kona-client/v1.9.0-mantle.1", default-features = false }
+op-alloy-network = { git = "https://github.com/mantle-xyz/mantle-v2", tag = "kona-client/v1.9.0-mantle.1", default-features = false }
+op-alloy-provider = { git = "https://github.com/mantle-xyz/mantle-v2", tag = "kona-client/v1.9.0-mantle.1", default-features = false }
+op-alloy-rpc-types = { git = "https://github.com/mantle-xyz/mantle-v2", tag = "kona-client/v1.9.0-mantle.1", default-features = false }
+op-alloy-rpc-types-engine = { git = "https://github.com/mantle-xyz/mantle-v2", tag = "kona-client/v1.9.0-mantle.1", default-features = false }
+op-alloy-rpc-jsonrpsee = { git = "https://github.com/mantle-xyz/mantle-v2", tag = "kona-client/v1.9.0-mantle.1", default-features = false }
 op-alloy-flz = { version = "0.13.1", default-features = false }
 
 # ==================== ALLOY ====================
@@ -544,13 +542,13 @@ alloy-evm = { path = "patches/alloy-evm" }
 revm-inspectors = { git = "https://github.com/mantle-xyz/revm-inspectors", tag = "v0.43.0-mantle.2" }
 # op-revm moved out of mantle-xyz/revm into the mantle-v2 workspace when upstream
 # bluealloy dropped crates/op-revm after revm v107.
-op-revm = { git = "https://github.com/mantle-xyz/mantle-v2", rev = "725973cd003531f919a3419a4c4a16deea67aafa" }
+op-revm = { git = "https://github.com/mantle-xyz/mantle-v2", tag = "kona-client/v1.9.0-mantle.1" }
 # alloy-op-evm / alloy-op-hardforks: mantle-xyz/mantle-v2 (Mantle version)
-alloy-op-evm = { git = "https://github.com/mantle-xyz/mantle-v2", rev = "725973cd003531f919a3419a4c4a16deea67aafa" }
-alloy-op-hardforks = { git = "https://github.com/mantle-xyz/mantle-v2", rev = "725973cd003531f919a3419a4c4a16deea67aafa" }
+alloy-op-evm = { git = "https://github.com/mantle-xyz/mantle-v2", tag = "kona-client/v1.9.0-mantle.1" }
+alloy-op-hardforks = { git = "https://github.com/mantle-xyz/mantle-v2", tag = "kona-client/v1.9.0-mantle.1" }
 # op-alloy: mantle-xyz/mantle-v2 (Mantle version)
-op-alloy-consensus = { git = "https://github.com/mantle-xyz/mantle-v2", rev = "725973cd003531f919a3419a4c4a16deea67aafa" }
-op-alloy-network = { git = "https://github.com/mantle-xyz/mantle-v2", rev = "725973cd003531f919a3419a4c4a16deea67aafa" }
-op-alloy-rpc-types = { git = "https://github.com/mantle-xyz/mantle-v2", rev = "725973cd003531f919a3419a4c4a16deea67aafa" }
-op-alloy-rpc-types-engine = { git = "https://github.com/mantle-xyz/mantle-v2", rev = "725973cd003531f919a3419a4c4a16deea67aafa" }
-op-alloy-rpc-jsonrpsee = { git = "https://github.com/mantle-xyz/mantle-v2", rev = "725973cd003531f919a3419a4c4a16deea67aafa" }
+op-alloy-consensus = { git = "https://github.com/mantle-xyz/mantle-v2", tag = "kona-client/v1.9.0-mantle.1" }
+op-alloy-network = { git = "https://github.com/mantle-xyz/mantle-v2", tag = "kona-client/v1.9.0-mantle.1" }
+op-alloy-rpc-types = { git = "https://github.com/mantle-xyz/mantle-v2", tag = "kona-client/v1.9.0-mantle.1" }
+op-alloy-rpc-types-engine = { git = "https://github.com/mantle-xyz/mantle-v2", tag = "kona-client/v1.9.0-mantle.1" }
+op-alloy-rpc-jsonrpsee = { git = "https://github.com/mantle-xyz/mantle-v2", tag = "kona-client/v1.9.0-mantle.1" }
