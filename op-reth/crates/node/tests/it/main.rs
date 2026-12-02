@@ -4,9 +4,11 @@ mod crash_backtrace;
 
 mod builder;
 
+mod conditional_tx;
+
 mod custom_pool;
 
-mod priority;
+mod pool_limits;
 
 mod rpc;
 
@@ -15,6 +17,10 @@ mod custom_genesis;
 mod debug_trace_post_exec;
 
 mod invalid_post_exec;
+
+mod lagoon;
+
+mod rpc_replay_settlement;
 
 mod estimate_gas_7825;
 
