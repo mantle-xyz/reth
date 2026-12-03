@@ -29,12 +29,14 @@ use op_revm::OpSpecId;
 use rayon::prelude::*;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_evm::{ConfigureEvm, EvmEnv};
+use reth_optimism_chainspec::OpChainSpec;
 use reth_optimism_evm::{OpEvmConfig, OpNextBlockEnvAttributes};
 use reth_optimism_forks::OpHardforks;
 use reth_optimism_primitives::OpBlock;
 use reth_primitives_traits::RecoveredBlock;
 use reth_provider::{BlockReaderIdExt, StateProviderBox, StateProviderFactory};
 use reth_revm::{State, database::StateProviderDatabase};
+use reth_storage_api::{EvmStateProviderAdapter, StateProvider as _};
 use revm_database::states::bundle_state::BundleRetention;
 use tokio::sync::{Mutex, broadcast::Sender, mpsc::UnboundedReceiver, oneshot};
 use tracing::{debug, error, info, instrument, warn};
@@ -52,7 +54,7 @@ use crate::{
     },
 };
 
-type PendingExecutionDb = State<StateProviderDatabase<StateProviderBox>>;
+type PendingExecutionDb = State<StateProviderDatabase<EvmStateProviderAdapter<StateProviderBox>>>;
 
 #[derive(Debug)]
 struct LivePendingState {
@@ -151,7 +153,7 @@ pub struct StateProcessor<Client> {
 impl<Client> StateProcessor<Client>
 where
     Client: StateProviderFactory
-        + ChainSpecProvider<ChainSpec: EthChainSpec<Header = Header> + OpHardforks>
+        + ChainSpecProvider<ChainSpec = OpChainSpec>
         + BlockReaderIdExt<Header = Header>
         + Clone
         + 'static,
@@ -1316,7 +1318,8 @@ where
             .client
             .state_by_block_number_or_tag(BlockNumberOrTag::Number(canonical_block))
             .map_err(|e| ProviderError::StateProvider(e.to_string()))?;
-        let state_provider_db = StateProviderDatabase::new(state_provider);
+        let state_provider_db =
+            StateProviderDatabase::new(state_provider.into_evm_state_provider());
         let mut pending_blocks_builder = PendingBlocksBuilder::new();
 
         let mut db = State::builder().with_database(state_provider_db).with_bundle_update().build();
@@ -1482,16 +1485,13 @@ impl ReportedBaseFeeMismatches {
 /// The EVM environment for the block `base` opens, on `parent`. The basefee is
 /// the producer's: it is what the sealed header carries, and deriving it from
 /// a parent the overlay assembled would follow any gap in that parent.
-fn next_block_evm_env<ChainSpec>(
-    evm_config: &OpEvmConfig<ChainSpec>,
+fn next_block_evm_env(
+    evm_config: &OpEvmConfig,
     parent: &Header,
     base: &OpFlashblockPayloadBase,
     payload_id: PayloadId,
     reported: &ReportedBaseFeeMismatches,
-) -> Result<EvmEnv<OpSpecId>>
-where
-    ChainSpec: EthChainSpec<Header = Header> + OpHardforks + 'static,
-{
+) -> Result<EvmEnv<OpSpecId>> {
     let mut evm_env = evm_config
         .next_evm_env(parent, &OpNextBlockEnvAttributes::from(base.clone()))
         .map_err(|e| ExecutionError::EvmEnv(e.to_string()))?;

@@ -25,8 +25,7 @@ use reth_node_builder::{
 };
 use reth_optimism_exex::OpProofsExEx;
 use reth_optimism_node::args::RollupArgs;
-use reth_optimism_payload_builder::OpPayloadBuilderAttributes;
-use reth_optimism_primitives::{OpPrimitives, OpTransactionSigned};
+use reth_optimism_primitives::OpPrimitives;
 use reth_optimism_rpc::{
     debug::{DebugApiExt, DebugApiOverrideServer},
     eth::proofs::{EthApiExt, EthApiOverrideServer},
@@ -82,15 +81,7 @@ macro_rules! install_proofs_history {
                     "Installing proofs-history RPC overrides (eth_getProof, debug_*)"
                 );
                 let api_ext = EthApiExt::new(ctx.registry.eth_api().clone(), storage.clone());
-                // `Attrs` is a phantom parameter on `DebugApiExt` — nothing in `new()` pins it, so
-                // in a generic context it has to be named explicitly for `into_rpc()` to resolve.
-                let debug_ext: DebugApiExt<
-                    _,
-                    _,
-                    _,
-                    _,
-                    OpPayloadBuilderAttributes<OpTransactionSigned>,
-                > = DebugApiExt::new(
+                let debug_ext = DebugApiExt::new(
                     ctx.node().provider().clone(),
                     ctx.registry.eth_api().clone(),
                     storage,
@@ -127,18 +118,18 @@ pub fn with_proofs_history<T, CB, AO, S>(
 ) -> NodeBuilderWithComponents<T, CB, AO>
 where
     T: FullNodeTypes<
-            Types: NodeTypes<Primitives = OpPrimitives, ChainSpec: reth_optimism_forks::OpHardforks>,
+        Types: NodeTypes<
+            Primitives = OpPrimitives,
+            ChainSpec = reth_optimism_chainspec::OpChainSpec,
         >,
+    >,
     T::Provider: reth_optimism_trie::CanonicalInMemoryStateProvider,
     CB: NodeComponentsBuilder<T>,
     <CB::Components as reth_node_builder::components::NodeComponents<T>>::Evm:
-        reth_optimism_evm::ConfigurePostExecEvm<Primitives = OpPrimitives>,
-    <<CB::Components as reth_node_builder::components::NodeComponents<T>>::Evm as reth_evm::ConfigureEvm>::NextBlockEnvCtx:
-        reth_node_api::BuildNextEnv<
-            OpPayloadBuilderAttributes<OpTransactionSigned>,
-            alloy_consensus::Header,
-            <T::Types as NodeTypes>::ChainSpec,
-        >,
+        reth_optimism_evm::ConfigurePostExecEvm<
+                Primitives = OpPrimitives,
+                NextBlockEnvCtx = reth_optimism_evm::OpNextBlockEnvAttributes,
+            >,
     AO: RethRpcAddOns<
             NodeAdapter<T, CB::Components>,
             EthApi: FullEthApi<NetworkTypes = op_alloy_network::Optimism>
@@ -147,9 +138,8 @@ where
     <AO::EthApi as reth_rpc_eth_api::EthApiTypes>::Error: reth_rpc_eth_api::FromEthApiError,
     <AO::EthApi as reth_rpc_eth_api::RpcNodeCore>::Primitives:
         reth_primitives_traits::NodePrimitives<BlockHeader = alloy_consensus::Header>,
-    <AO::EthApi as reth_rpc_eth_api::RpcNodeCore>::Provider:
-        reth_chainspec::ChainSpecProvider<ChainSpec: reth_optimism_forks::OpHardforks>
-            + reth_provider::BlockReaderIdExt,
+    <AO::EthApi as reth_rpc_eth_api::RpcNodeCore>::Provider: reth_chainspec::ChainSpecProvider<ChainSpec: reth_optimism_forks::OpHardforks>
+        + reth_provider::BlockReaderIdExt,
     ErrorObject<'static>: From<<AO::EthApi as reth_rpc_eth_api::EthApiTypes>::Error>,
     S: OpProofsStore + DatabaseMetrics + Send + Sync + 'static,
 {
@@ -181,18 +171,18 @@ pub fn with_proofs_history_launch_ctx<T, CB, AO, S>(
 ) -> WithLaunchContext<NodeBuilderWithComponents<T, CB, AO>>
 where
     T: FullNodeTypes<
-            Types: NodeTypes<Primitives = OpPrimitives, ChainSpec: reth_optimism_forks::OpHardforks>,
+        Types: NodeTypes<
+            Primitives = OpPrimitives,
+            ChainSpec = reth_optimism_chainspec::OpChainSpec,
         >,
+    >,
     T::Provider: reth_optimism_trie::CanonicalInMemoryStateProvider,
     CB: NodeComponentsBuilder<T>,
     <CB::Components as reth_node_builder::components::NodeComponents<T>>::Evm:
-        reth_optimism_evm::ConfigurePostExecEvm<Primitives = OpPrimitives>,
-    <<CB::Components as reth_node_builder::components::NodeComponents<T>>::Evm as reth_evm::ConfigureEvm>::NextBlockEnvCtx:
-        reth_node_api::BuildNextEnv<
-            OpPayloadBuilderAttributes<OpTransactionSigned>,
-            alloy_consensus::Header,
-            <T::Types as NodeTypes>::ChainSpec,
-        >,
+        reth_optimism_evm::ConfigurePostExecEvm<
+                Primitives = OpPrimitives,
+                NextBlockEnvCtx = reth_optimism_evm::OpNextBlockEnvAttributes,
+            >,
     AO: RethRpcAddOns<
             NodeAdapter<T, CB::Components>,
             EthApi: FullEthApi<NetworkTypes = op_alloy_network::Optimism>
@@ -201,9 +191,8 @@ where
     <AO::EthApi as reth_rpc_eth_api::EthApiTypes>::Error: reth_rpc_eth_api::FromEthApiError,
     <AO::EthApi as reth_rpc_eth_api::RpcNodeCore>::Primitives:
         reth_primitives_traits::NodePrimitives<BlockHeader = alloy_consensus::Header>,
-    <AO::EthApi as reth_rpc_eth_api::RpcNodeCore>::Provider:
-        reth_chainspec::ChainSpecProvider<ChainSpec: reth_optimism_forks::OpHardforks>
-            + reth_provider::BlockReaderIdExt,
+    <AO::EthApi as reth_rpc_eth_api::RpcNodeCore>::Provider: reth_chainspec::ChainSpecProvider<ChainSpec: reth_optimism_forks::OpHardforks>
+        + reth_provider::BlockReaderIdExt,
     ErrorObject<'static>: From<<AO::EthApi as reth_rpc_eth_api::EthApiTypes>::Error>,
     S: OpProofsStore + DatabaseMetrics + Send + Sync + 'static,
 {

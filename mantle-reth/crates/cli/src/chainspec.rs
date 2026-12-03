@@ -1,42 +1,16 @@
-use mantle_reth_chainspec::{MANTLE_HOODI, MANTLE_MAINNET, MANTLE_SEPOLIA, from_mantle_genesis};
-use reth_cli::chainspec::{ChainSpecParser, parse_genesis};
-use reth_optimism_chainspec::OpChainSpec;
-use std::sync::Arc;
+//! Mantle chain specification parser.
+//!
+//! op-reth v2.11.0's CLI no longer takes a chain spec parser parameter, so the Mantle chains are
+//! parsed by op-reth's own [`OpChainSpecParser`]; this name stays for existing callers.
 
-// `mantle` is the canonical mainnet name and stays first so it remains the default.
-// `mantle-mainnet` is a backwards-compatible alias for the pre-elysium chain name.
-const MANTLE_SUPPORTED_CHAINS: &[&str] =
-    &["mantle", "mantle-mainnet", "mantle-sepolia", "mantle-hoodi"];
-
-/// Mantle chain specification parser.
-///
-/// Supports `--chain mantle` (alias `mantle-mainnet`), `--chain mantle-sepolia`,
-/// `--chain mantle-hoodi`, and JSON genesis files.
-#[derive(Debug, Clone, Default)]
-#[non_exhaustive]
-pub struct MantleChainSpecParser;
-
-impl ChainSpecParser for MantleChainSpecParser {
-    type ChainSpec = OpChainSpec;
-
-    const SUPPORTED_CHAINS: &'static [&'static str] = MANTLE_SUPPORTED_CHAINS;
-
-    fn parse(s: &str) -> eyre::Result<Arc<Self::ChainSpec>> {
-        match s {
-            "mantle" | "mantle-mainnet" => Ok(MANTLE_MAINNET.clone()),
-            "mantle-sepolia" => Ok(MANTLE_SEPOLIA.clone()),
-            "mantle-hoodi" => Ok(MANTLE_HOODI.clone()),
-            _ => {
-                let genesis = parse_genesis(s)?;
-                Ok(Arc::new(from_mantle_genesis(genesis)))
-            }
-        }
-    }
-}
+/// Mantle chain specification parser: `--chain mantle` (alias `mantle-mainnet`),
+/// `--chain mantle-sepolia`, `--chain mantle-hoodi`, and JSON genesis files.
+pub use reth_optimism_cli::chainspec::OpChainSpecParser as MantleChainSpecParser;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reth_cli::chainspec::ChainSpecParser;
 
     #[test]
     fn parse_mantle_mainnet() {

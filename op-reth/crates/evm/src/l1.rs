@@ -370,7 +370,7 @@ mod tests {
             source_hash: B256::ZERO,
             from: Address::ZERO,
             to: Address::ZERO.into(),
-            mint: 0,
+            mint: U256::ZERO,
             value: U256::ZERO,
             gas_limit: 1_000_000,
             is_system_transaction: false,

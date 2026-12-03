@@ -29,13 +29,12 @@ use reth_node_builder::{
     BuilderContext, Node, NodeAdapter, NodeComponentsBuilder,
     components::{ComponentsBuilder, PoolBuilder, PoolBuilderConfigOverrides, TxPoolBuilder},
     node::{FullNodeTypes, NodeTypes},
-    rpc::BasicEngineValidatorBuilder,
 };
 use reth_optimism_chainspec::OpChainSpec;
 use reth_optimism_forks::OpHardforks;
 use reth_optimism_node::{
-    OpAddOns, OpConsensusBuilder, OpExecutorBuilder, OpFullNodeTypes, OpNetworkBuilder,
-    OpNodeTypes, args::RollupArgs, engine::OpEngineTypes, rpc::OpEthApiBuilder,
+    OpAddOns, OpConsensusBuilder, OpExecutorBuilder, OpNetworkBuilder, OpNodeTypes,
+    args::RollupArgs, engine::OpEngineTypes,
 };
 use reth_optimism_payload_builder::config::{OpBuilderConfig, OpDAConfig, OpGasLimitConfig};
 use reth_optimism_primitives::OpPrimitives;
@@ -50,8 +49,6 @@ use reth_transaction_pool::{
 use tracing::info;
 
 use std::sync::Arc;
-
-use reth_optimism_node::{OpEngineApiBuilder, OpEngineValidatorBuilder};
 
 /// Type alias for the Mantle transaction pool.
 ///
@@ -170,7 +167,7 @@ impl<T> MantlePoolBuilder<T> {
 
 impl<N, T, Evm> PoolBuilder<N, Evm> for MantlePoolBuilder<T>
 where
-    N: FullNodeTypes<Types: NodeTypes<ChainSpec: OpHardforks>>,
+    N: FullNodeTypes<Types: NodeTypes<ChainSpec: OpHardforks, Primitives = OpPrimitives>>,
     T: EthPoolTransaction<Consensus = TxTy<N::Types>> + OpPooledTx,
     Evm: ConfigureEvm<Primitives = PrimitivesTy<N::Types>> + Clone + 'static,
     // Admission converts the pool's consensus transaction into `OpTxEnvelope`
@@ -509,7 +506,7 @@ impl NodeTypes for MantleNode {
 
 impl<N> Node<N> for MantleNode
 where
-    N: FullNodeTypes<Types: OpFullNodeTypes + OpNodeTypes>,
+    N: FullNodeTypes<Types: OpNodeTypes>,
 {
     type ComponentsBuilder = ComponentsBuilder<
         N,
@@ -520,13 +517,8 @@ where
         OpConsensusBuilder,
     >;
 
-    type AddOns = OpAddOns<
-        NodeAdapter<N, <Self::ComponentsBuilder as NodeComponentsBuilder<N>>::Components>,
-        OpEthApiBuilder,
-        OpEngineValidatorBuilder,
-        OpEngineApiBuilder<OpEngineValidatorBuilder>,
-        BasicEngineValidatorBuilder<OpEngineValidatorBuilder>,
-    >;
+    type AddOns =
+        OpAddOns<NodeAdapter<N, <Self::ComponentsBuilder as NodeComponentsBuilder<N>>::Components>>;
 
     fn components_builder(&self) -> Self::ComponentsBuilder {
         self.components()
@@ -573,7 +565,7 @@ pub(crate) fn install_mantle_rpc_extensions<Node, EthApi>(
     flashblocks_cfg: Option<FlashblocksConfig>,
 ) -> eyre::Result<()>
 where
-    Node: FullNodeComponents<Types: NodeTypes<Primitives = OpPrimitives, ChainSpec: OpHardforks>>,
+    Node: FullNodeComponents<Types: NodeTypes<Primitives = OpPrimitives, ChainSpec = OpChainSpec>>,
     EthApi: reth_rpc_eth_api::helpers::FullEthApi<NetworkTypes = op_alloy_network::Optimism>
         + reth_rpc_eth_api::helpers::LoadPendingBlock,
     EthApi::Error: reth_rpc_eth_api::FromEthApiError,

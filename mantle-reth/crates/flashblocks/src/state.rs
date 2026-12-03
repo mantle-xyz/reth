@@ -12,8 +12,7 @@ use std::{
 use alloy_consensus::Header;
 use arc_swap::{ArcSwapOption, Guard};
 use mantle_reth_flashblocks_types::MantleFlashblockPayload;
-use reth_chainspec::{ChainSpecProvider, EthChainSpec};
-use reth_optimism_forks::OpHardforks;
+use reth_chainspec::ChainSpecProvider;
 use reth_optimism_primitives::OpBlock;
 use reth_primitives_traits::RecoveredBlock;
 use reth_provider::{BlockReaderIdExt, StateProviderFactory};
@@ -99,7 +98,7 @@ impl FlashblocksState {
     pub fn start<Client>(&self, client: Client)
     where
         Client: StateProviderFactory
-            + ChainSpecProvider<ChainSpec: EthChainSpec<Header = Header> + OpHardforks>
+            + ChainSpecProvider<ChainSpec = reth_optimism_chainspec::OpChainSpec>
             + BlockReaderIdExt<Header = Header>
             + Clone
             + 'static,

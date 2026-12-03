@@ -39,17 +39,19 @@ use reth_evm::execute::{
     BlockValidationError,
 };
 use reth_execution_types::{BlockExecutionOutput, BlockExecutionResult, ChangedAccount};
-use reth_optimism_evm::{ConfigurePostExecEvm, PostExecExecutorExt, PreRefundGasUsed};
+use reth_optimism_evm::{
+    ConfigurePostExecEvm, OpNextBlockEnvAttributes, PostExecExecutorExt, PreRefundGasUsed,
+};
 use reth_optimism_forks::OpHardforks;
 use reth_optimism_node::OpBuiltPayload;
 use reth_optimism_payload_builder::{
-    OpAttributes, OpPayloadPrimitives,
-    block_size::{BLOCK_SIZE_PACKING_TARGET, BlockSizeBudget, RawSizeAdmission},
+        block_size::{BLOCK_SIZE_PACKING_TARGET, BlockSizeBudget, RawSizeAdmission},
+    OpPayloadBuilderAttributes,
     builder::OpPayloadBuilderCtx,
     config::OpBuilderConfig,
     error::OpPayloadBuilderError,
 };
-use reth_optimism_primitives::OpTransaction;
+use reth_optimism_primitives::{OpBlock, OpPrimitives, OpTransaction, OpTransactionSigned};
 use reth_optimism_txpool::{
     OpPooledTx,
     estimated_da_size::DataAvailabilitySized,
@@ -59,13 +61,14 @@ use reth_payload_builder_primitives::PayloadBuilderError;
 use reth_payload_primitives::{BuildNextEnv, BuiltPayloadExecutedBlock};
 use reth_payload_util::{BestPayloadTransactions, PayloadTransactions};
 use reth_primitives_traits::{
-    Block as _, BlockBody as _, BlockTy, HeaderTy, SealedBlock, SignedTransaction, TxTy,
-    WithEncoded,
+    Block as _, BlockBody as _, SealedBlock, SignedTransaction, WithEncoded,
 };
 use reth_revm::{
-    State, cancelled::CancelOnDrop, context::Block as RevmBlockTrait,
+    State, context::Block as RevmBlockTrait,
     database::StateProviderDatabase, db::BundleState,
 };
+use reth_storage_api::StateProvider as _;
+use reth_tasks::CancelOnDrop;
 use reth_transaction_pool::{BestTransactions, PoolTransaction};
 use tokio::sync::broadcast;
 use tracing::{debug, error, warn};
@@ -113,16 +116,15 @@ use crate::{
 ///
 /// Returns the deltas in block order; applying them out of order would let an
 /// add-then-remove of the same rule resolve backwards.
-fn execute_sequencer_transactions_watching_whitelist<N, B>(
-    sequencer_txs: &[WithEncoded<TxTy<N>>],
+fn execute_sequencer_transactions_watching_whitelist<B>(
+    sequencer_txs: &[WithEncoded<OpTransactionSigned>],
     builder: &mut B,
     fifo: &PreconfTxSet,
     whitelist_contract: Option<Address>,
     block_size: BlockSizeBudget,
-) -> Result<(ExecutionInfo<N::SignedTx>, Vec<WhitelistDelta>), PayloadBuilderError>
+) -> Result<(ExecutionInfo<OpTransactionSigned>, Vec<WhitelistDelta>), PayloadBuilderError>
 where
-    N: OpPayloadPrimitives,
-    B: BlockBuilder<Primitives = N>,
+    B: BlockBuilder<Primitives = OpPrimitives>,
 {
     // Not `ExecutionInfo::default()`: that leaves the block-size budget
     // disabled, so every admission check downstream would silently pass.
@@ -375,7 +377,7 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
     }
 }
 
-/// Convert an `Arc<TxEnvelope>` to the pipeline's `N::SignedTx` and
+/// Convert an `Arc<TxEnvelope>` to the pipeline's `OpTransactionSigned` and
 /// recover its signer, then apply against the in-flight builder.
 ///
 /// Shared helper used both by the carryover preamble and the `fifo_rx`
@@ -384,16 +386,14 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
 /// `dispatch::apply_one_preconf`'s `apply_fn` callback signature
 /// (`FnMut(Arc<TxEnvelope>, TxHash, u64) -> ...`) stays free of the
 /// builder generic.
-fn convert_and_apply_preconf<N, B>(
+fn convert_and_apply_preconf<B>(
     builder: &mut B,
     tx: Arc<TxEnvelope>,
     hash: TxHash,
     height: u64,
-) -> Result<(PreconfReceipt, Recovered<N::SignedTx>, u64), ApplyError>
+) -> Result<(PreconfReceipt, Recovered<OpTransactionSigned>, u64), ApplyError>
 where
-    N: OpPayloadPrimitives,
-    N::SignedTx: TryFrom<TxEnvelope>,
-    B: BlockBuilder<Primitives = N>,
+    B: BlockBuilder<Primitives = OpPrimitives>,
     <B::Executor as reth_evm::execute::BlockExecutor>::Result: PreRefundGasUsed,
 {
     // Conversion / ec-recover failures are per-tx faults (a malformed
@@ -402,12 +402,12 @@ where
     // does not carry the fee cap that tripped it, and nothing downstream can
     // recover the sender, nonce or type once the executor has taken it.
     let envelope = (*tx).clone();
-    let signed: N::SignedTx = envelope.try_into().map_err(|_| {
+    let signed: OpTransactionSigned = envelope.try_into().map_err(|_| {
         ApplyError::Rejected(BuilderRejected::Other(
-            "TxEnvelope → N::SignedTx conversion failed".into(),
+            "TxEnvelope → OpTransactionSigned conversion failed".into(),
         ))
     })?;
-    let recovered: Recovered<N::SignedTx> = signed.try_into_recovered().map_err(|_| {
+    let recovered: Recovered<OpTransactionSigned> = signed.try_into_recovered().map_err(|_| {
         ApplyError::Rejected(BuilderRejected::Other("ec-recover failed for preconf tx".into()))
     })?;
     let facts = TxFacts {
@@ -704,9 +704,9 @@ fn with_uncompressed_cap(
 /// same `info` totals (unchanged in the single-task window between admission
 /// and apply), and only `Admit` dispatches. A gate here would be dead code.
 #[allow(clippy::too_many_arguments)]
-fn apply_preconf_with_da<N, B, ChainSpec>(
+fn apply_preconf_with_da<B, ChainSpec>(
     builder: &mut B,
-    info: &mut ExecutionInfo<N::SignedTx>,
+    info: &mut ExecutionInfo<OpTransactionSigned>,
     fifo: &PreconfTxSet,
     limits: BuildConstraints,
     l1_ctx: &mut L1FeeCtx<'_, ChainSpec>,
@@ -716,9 +716,7 @@ fn apply_preconf_with_da<N, B, ChainSpec>(
     height: u64,
 ) -> Result<PreconfReceipt, ApplyError>
 where
-    N: OpPayloadPrimitives,
-    N::SignedTx: TryFrom<TxEnvelope>,
-    B: BlockBuilder<Primitives = N>,
+    B: BlockBuilder<Primitives = OpPrimitives>,
     <B::Executor as reth_evm::execute::BlockExecutor>::Result: PreRefundGasUsed,
     ChainSpec: reth_optimism_forks::OpHardforks + reth_chainspec::EthChainSpec,
 {
@@ -741,7 +739,7 @@ where
     l1_ctx.l1_block_info.clear_tx_l1_cost();
 
     let (mut receipt, recovered, evm_gas_used) =
-        convert_and_apply_preconf::<N, _>(builder, tx, hash, height)?;
+        convert_and_apply_preconf(builder, tx, hash, height)?;
 
     receipt.block_timestamp = limits.timestamp;
     receipt.l1_fields =
@@ -971,23 +969,21 @@ impl<'a> ReplayParentCheck<'a> {
 /// The `info` cumulative reads happen *before* the `&mut info` apply closure
 /// is constructed (the values are `u64` copies), so there is no borrow clash.
 #[allow(clippy::too_many_arguments)]
-async fn admit_and_dispatch<N, B, ChainSpec>(
+async fn admit_and_dispatch<B, ChainSpec>(
     fifo: &PreconfTxSet,
     cfg: &PreconfConfig,
     journal: Option<&PreconfJournal>,
     hash: TxHash,
     loop_state: &mut dispatch::LoopState,
     builder: &mut B,
-    info: &mut ExecutionInfo<N::SignedTx>,
+    info: &mut ExecutionInfo<OpTransactionSigned>,
     limits: BuildConstraints,
     whitelist: &Whitelist,
     l1_ctx: &mut L1FeeCtx<'_, ChainSpec>,
     replay_parent: &ReplayParentCheck<'_>,
 ) -> Result<(), PayloadBuilderError>
 where
-    N: OpPayloadPrimitives,
-    N::SignedTx: TryFrom<TxEnvelope>,
-    B: BlockBuilder<Primitives = N>,
+    B: BlockBuilder<Primitives = OpPrimitives>,
     <B::Executor as reth_evm::execute::BlockExecutor>::Result: PreRefundGasUsed,
     ChainSpec: reth_optimism_forks::OpHardforks + reth_chainspec::EthChainSpec,
 {
@@ -1094,7 +1090,7 @@ where
     match admission {
         Admission::Admit => {
             let mut apply_fn = |tx, h, height| {
-                apply_preconf_with_da::<N, _, _>(
+                apply_preconf_with_da::<_, _>(
                     builder,
                     info,
                     fifo,
@@ -1297,24 +1293,22 @@ enum BestTxStep {
 /// but factored out so each call handles exactly one tx — lets the
 /// unified select! loop interleave best-tx application with preconf
 /// commitment application.
-async fn apply_one_best_tx<N, Builder>(
+async fn apply_one_best_tx<Builder>(
     best_txs: &mut impl PayloadTransactions<
-        Transaction: PoolTransaction<Consensus = N::SignedTx> + OpPooledTx,
+        Transaction: PoolTransaction<Consensus = OpTransactionSigned> + OpPooledTx,
     >,
     builder: &mut Builder,
-    info: &mut ExecutionInfo<N::SignedTx>,
+    info: &mut ExecutionInfo<OpTransactionSigned>,
     fifo: &PreconfTxSet,
     journal: Option<&PreconfJournal>,
     constraints: &BuildConstraints,
     pacer: &mut AdmissionPacer,
 ) -> Result<BestTxStep, PayloadBuilderError>
 where
-    N: OpPayloadPrimitives,
-    Builder: BlockBuilder<Primitives = N>,
+    Builder: BlockBuilder<Primitives = OpPrimitives>,
     <Builder::Executor as reth_evm::execute::BlockExecutor>::Result: PreRefundGasUsed,
     // For staging what executed into the fifo. Named so the compiler can find
     // the conversion, same as the pool builder does.
-    OpTxEnvelope: From<N::SignedTx>,
 {
     let Some(tx) = best_txs.next(()) else {
         return Ok(BestTxStep::Done);
@@ -1541,22 +1535,19 @@ where
 ///
 /// The block is a throwaway: nothing here touches the executor, so it can be
 /// called as often as a slice is published.
-fn seal_block_so_far<N, Evm, ChainSpec, Attrs, B>(
-    ctx: &OpPayloadBuilderCtx<Evm, ChainSpec, Attrs>,
+fn seal_block_so_far<Evm, B>(
+    ctx: &OpPayloadBuilderCtx<Evm>,
     builder: &mut B,
-    info: &ExecutionInfo<N::SignedTx>,
+    info: &ExecutionInfo<OpTransactionSigned>,
     state_provider: &dyn reth_storage_api::StateProvider,
     da_footprint_gas_scalar: Option<u16>,
-) -> Result<SealedBlock<BlockTy<N>>, PayloadBuilderError>
+) -> Result<SealedBlock<OpBlock>, PayloadBuilderError>
 where
-    N: OpPayloadPrimitives,
     Evm: ConfigurePostExecEvm<
-            Primitives = N,
-            NextBlockEnvCtx: BuildNextEnv<Attrs, HeaderTy<N>, ChainSpec>,
+            Primitives = OpPrimitives,
+            NextBlockEnvCtx = OpNextBlockEnvAttributes,
         >,
-    ChainSpec: reth_chainspec::EthChainSpec + reth_optimism_forks::OpHardforks,
-    Attrs: OpAttributes<Transaction = TxTy<N>>,
-    B: BlockBuilder<Primitives = N, Executor: alloy_evm::block::BlockExecutor>,
+    B: BlockBuilder<Primitives = OpPrimitives, Executor: alloy_evm::block::BlockExecutor>,
 {
     let next_env_ctx = Evm::NextBlockEnvCtx::build_next_env(
         ctx.attributes(),
@@ -1811,25 +1802,21 @@ impl SliceState {
     /// the block for a durability guarantee it never had (this is `flush`, not
     /// `sync_all`).
     #[allow(clippy::too_many_arguments)]
-    async fn journal_and_publish<N, Evm, ChainSpec, Attrs, B, P>(
+    async fn journal_and_publish<Evm, B, P>(
         &mut self,
-        ctx: &OpPayloadBuilderCtx<Evm, ChainSpec, Attrs>,
+        ctx: &OpPayloadBuilderCtx<Evm>,
         builder: &mut B,
-        info: &mut ExecutionInfo<N::SignedTx>,
+        info: &mut ExecutionInfo<OpTransactionSigned>,
         state_provider: &P,
         cancel: &JobCancel,
         journal: Option<&PreconfJournal>,
     ) where
-        N: OpPayloadPrimitives,
         Evm: ConfigurePostExecEvm<
-                Primitives = N,
-                NextBlockEnvCtx: BuildNextEnv<Attrs, HeaderTy<N>, ChainSpec>,
+                Primitives = OpPrimitives,
+                NextBlockEnvCtx = OpNextBlockEnvAttributes,
             >,
-        ChainSpec: reth_chainspec::EthChainSpec + reth_optimism_forks::OpHardforks,
-        Attrs: OpAttributes<Transaction = TxTy<N>>,
-        B: BlockBuilder<Primitives = N, Executor: alloy_evm::block::BlockExecutor>,
+        B: BlockBuilder<Primitives = OpPrimitives, Executor: alloy_evm::block::BlockExecutor>,
         P: reth_storage_api::StateProvider,
-        N::SignedTx: SignedTransaction,
     {
         // Before the publish below, always. See this function's docs.
         if let Some(journal) = journal {
@@ -1870,22 +1857,19 @@ impl SliceState {
     /// the slot its block. A subscriber that ends up short is told by the
     /// predecessor link (`prev_flashblock_id`, `prev_flashblock_hash`) and
     /// fills the gap from the canonical chain.
-    fn publish<N, Evm, ChainSpec, Attrs, B, P>(
+    fn publish<Evm, B, P>(
         &mut self,
-        ctx: &OpPayloadBuilderCtx<Evm, ChainSpec, Attrs>,
+        ctx: &OpPayloadBuilderCtx<Evm>,
         builder: &mut B,
-        info: &mut ExecutionInfo<N::SignedTx>,
+        info: &mut ExecutionInfo<OpTransactionSigned>,
         state_provider: &P,
         cancel: &JobCancel,
     ) where
-        N: OpPayloadPrimitives,
         Evm: ConfigurePostExecEvm<
-                Primitives = N,
-                NextBlockEnvCtx: BuildNextEnv<Attrs, HeaderTy<N>, ChainSpec>,
+                Primitives = OpPrimitives,
+                NextBlockEnvCtx = OpNextBlockEnvAttributes,
             >,
-        ChainSpec: reth_chainspec::EthChainSpec + reth_optimism_forks::OpHardforks,
-        Attrs: OpAttributes<Transaction = TxTy<N>>,
-        B: BlockBuilder<Primitives = N, Executor: alloy_evm::block::BlockExecutor>,
+        B: BlockBuilder<Primitives = OpPrimitives, Executor: alloy_evm::block::BlockExecutor>,
         P: reth_storage_api::StateProvider,
     {
         // Assembling means rooting every transaction in the block, which is not
@@ -2021,7 +2005,7 @@ impl SliceState {
 // Generic bounds are copied verbatim from upstream.
 impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
     /// Drive a single payload job to completion. Returns the final
-    /// [`OpBuiltPayload<N>`] on success; `cancel` cuts the build short
+    /// [`OpBuiltPayload`] on success; `cancel` cuts the build short
     /// and seals whatever has been applied so far.
     ///
     /// ## Execution stages
@@ -2071,34 +2055,23 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
     ///
     /// [`OpPayloadBuilderCtx`]: reth_optimism_payload_builder::builder::OpPayloadBuilderCtx
     #[allow(clippy::unused_async)]
-    pub async fn build_payload<N, Attrs>(
+    pub async fn build_payload(
         self,
-        args: BuildArguments<Attrs, OpBuiltPayload<N>>,
+        args: BuildArguments<OpPayloadBuilderAttributes, OpBuiltPayload>,
         cancel: JobCancel,
-    ) -> Result<OpBuiltPayload<N>, PayloadBuilderError>
+    ) -> Result<OpBuiltPayload, PayloadBuilderError>
     where
         Pool: reth_transaction_pool::TransactionPoolExt<
-                Transaction: reth_optimism_txpool::OpPooledTx<Consensus = N::SignedTx>,
+                Transaction: reth_optimism_txpool::OpPooledTx<Consensus = OpTransactionSigned>,
             >,
         Client: reth_storage_api::StateProviderFactory
             + reth_storage_api::BlockHashReader
             + reth_storage_api::BlockNumReader
-            + reth_chainspec::ChainSpecProvider<ChainSpec: reth_optimism_forks::OpHardforks>,
-        <Client as reth_chainspec::ChainSpecProvider>::ChainSpec:
-            reth_chainspec::EthChainSpec + reth_optimism_forks::OpHardforks,
-        N: OpPayloadPrimitives,
-        N::SignedTx:
-            From<alloy_primitives::Sealed<op_alloy_consensus::TxPostExec>> + TryFrom<TxEnvelope>,
-        OpTxEnvelope: From<N::SignedTx>,
+            + reth_chainspec::ChainSpecProvider<ChainSpec = reth_optimism_chainspec::OpChainSpec>,
         Evm: ConfigurePostExecEvm<
-                Primitives = N,
-                NextBlockEnvCtx: BuildNextEnv<
-                    Attrs,
-                    HeaderTy<N>,
-                    <Client as reth_chainspec::ChainSpecProvider>::ChainSpec,
-                >,
+                Primitives = OpPrimitives,
+                NextBlockEnvCtx = OpNextBlockEnvAttributes,
             >,
-        Attrs: OpAttributes<Transaction = TxTy<N>>,
     {
         // ── Destructure upstream BuildArguments ────────────────────────
         //
@@ -2141,7 +2114,7 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
         // across async `.await` points would break `Send`.
         let state_provider_for_finish = self.client.state_by_block_hash(parent_hash)?;
         let state_provider_for_db = self.client.state_by_block_hash(parent_hash)?;
-        let state_db = StateProviderDatabase::new(state_provider_for_db);
+        let state_db = StateProviderDatabase::new(state_provider_for_db.into_evm_state_provider());
         let mut db = State::builder().with_database(state_db).with_bundle_update().build();
 
         // Preload L1 block contract into the DB cache; otherwise the DA
@@ -2206,8 +2179,8 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
         //
         // Not `ctx.execute_sequencer_transactions` — see the replicated
         // function for why the per-transaction execution result is needed here.
-        let (mut info, whitelist_deltas) = execute_sequencer_transactions_watching_whitelist::<N, _>(
-            ctx.attributes().sequencer_transactions(),
+        let (mut info, whitelist_deltas) = execute_sequencer_transactions_watching_whitelist::<_>(
+            &ctx.attributes().transactions,
             &mut builder,
             &self.fifo,
             crate::whitelist::wants_whitelist(&self.cfg),
@@ -2237,7 +2210,7 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
         // build. `listsHash` at the parent says whether it has; if not, the
         // parent's lists are read here, for this build only. A derivation build
         // executes no preconf entries and skips this.
-        if !ctx.attributes().no_tx_pool() &&
+        if !ctx.attributes().no_tx_pool &&
             let Some(contract) = crate::whitelist::wants_whitelist(&self.cfg)
         {
             whitelist = crate::whitelist::whitelist_for_build(
@@ -2258,7 +2231,7 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
         // ── Stage 3: unified select! loop (see method rustdoc) ────────
 
         // Pool iterator — one-shot snapshot at build start.
-        let best_txs_iter_opt = (!ctx.attributes().no_tx_pool()).then(|| {
+        let best_txs_iter_opt = (!ctx.attributes().no_tx_pool).then(|| {
             let attrs = ctx.best_transaction_attributes(builder.evm_mut().block());
             BestPayloadTransactions::new(
                 self.pool.best_transactions_with_attributes(attrs).without_updates(),
@@ -2439,7 +2412,7 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
         // block also skips `note_sealed`, so the next build does not drop as
         // landed the entries this one left alone.
         let parent_is_ours = build_guard.parent_is_ours(parent_hash);
-        let allow_preconf = !ctx.attributes().no_tx_pool() &&
+        let allow_preconf = !ctx.attributes().no_tx_pool &&
             replay_ready(
                 &self.fifo,
                 &self.client,
@@ -2586,7 +2559,7 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
                 if cancel.is_abandoned() {
                     break;
                 }
-                admit_and_dispatch::<N, _, _>(
+                admit_and_dispatch(
                     &self.fifo,
                     &self.cfg,
                     self.journal.as_deref(),
@@ -2667,7 +2640,7 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
                 recv = fifo_rx.recv() => {
                     match recv {
                         Ok(hash) => {
-                            admit_and_dispatch::<N, _, _>(
+                            admit_and_dispatch(
                                 &self.fifo, &self.cfg, self.journal.as_deref(), hash,
                                 &mut loop_state,
                                 &mut builder, &mut info, constraints,
@@ -2693,7 +2666,7 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
                                 if cancel.is_abandoned() {
                                     break;
                                 }
-                                admit_and_dispatch::<N, _, _>(
+                                admit_and_dispatch(
                                     &self.fifo, &self.cfg, self.journal.as_deref(), hash,
                                 &mut loop_state,
                                     &mut builder, &mut info, constraints,
@@ -2719,7 +2692,7 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
                     && pool_pacer.has_headroom() =>
                 {
                     let iter = best_txs.active_mut().expect("guard verified Some");
-                    match apply_one_best_tx::<N, _>(
+                    match apply_one_best_tx::<_>(
                         iter,
                         &mut builder,
                         &mut info,
@@ -2771,7 +2744,7 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
         if ctx.sdm_production_enabled() {
             let block_number = builder.evm_mut().block().number().saturating_to();
             let entries = builder.executor_mut().take_post_exec_entries();
-            try_include_post_exec_tx::<N::SignedTx, _>(block_number, entries, |tx| {
+            try_include_post_exec_tx::<OpTransactionSigned, _>(block_number, entries, |tx| {
                 let recorded = tx.clone();
                 // Taken before `execute_transaction` consumes the transaction.
                 let tx_rlp_length = tx.length();
@@ -2897,7 +2870,7 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
         let execution_outcome =
             BlockExecutionOutput { state: db.take_bundle(), result: execution_result };
 
-        let executed: BuiltPayloadExecutedBlock<N> = BuiltPayloadExecutedBlock {
+        let executed: BuiltPayloadExecutedBlock<OpPrimitives> = BuiltPayloadExecutedBlock {
             recovered_block: Arc::new(block),
             execution_output: Arc::new(execution_outcome),
             hashed_state: Arc::new(hashed_state),
@@ -3849,10 +3822,10 @@ mod tests {
         use alloy_primitives::{Bytes, Signature, TxKind};
         use alloy_rpc_types_eth::erc4337::TransactionConditional;
         use reth_basic_payload_builder::PayloadConfig;
-        use reth_optimism_chainspec::{OpChainSpec, OpChainSpecBuilder};
+        use reth_optimism_chainspec::OpChainSpecBuilder;
         use reth_optimism_evm::OpEvmConfig;
         use reth_optimism_payload_builder::OpPayloadBuilderAttributes;
-        use reth_optimism_primitives::{OpPrimitives, OpTransactionSigned};
+        use reth_optimism_primitives::OpTransactionSigned;
         use reth_optimism_txpool::{OpPooledTransaction, conditional::MaybeConditionalTransaction};
         use reth_payload_util::PayloadTransactionsFixed;
         use reth_primitives_traits::{InMemorySize, SealedHeader};
@@ -4011,11 +3984,7 @@ mod tests {
             }
         }
 
-        type TestCtx = OpPayloadBuilderCtx<
-            OpEvmConfig<OpChainSpec, OpPrimitives>,
-            OpChainSpec,
-            OpPayloadBuilderAttributes<OpTransactionSigned>,
-        >;
+        type TestCtx = OpPayloadBuilderCtx<OpEvmConfig>;
 
         fn payload_builder_ctx(gas_limit: u64) -> TestCtx {
             let chain_spec =
@@ -4094,7 +4063,7 @@ mod tests {
             };
             let mut pacer = AdmissionPacer::sweeping(gas_limit, gas_limit);
 
-            let step = apply_one_best_tx::<OpPrimitives, _>(
+            let step = apply_one_best_tx(
                 &mut best_txs,
                 &mut builder,
                 &mut info,

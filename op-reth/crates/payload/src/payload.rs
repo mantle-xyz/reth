@@ -631,7 +631,7 @@ mod tests {
         OpPayloadAttributes,
         sdm_metrics::test_support::{FAILURES, RESULTS, recorder, series},
     };
-    use alloy_consensus::BlockBody;
+    use alloy_consensus::{Block, BlockBody};
     use alloy_eips::eip2718::Encodable2718;
     use alloy_primitives::{FixedBytes, TxKind, address, b256, bytes};
     use alloy_rlp::Decodable;
@@ -811,7 +811,7 @@ mod tests {
             source_hash: B256::ZERO,
             from: Address::ZERO,
             to: TxKind::Call(Address::ZERO),
-            mint: 0,
+            mint: U256::ZERO,
             value: U256::ZERO,
             gas_limit: 1_000_000,
             is_system_transaction: false,
@@ -872,7 +872,7 @@ mod tests {
             min_base_fee: None,
         };
 
-        let built = OpPayloadBuilderAttributes::<OpTransactionSigned>::try_new(
+        let built = OpPayloadBuilderAttributes::try_new(
             B256::ZERO,
             attributes,
             EngineApiMessageVersion::V3 as u8,

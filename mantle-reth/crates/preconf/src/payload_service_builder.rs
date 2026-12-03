@@ -19,7 +19,7 @@
 //! builder via [`MantlePreconfServiceBuilder::new`].
 //!
 //! **OP-stack specific** — the generator hardcodes
-//! `OpPayloadAttrs` (RPC) → `OpPayloadBuilderAttributes<N::SignedTx>`
+//! `OpPayloadAttrs` (RPC) → `OpPayloadBuilderAttributes<OpTransactionSigned>`
 //! (builder) conversion, mirroring upstream's `convert_build_args`.
 //! `N` (`NodePrimitives`) stays generic so this works with both
 //! `OpPrimitives` and any future mantle-specific OP-derived primitives.
@@ -30,21 +30,17 @@
 
 use std::{marker::PhantomData, sync::Arc};
 
-use alloy_consensus::TxEnvelope;
 use reth_chain_state::CanonStateSubscriptions;
-use reth_node_api::{FullNodeTypes, NodeTypes, PayloadTypes};
+use reth_node_api::{FullNodeTypes, NodeTypes};
 use reth_node_builder::{
     BuilderContext,
     components::{BasicPayloadServiceBuilder, PayloadServiceBuilder},
 };
-use reth_optimism_evm::ConfigurePostExecEvm;
-use reth_optimism_node::{OpBuiltPayload, node::OpPayloadBuilder};
-use reth_optimism_payload_builder::{
-    OpPayloadAttrs, OpPayloadBuilderAttributes, OpPayloadPrimitives, config::OpBuilderConfig,
-};
+use reth_optimism_evm::{ConfigurePostExecEvm, OpNextBlockEnvAttributes};
+use reth_optimism_node::node::OpPayloadBuilder;
+use reth_optimism_payload_builder::config::OpBuilderConfig;
+use reth_optimism_primitives::{OpPrimitives, OpTransactionSigned};
 use reth_payload_builder::{PayloadBuilderHandle, PayloadBuilderService};
-use reth_payload_primitives::BuildNextEnv;
-use reth_primitives_traits::{HeaderTy, TxTy};
 use reth_storage_api::BlockReaderIdExt;
 
 use crate::{
@@ -68,7 +64,7 @@ use crate::{
 ///
 /// `N` is bound on the struct because the
 /// [`PreconfPayloadJobGenerator`]'s associated `Job` type names
-/// `OpBuiltPayload<N>` concretely. For mantle's OP-stack target, pick
+/// `OpBuiltPayload` concretely. For mantle's OP-stack target, pick
 /// `N = OpPrimitives`.
 pub struct MantlePreconfServiceBuilder<N> {
     cfg: Arc<PreconfConfig>,
@@ -116,55 +112,34 @@ impl<N> std::fmt::Debug for MantlePreconfServiceBuilder<N> {
     }
 }
 
-impl<Node, Pool, EvmConfig, N> PayloadServiceBuilder<Node, Pool, EvmConfig>
-    for MantlePreconfServiceBuilder<N>
+impl<Node, Pool, EvmConfig> PayloadServiceBuilder<Node, Pool, EvmConfig>
+    for MantlePreconfServiceBuilder<OpPrimitives>
 where
-    // Reth node-builder bounds. The engine's PayloadAttributes is the
-    // RPC variant (`OpPayloadAttrs`); our generator unwraps to the
-    // inner `OpPayloadAttributes` and converts to builder-variant
-    // (`OpPayloadBuilderAttributes<N::SignedTx>`) before calling
+    // Reth node-builder bounds: the OP node types, as upstream's payload builder requires. The
+    // engine's PayloadAttributes is the RPC variant (`OpPayloadAttrs`); our generator unwraps to
+    // the inner `OpPayloadAttributes` and converts to `OpPayloadBuilderAttributes` before calling
     // `build_payload`.
-    Node: FullNodeTypes<
-        Types: NodeTypes<
-            Primitives = N,
-            Payload: PayloadTypes<
-                BuiltPayload = OpBuiltPayload<N>,
-                PayloadAttributes = OpPayloadAttrs,
-            >,
-        >,
-    >,
-    Node::Provider: BlockReaderIdExt<Header = HeaderTy<N>>
-        + reth_chainspec::ChainSpecProvider<ChainSpec: reth_optimism_forks::OpHardforks>
+    Node: FullNodeTypes<Types: reth_optimism_node::OpNodeTypes>,
+    Node::Provider: BlockReaderIdExt<Header = alloy_consensus::Header>
+        + reth_chainspec::ChainSpecProvider<ChainSpec = reth_optimism_chainspec::OpChainSpec>
         + reth_storage_api::StateProviderFactory
-        + CanonStateSubscriptions<Primitives = N>
+        + CanonStateSubscriptions<Primitives = OpPrimitives>
         + Clone
         + Send
         + Sync
         + Unpin
         + 'static,
-    <Node::Provider as reth_chainspec::ChainSpecProvider>::ChainSpec:
-        reth_chainspec::EthChainSpec + reth_optimism_forks::OpHardforks,
     Pool: reth_transaction_pool::TransactionPoolExt<
-            Transaction: reth_optimism_txpool::OpPooledTx<Consensus = N::SignedTx>,
+            Transaction: reth_optimism_txpool::OpPooledTx<Consensus = OpTransactionSigned>,
         > + Clone
         + Send
         + Sync
         + Unpin
         + 'static,
-    EvmConfig: ConfigurePostExecEvm<
-            Primitives = N,
-            NextBlockEnvCtx: BuildNextEnv<
-                OpPayloadBuilderAttributes<TxTy<N>>,
-                HeaderTy<N>,
-                <Node::Provider as reth_chainspec::ChainSpecProvider>::ChainSpec,
-            >,
-        > + Clone
+    EvmConfig: ConfigurePostExecEvm<Primitives = OpPrimitives, NextBlockEnvCtx = OpNextBlockEnvAttributes>
+        + Clone
         + Send
         + 'static,
-    N: OpPayloadPrimitives,
-    N::SignedTx:
-        From<alloy_primitives::Sealed<op_alloy_consensus::TxPostExec>> + TryFrom<TxEnvelope>,
-    op_alloy_consensus::OpTxEnvelope: From<N::SignedTx>,
 {
     async fn spawn_payload_builder_service(
         self,
@@ -257,7 +232,7 @@ where
             );
         }
 
-        let generator: PreconfPayloadJobGenerator<Pool, Node::Provider, EvmConfig, N> =
+        let generator: PreconfPayloadJobGenerator<Pool, Node::Provider, EvmConfig, OpPrimitives> =
             PreconfPayloadJobGenerator::new(builder);
 
         let (payload_service, payload_service_handle) =

@@ -15,7 +15,7 @@ use alloy_rpc_types_eth::{
 };
 use reth_evm::EvmEnvFor;
 use reth_primitives_traits::{Block, BlockTy, NodePrimitives, RecoveredBlock, SealedHeader};
-use reth_revm::database::EvmStateProvider;
+use reth_revm::database::StateProviderDatabase;
 use reth_rpc_eth_api::{
     EthApiTypes, RpcNodeCore, RpcNodeCoreExt, RpcTxReq,
     helpers::{
@@ -24,8 +24,9 @@ use reth_rpc_eth_api::{
     },
 };
 use reth_rpc_eth_types::{
-    EthApiSettings, EthStateCache, PendingBlock, builder::config::PendingBlockKind,
+    EthApiSettings, EthStateCache, PendingBlock, StateCacheDb, builder::config::PendingBlockKind,
 };
+use reth_storage_api::{EvmStateProvider, StateProvider as _};
 use reth_tasks::{
     Runtime,
     pool::{BlockingTaskGuard, BlockingTaskPool},
@@ -365,6 +366,27 @@ where
     }
     fn evm_memory_limit(&self) -> u64 {
         self.inner.evm_memory_limit()
+    }
+
+    /// The simulator loads state at the hash of the block `recovered_block` returned (reth#27714),
+    /// here the preview header; its state stays anchored at `base_block`.
+    fn spawn_with_state_at_block<F, R>(
+        &self,
+        at: impl Into<BlockId>,
+        f: F,
+    ) -> impl Future<Output = Result<R, Self::Error>> + Send
+    where
+        F: FnOnce(Self, StateCacheDb) -> Result<R, Self::Error> + Send + 'static,
+        R: Send + 'static,
+    {
+        let at = at.into();
+        let at = if at == self.context.header.hash().into() { self.context.base_block } else { at };
+        self.spawn_blocking_io_with_state(at, move |this, state| {
+            let db = revm::database::State::builder()
+                .with_database(StateProviderDatabase::new(state.into_evm_state_provider()))
+                .build();
+            f(this, db)
+        })
     }
 }
 

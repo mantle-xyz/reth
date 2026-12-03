@@ -319,7 +319,7 @@ pub fn filler_deposit(seed: u64) -> Bytes {
         source_hash: B256::from(source),
         from: Address::ZERO,
         to: TxKind::Call(Address::ZERO),
-        mint: 0,
+        mint: U256::ZERO,
         value: U256::ZERO,
         gas_limit: 100_000,
         is_system_transaction: false,
@@ -704,7 +704,7 @@ pub fn l1_info_deposit(origin: u64) -> Bytes {
         source_hash: B256::from(source),
         from: Address::ZERO,
         to: TxKind::Call(L1_BLOCK),
-        mint: 0,
+        mint: U256::ZERO,
         value: U256::ZERO,
         gas_limit: 1_000_000,
         // Regolith removed system transactions; a `true` here halts the deposit.

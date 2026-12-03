@@ -140,7 +140,7 @@ mod tests {
             source_hash: B256::ZERO,
             from: address!("0x1234567890123456789012345678901234567890"),
             to: TxKind::Call(Address::ZERO),
-            mint: 0,
+            mint: U256::ZERO,
             value: U256::ZERO,
             gas_limit: 21000,
             is_system_transaction: false,

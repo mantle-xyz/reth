@@ -655,7 +655,7 @@ mod tests {
             source_hash: B256::repeat_byte(0xdd),
             from: sender,
             to: TxKind::Call(Address::ZERO),
-            mint: 0,
+            mint: U256::ZERO,
             value: U256::ZERO,
             gas_limit: 21_000,
             is_system_transaction: false,

@@ -47,7 +47,7 @@ fn attributes_with_l1_deposit(timestamp: u64) -> OpPayloadAttrs {
         source_hash: B256::ZERO,
         from: Address::ZERO,
         to: TxKind::Call(L1_BLOCK),
-        mint: 0,
+        mint: U256::ZERO,
         value: U256::ZERO,
         gas_limit: 1_000_000,
         is_system_transaction: true,
