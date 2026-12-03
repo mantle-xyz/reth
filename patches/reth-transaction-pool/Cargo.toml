@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-description = "Transaction pool implementation [MANTLE PATCH: backport reth#27869, reth#28358 on ethereum-optimism/reth op-v2.8.1-0; Mantle: PoolTransaction::extra_balance_cost hook, pruned-gap pending fix (#267)]"
+description = "Transaction pool implementation [MANTLE PATCH: backport reth#28358 on ethereum-optimism/reth op-v2.8.1-0; Mantle: PoolTransaction::extra_balance_cost hook, pruned-gap pending fix (#267)]"
 
 [lints]
 workspace = true

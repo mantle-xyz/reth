@@ -5,15 +5,14 @@ use crate::{
 };
 use alloc::{borrow::Cow, collections::VecDeque, vec::Vec};
 use alloy_primitives::{
-    keccak256,
-    map::{hash_map, B256Map, B256Set},
-    Address, Bytes, B256, U256,
+    Address, B256, Bytes, U256, keccak256,
+    map::{B256Map, B256Set, hash_map},
 };
-use alloy_rlp::{encode_fixed_size, Decodable, Encodable, EMPTY_STRING_CODE};
+use alloy_rlp::{Decodable, EMPTY_STRING_CODE, Encodable, encode_fixed_size};
 use alloy_trie::{
-    nodes::{BranchNodeRef, TrieNode},
-    proof::{verify_proof, DecodedProofNodes, ProofNodes, ProofVerificationError},
     EMPTY_ROOT_HASH,
+    nodes::{BranchNodeRef, TrieNode},
+    proof::{DecodedProofNodes, ProofNodes, ProofVerificationError, verify_proof},
 };
 use derive_more::{Deref, DerefMut, IntoIterator};
 use itertools::Itertools;
@@ -171,11 +170,7 @@ impl Iterator for ChunkedMultiProofTargets {
             },
         );
 
-        if chunk.is_empty() {
-            None
-        } else {
-            Some(chunk)
-        }
+        if chunk.is_empty() { None } else { Some(chunk) }
     }
 }
 
@@ -250,7 +245,7 @@ impl MultiProof {
                 nibbles.ends_with(&leaf.key)
             {
                 let account = TrieAccount::decode(&mut &leaf.value[..])?;
-                break 'info Some(Account::from(account))
+                break 'info Some(Account::from(account));
             }
             None
         };
@@ -375,7 +370,7 @@ impl DecodedMultiProof {
                 nibbles.ends_with(&leaf.key)
             {
                 let account = TrieAccount::decode(&mut &leaf.value[..])?;
-                break 'info Some(Account::from(account))
+                break 'info Some(Account::from(account));
             }
             None
         };
@@ -481,7 +476,7 @@ impl DecodedMultiProofV2 {
             {
                 let account = TrieAccount::decode(&mut &leaf.value[..])?;
                 let storage_root = account.storage_root;
-                break 'account (Some(Account::from(account)), storage_root)
+                break 'account (Some(Account::from(account)), storage_root);
             }
             (None, EMPTY_ROOT_HASH)
         };
@@ -498,7 +493,7 @@ impl DecodedMultiProofV2 {
                     nodes.clone().last() &&
                     nibbles.ends_with(&leaf.key)
                 {
-                    break 'value U256::decode(&mut &leaf.value[..])?
+                    break 'value U256::decode(&mut &leaf.value[..])?;
                 }
                 U256::ZERO
             };
@@ -730,7 +725,7 @@ impl StorageMultiProof {
                 let TrieNode::Leaf(leaf) = TrieNode::decode(&mut &last[..])? &&
                 nibbles.ends_with(&leaf.key)
             {
-                break 'value U256::decode(&mut &leaf.value[..])?
+                break 'value U256::decode(&mut &leaf.value[..])?;
             }
             U256::ZERO
         };
@@ -779,7 +774,7 @@ impl DecodedStorageMultiProof {
             if let Some(TrieNode::Leaf(leaf)) = proof.last() &&
                 nibbles.ends_with(&leaf.key)
             {
-                break 'value U256::decode(&mut &leaf.value[..])?
+                break 'value U256::decode(&mut &leaf.value[..])?;
             }
             U256::ZERO
         };
@@ -828,11 +823,7 @@ pub struct AccountProof {
 /// the response boundary, leaving the underlying proof construction unchanged.
 #[cfg(feature = "eip1186")]
 fn normalize_eip1186_empty_trie_proof(proof: Vec<Bytes>) -> Vec<Bytes> {
-    if proof.len() == 1 && proof[0].as_ref() == [EMPTY_STRING_CODE] {
-        Vec::new()
-    } else {
-        proof
-    }
+    if proof.len() == 1 && proof[0].as_ref() == [EMPTY_STRING_CODE] { Vec::new() } else { proof }
 }
 
 #[cfg(feature = "eip1186")]
@@ -884,10 +875,8 @@ impl AccountProof {
             storage_proof: self
                 .storage_proofs
                 .into_iter()
-                .filter_map(|proof| {
-                    let input_slot = slots.iter().find(|s| s.as_b256() == proof.key)?;
-                    Some(proof.into_eip1186_proof(*input_slot))
-                })
+                .zip(slots)
+                .map(|(proof, slot)| proof.into_eip1186_proof(slot))
                 .collect(),
         }
     }
@@ -964,7 +953,7 @@ impl From<alloy_rpc_types_eth::EIP1186AccountProofResponse> for AccountProof {
 fn inclusion_proof_account(address: Address, proof: &[Bytes]) -> Option<Account> {
     let root = keccak256(proof.first()?);
     let TrieNode::Leaf(leaf) = alloy_rlp::decode_exact::<TrieNode>(proof.last()?).ok()? else {
-        return None
+        return None;
     };
     verify_proof(root, Nibbles::unpack(keccak256(address)), Some(leaf.value.clone()), proof)
         .ok()?;
@@ -1167,7 +1156,7 @@ impl DecodedStorageProof {
 /// for compatibility with `triehash` crate.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod triehash {
-    use alloy_primitives::{keccak256, B256};
+    use alloy_primitives::{B256, keccak256};
     use alloy_rlp::RlpEncodable;
     use hash_db::Hasher;
     use plain_hasher::PlainHasher;
@@ -1195,8 +1184,8 @@ mod tests {
     use super::*;
     use alloy_consensus::constants::KECCAK_EMPTY;
     use alloy_trie::{
-        nodes::{BranchNode, ExtensionNode, LeafNode, RlpNode},
         TrieMask,
+        nodes::{BranchNode, ExtensionNode, LeafNode, RlpNode},
     };
 
     #[test]
@@ -1841,7 +1830,7 @@ mod tests {
             proof: multi.clone(),
             storage_root: EMPTY_ROOT_HASH,
             storage_proofs: vec![
-                StorageProof::new(B256::with_last_byte(1)).with_proof(single_non_sentinel.clone())
+                StorageProof::new(B256::with_last_byte(1)).with_proof(single_non_sentinel.clone()),
             ],
         };
 
@@ -1851,5 +1840,21 @@ mod tests {
 
         assert_eq!(resp.account_proof, multi);
         assert_eq!(resp.storage_proof[0].proof, single_non_sentinel);
+    }
+
+    #[cfg(feature = "eip1186")]
+    #[test]
+    fn eip1186_response_keeps_key_of_each_requested_slot() {
+        let slot = B256::with_last_byte(1);
+        let keys = vec![
+            alloy_serde::JsonStorageKey::Number(U256::from(1)),
+            alloy_serde::JsonStorageKey::Hash(slot),
+        ];
+        let mut account = AccountProof::new(Address::ZERO);
+        account.storage_proofs = vec![StorageProof::new(slot); 2];
+
+        let resp = account.into_eip1186_response(keys.clone());
+
+        assert_eq!(resp.storage_proof.iter().map(|p| p.key).collect::<Vec<_>>(), keys);
     }
 }

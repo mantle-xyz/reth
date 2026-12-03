@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-description = "Staged syncing primitives used in reth. [MANTLE PATCH: backport reth#27676, reth#28067 on ethereum-optimism/reth op-v2.8.1-0]"
+description = "Staged syncing primitives used in reth. [MANTLE PATCH: backport reth#28067 on ethereum-optimism/reth op-v2.8.1-0]"
 
 [lints]
 workspace = true
