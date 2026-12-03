@@ -168,3 +168,84 @@ async fn trace_block_needs_the_debug_namespace() {
     )
     .await;
 }
+
+/// A JS tracer timeout also bounds the per-transaction fallback. The upstream path times out on the
+/// endless loop below and fails, which sends the block through the fallback; without the same
+/// interrupt there the retrace would run the loop to the end of its gas with no limit.
+#[tokio::test]
+async fn trace_block_fallback_honours_the_tracer_timeout() {
+    let chain_spec = mantle_test_chain_spec();
+    let chain_id = chain_spec.chain().id();
+    let wallet = Wallet::default().with_chain_id(chain_id);
+    let sender = wallet.inner.address();
+
+    let rpc = RpcServerArgs::default()
+        .with_unused_ports()
+        .with_http()
+        .with_http_api("eth,net,web3,debug".parse().unwrap());
+    with_configured_mantle_node_rpc_opts(
+        MantleNode::default(),
+        chain_spec,
+        mantle_payload_attributes,
+        TreeConfig::default(),
+        None,
+        rpc,
+        move |node, client| async move {
+            let mut node = node;
+            // Deploys `JUMPDEST PUSH1 0 JUMP`, a loop that runs until it is out of gas.
+            let deploy = TransactionRequest {
+                chain_id: Some(chain_id),
+                nonce: Some(0),
+                to: Some(TxKind::Create),
+                gas: Some(200_000),
+                max_fee_per_gas: Some(20e9 as u128),
+                max_priority_fee_per_gas: Some(20e9 as u128),
+                input: TransactionInput::new(
+                    alloy_primitives::hex!("635b6000566000526004601cf3").into(),
+                ),
+                ..Default::default()
+            };
+            let call = TransactionRequest {
+                chain_id: Some(chain_id),
+                nonce: Some(1),
+                to: Some(TxKind::Call(sender.create(0))),
+                gas: Some(25_000_000),
+                max_fee_per_gas: Some(20e9 as u128),
+                max_priority_fee_per_gas: Some(20e9 as u128),
+                ..Default::default()
+            };
+            for request in [deploy, call] {
+                let raw: Bytes = TransactionTestContext::sign_tx(wallet.inner.clone(), request)
+                    .await
+                    .encoded_2718()
+                    .into();
+                node.rpc.inject_tx(raw).await.expect("transaction admitted");
+            }
+            let block = node.advance_block().await.expect("mine both transactions");
+            node.sync_to(block.block().hash()).await.expect("settle block");
+            let number = block.block().header().number;
+
+            // Some work per step, so the loop outlasts the timeout by a wide margin.
+            let tracer = "{n:0,step:function(){for(var i=0;i<20;i++){this.n+=i}},\
+                fault:function(){},result:function(){return this.n}}";
+            let started = std::time::Instant::now();
+            let result: Result<Vec<Value>, ClientError> = client
+                .request(
+                    "debug_traceBlockByNumber",
+                    rpc_params![
+                        format!("{number:#x}"),
+                        json!({ "tracer": tracer, "timeout": "100ms" })
+                    ],
+                )
+                .await;
+            let err = result.expect_err("the trace times out");
+            assert!(err.to_string().contains("timeout"), "a timeout error: {err}");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "{:?}",
+                started.elapsed()
+            );
+        },
+    )
+    .await;
+}

@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-description = "Reth RPC implementation [MANTLE PATCH: backport reth#28510, reth#28616, reth#28690 on ethereum-optimism/reth op-v2.8.1-0]"
+description = "Reth RPC implementation [MANTLE PATCH: backport reth#28510, reth#28616, reth#28690 on ethereum-optimism/reth op-v2.8.1-0; Mantle: JS tracer timeout on debug_traceBlock*]"
 
 [lints]
 workspace = true

@@ -131,13 +131,19 @@ where
         evm_env: EvmEnvFor<Eth::Evm>,
         opts: GethDebugTracingOptions,
     ) -> Result<Vec<TraceResult>, Eth::Error> {
-        self.eth_api()
+        // [MANTLE PATCH] The JS tracer timeout `debug_traceTransaction` applies, for the whole
+        // block. Upstream applies none here; geth applies it per transaction.
+        let interrupt = JsTraceInterrupt::new(&opts)?;
+        let tracer_interrupt = interrupt.clone();
+        let trace = self
+            .eth_api()
             .spawn_with_state_at_block(block.parent_hash(), move |eth_api, mut db| {
                 let mut results = Vec::with_capacity(block.body().transactions().len());
 
                 let block_env = evm_env.block_env.clone();
 
-                let inspector = DebugInspector::new(opts).map_err(Eth::Error::from_eth_err)?;
+                let inspector = tracer_interrupt
+                    .attach(DebugInspector::new(opts).map_err(Eth::Error::from_eth_err)?);
                 let mut executor =
                     eth_api.inspected_block_executor(&block, &mut db, evm_env, inspector)?;
                 executor.evm_mut().enable_inspector();
@@ -178,8 +184,8 @@ where
                 }
 
                 Ok(results)
-            })
-            .await
+            });
+        interrupt.run(trace).await
     }
 
     /// Traces a block for `traceChain`, preserving transaction-level tracing failures in the
@@ -1542,8 +1548,11 @@ const DEFAULT_JS_TRACER_TIMEOUT: Duration = Duration::from_secs(5);
 /// Interrupts a JS tracer once its request is dropped or its timeout expires.
 ///
 /// Built-in tracers can't be interrupted, so for them this does nothing.
+///
+/// [MANTLE PATCH] Public so Mantle's per-transaction `debug_traceBlock*` fallback applies the same
+/// timeout as this path.
 #[derive(Clone, Debug, Default)]
-struct JsTraceInterrupt {
+pub struct JsTraceInterrupt {
     #[cfg(feature = "js-tracer")]
     js: Option<(JsInspectorInterrupt, Duration)>,
 }
@@ -1554,7 +1563,7 @@ impl JsTraceInterrupt {
         not(feature = "js-tracer"),
         expect(unused_variables, reason = "only JS tracers can be interrupted")
     )]
-    fn new(opts: &GethDebugTracingOptions) -> Result<Self, EthApiError> {
+    pub fn new(opts: &GethDebugTracingOptions) -> Result<Self, EthApiError> {
         #[cfg(feature = "js-tracer")]
         if let Some(GethDebugTracerType::JsTracer(_)) = &opts.tracer {
             let timeout = match &opts.timeout {
@@ -1573,7 +1582,7 @@ impl JsTraceInterrupt {
         not(feature = "js-tracer"),
         expect(clippy::missing_const_for_fn, reason = "only JS tracers can be interrupted")
     )]
-    fn attach(&self, inspector: DebugInspector) -> DebugInspector {
+    pub fn attach(&self, inspector: DebugInspector) -> DebugInspector {
         #[cfg(feature = "js-tracer")]
         if let Some((interrupt, _)) = &self.js {
             return match inspector {
@@ -1599,7 +1608,7 @@ impl JsTraceInterrupt {
             reason = "only JS tracers can be interrupted"
         )
     )]
-    fn run<T, E: FromEthApiError>(
+    pub fn run<T, E: FromEthApiError>(
         &self,
         trace: impl Future<Output = Result<T, E>>,
     ) -> impl Future<Output = Result<T, E>> {
