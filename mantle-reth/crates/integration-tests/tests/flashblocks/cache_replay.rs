@@ -126,7 +126,7 @@ async fn a_parked_slice_is_evicted_when_canonical_passes_it() {
 async fn an_overlay_keeps_up_while_canonical_trails_by_two_blocks() {
     const LAST: u64 = 3;
 
-    let chain_spec = crate::consumer_helpers::flashblocks_importable_chain_spec;
+    let chain_spec = crate::consumer_helpers::flashblocks_test_chain_spec;
     let (harness, follower) = launch_flashblocks_consumer!(3, 3, chain_spec());
     let (mut sequencer, _http, _wallet, _chain_id) =
         mantle_reth_integration_tests::launch_mantle_node!(
@@ -199,7 +199,7 @@ async fn an_overlay_keeps_up_while_canonical_trails_by_two_blocks() {
 async fn slices_after_a_missed_block_replay_once_their_parent_lands() {
     const LAST: u64 = 3;
 
-    let chain_spec = crate::consumer_helpers::flashblocks_importable_chain_spec;
+    let chain_spec = crate::consumer_helpers::flashblocks_test_chain_spec;
     let (harness, follower) = launch_flashblocks_consumer!(3, 3, chain_spec());
     let (mut sequencer, _http, _wallet, _chain_id) =
         mantle_reth_integration_tests::launch_mantle_node!(

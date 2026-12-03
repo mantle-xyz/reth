@@ -20,26 +20,14 @@ pub fn mantle_test_chain_spec() -> Arc<OpChainSpec> {
     mantle_chain_spec_for(5000)
 }
 
-/// EIP-1559 parameters as the built blocks encode them: version 1, denominator
-/// 8, elasticity 2, then Mantle's trailing bytes.
+/// The shared genesis fixture with `chainId` patched.
 ///
-/// The shipped fixture has `extraData: 0x00`, which encodes no parameters at all. Since
-/// `newPayload` derives a block's expected base fee by decoding the parameters off its
-/// **parent**, anything built on such a genesis is rejected `Invalid { "base fee missing" }`
-/// and the head silently stays at 0.
-/// Giving genesis the same encoding its children use makes the parent decode succeed,
-/// which is what [`canonicalize_payload!`] relies on.
-const GENESIS_EIP1559_EXTRA_DATA: &str = "0x0100000008000000020000000000000000";
-
-/// The shared genesis fixture with `chainId` patched and
-/// [`GENESIS_EIP1559_EXTRA_DATA`] installed.
-///
-/// Shared by every spec helper below so no test can accidentally build on a
-/// genesis that cannot be a valid parent.
-///
-/// Two entries in the fixture are worth knowing about, because JSON cannot
+/// Three entries in the fixture are worth knowing about, because JSON cannot
 /// carry a comment and nothing else explains them:
 ///
+/// * `extraData` — the EIP-1559 parameters the built blocks encode (version 1, denominator 8,
+///   elasticity 2, minimum base fee 0). `newPayload` derives a block's expected base fee from its
+///   **parent**'s parameters, so without them block 1 is rejected `Invalid { "base fee missing" }`.
 /// * `config.jovianTime: 0` — Jovian from genesis, matching the devnet and every network this
 ///   builds for. Without it the whole suite runs on a fork the deployed node has already passed,
 ///   leaving the paths Jovian changes — `blob_gas_used` carrying a block's DA footprint among them
@@ -55,7 +43,6 @@ fn patched_genesis_value(chain_id: u64) -> serde_json::Value {
     let raw = include_str!("../assets/genesis.json");
     let mut value: serde_json::Value = serde_json::from_str(raw).expect("valid genesis JSON");
     value["config"]["chainId"] = serde_json::Value::from(chain_id);
-    value["extraData"] = serde_json::Value::from(GENESIS_EIP1559_EXTRA_DATA);
     value
 }
 
