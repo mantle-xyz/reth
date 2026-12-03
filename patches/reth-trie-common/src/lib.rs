@@ -7,6 +7,8 @@
 )]
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
+// Vendored upstream code; upstream keeps the `unnameable-types` lint off.
+#![allow(unnameable_types)]
 #![cfg_attr(not(feature = "std"), no_std)]
 
 extern crate alloc;
@@ -50,8 +52,8 @@ pub use key::{KeccakKeyHasher, KeyHasher};
 
 mod nibbles;
 pub use nibbles::{
-    depth_first_cmp, Nibbles, PackedStoredNibbles, PackedStoredNibblesSubKey, StoredNibbles,
-    StoredNibblesSubKey,
+    Nibbles, PackedStoredNibbles, PackedStoredNibblesSubKey, StoredNibbles, StoredNibblesSubKey,
+    depth_first_cmp,
 };
 
 mod storage;
@@ -105,5 +107,5 @@ pub mod serde_bincode_compat {
 
 /// Re-export
 pub use alloy_trie::{
-    nodes::*, proof, BranchNodeCompact, HashBuilder, TrieMask, TrieMaskIter, EMPTY_ROOT_HASH,
+    BranchNodeCompact, EMPTY_ROOT_HASH, HashBuilder, TrieMask, TrieMaskIter, nodes::*, proof,
 };

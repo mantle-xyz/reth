@@ -29,7 +29,7 @@ use alloy_evm::{
 use alloy_primitives::{Address, B256, Sealed, TxHash, U256};
 use alloy_rlp::Encodable;
 use mantle_reth_flashblocks_types::FlashblockId;
-use op_alloy_consensus::{OpTxEnvelope, SDMGasEntry, TxPostExec, build_post_exec_tx};
+use op_alloy_consensus::{SDMGasEntry, TxPostExec, build_post_exec_tx};
 use op_alloy_rpc_types_engine::OpFlashblockPayloadBase;
 use op_revm::{L1BlockInfo, constants::L1_BLOCK_CONTRACT};
 use reth_basic_payload_builder::BuildArguments;
@@ -45,8 +45,8 @@ use reth_optimism_evm::{
 use reth_optimism_forks::OpHardforks;
 use reth_optimism_node::OpBuiltPayload;
 use reth_optimism_payload_builder::{
-        block_size::{BLOCK_SIZE_PACKING_TARGET, BlockSizeBudget, RawSizeAdmission},
     OpPayloadBuilderAttributes,
+    block_size::{BLOCK_SIZE_PACKING_TARGET, BlockSizeBudget, RawSizeAdmission},
     builder::OpPayloadBuilderCtx,
     config::OpBuilderConfig,
     error::OpPayloadBuilderError,
@@ -64,8 +64,7 @@ use reth_primitives_traits::{
     Block as _, BlockBody as _, SealedBlock, SignedTransaction, WithEncoded,
 };
 use reth_revm::{
-    State, context::Block as RevmBlockTrait,
-    database::StateProviderDatabase, db::BundleState,
+    State, context::Block as RevmBlockTrait, database::StateProviderDatabase, db::BundleState,
 };
 use reth_storage_api::StateProvider as _;
 use reth_tasks::CancelOnDrop;
@@ -1505,7 +1504,7 @@ where
     let signer = recovered.signer();
     let nonce = recovered.nonce();
     let staged: Option<TxEnvelope> =
-        crate::admission::op_envelope_to_alloy(OpTxEnvelope::from(recovered.inner().clone()));
+        crate::admission::op_envelope_to_alloy(recovered.inner().clone());
     record_executed(info, fifo, recovered);
     if let Some(envelope) = staged {
         let hash = *envelope.tx_hash();
@@ -1543,10 +1542,8 @@ fn seal_block_so_far<Evm, B>(
     da_footprint_gas_scalar: Option<u16>,
 ) -> Result<SealedBlock<OpBlock>, PayloadBuilderError>
 where
-    Evm: ConfigurePostExecEvm<
-            Primitives = OpPrimitives,
-            NextBlockEnvCtx = OpNextBlockEnvAttributes,
-        >,
+    Evm:
+        ConfigurePostExecEvm<Primitives = OpPrimitives, NextBlockEnvCtx = OpNextBlockEnvAttributes>,
     B: BlockBuilder<Primitives = OpPrimitives, Executor: alloy_evm::block::BlockExecutor>,
 {
     let next_env_ctx = Evm::NextBlockEnvCtx::build_next_env(

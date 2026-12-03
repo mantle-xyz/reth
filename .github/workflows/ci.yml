@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.95"
+          toolchain: "1.99"
           components: clippy
       - uses: dtolnay/rust-toolchain@nightly
         with:
@@ -60,7 +60,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.95"
+          toolchain: "1.99"
       # Same policy as the lint job: only pushes save the cache.
       - uses: Swatinem/rust-cache@v2
         with:

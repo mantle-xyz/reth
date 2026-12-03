@@ -18,7 +18,7 @@
 [workspace.package]
 edition = "2024"
 license = "MIT OR Apache-2.0"
-rust-version = "1.95"
+rust-version = "1.99"
 authors = ["Mantle Core Contributors"]
 homepage = "https://github.com/mantle-xyz/reth"
 repository = "https://github.com/mantle-xyz/reth"
@@ -73,13 +73,13 @@ default-members = [
 
 # ==================== WORKSPACE LINTS ====================
 [workspace.lints.rust]
-missing-debug-implementations = "warn"
-missing-docs = "warn"
-unreachable-pub = "warn"
-unused-must-use = "deny"
-rust-2018-idioms = { level = "deny", priority = -1 }
-unnameable-types = "warn"
-rust-2024-incompatible-pat = "warn"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+unreachable_pub = "warn"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "deny", priority = -1 }
+unnameable_types = "warn"
+rust_2024_incompatible_pat = "warn"
 # Vendored reth-node-metrics uses `cfg(tokio_unstable)`; same as upstream reth.
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }
 
@@ -90,7 +90,10 @@ all = "warn"
 all = { level = "warn", priority = -1 }
 dbg_macro = "warn"
 doc_markdown = "warn"
-use-self = "warn"
+# Rust 1.99 enables these by default; op-reth v2.11.0 allows them too.
+double_must_use = "allow"
+redundant_field_names = "allow"
+use_self = "warn"
 # Allow patterns common in Mantle code
 cognitive_complexity = "allow"
 result_large_err = "allow"

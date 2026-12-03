@@ -172,7 +172,8 @@ async fn pending_execution_uses_the_overlay_block_environment() {
         .call(request.clone(), Some(BlockNumberOrTag::Pending.into()), Some(state.clone()), None)
         .await
         .expect("probe call");
-    let words: Vec<_> = result.chunks_exact(32).map(U256::from_be_slice).collect();
+    let words: Vec<_> =
+        result.as_chunks::<32>().0.iter().map(|w| U256::from_be_bytes(*w)).collect();
     assert_eq!(
         words,
         vec![
