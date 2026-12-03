@@ -40,7 +40,7 @@ arg: --tracing-otlp.sample-ratio <RATIO> [action: Set] [num-args: 1] [env: OTEL_
 about: Start the node
 group: EraSourceArgs [args: --era.path, --era.url] [required: false] [multiple: false]
 arg: --config <FILE> [action: Set] [num-args: 1] help: The path to the configuration file to use.
-arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: optimism] [default-values-if: [("dev", Equals("true"), Some(["dev"]))]] help: The chain this node is running
+arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: mantle] [default-values-if: [("dev", Equals("true"), Some(["dev"]))]] help: The chain this node is running
 arg: --metrics <PROMETHEUS> [action: Set] [num-args: 1] [aliases: metrics.prometheus] help: Enable Prometheus metrics
 arg: --metrics.prometheus.push.url <PUSH_GATEWAY_URL> [action: Set] [num-args: 1] help: URL for pushing Prometheus metrics to a push gateway
 arg: --metrics.prometheus.push.interval <SECONDS> [action: Set] [num-args: 1] [default: 5] help: Interval in seconds for pushing metrics to push gateway
@@ -333,6 +333,7 @@ arg: --rollup.interop-min-responses <INTEROP_MIN_RESPONSES> [action: Set] [num-a
 arg: --rollup.interop-safety-level <INTEROP_SAFETY_LEVEL> [action: Set] [num-args: 1] [default: CrossUnsafe] help: Safety level for interop filter validation
 arg: --rollup.sequencer-headers <SEQUENCER_HEADERS> [action: Append] [num-args: 1] [requires: [(IsPresent, "sequencer")]] help: Optional headers to use when connecting to the sequencer
 arg: --rollup.historicalrpc <HISTORICAL_HTTP_URL> [action: Set] [num-args: 1] [aliases: rollup.historical-rpc] help: RPC endpoint for historical data
+arg: --rollup.historicalrpc.cutoff <BLOCK> [action: Set] [num-args: 1] [requires: [(IsPresent, "historical_rpc")]] help: First block served from the local database when `--rollup.historicalrpc` is set. Requests for earlier blocks go to the historical endpoint
 arg: --min-suggested-priority-fee <MIN_SUGGESTED_PRIORITY_FEE> [action: Set] [num-args: 1] [default: 1000000] help: Minimum suggested priority fee (tip) in wei, default `1_000_000`
 arg: --rollup.max-uncompressed-block-size <MAX_UNCOMPRESSED_BLOCK_SIZE> [action: Set] [num-args: 1] help: Maximum cumulative uncompressed (EIP-2718 encoded) block size in bytes
 arg: --flashblocks-url <FLASHBLOCKS_URL> [action: Set] [num-args: 1] [aliases: websocket-url, subblocks-url] help: A URL pointing to a secure websocket subscription that streams out flashblocks
@@ -351,7 +352,7 @@ arg: --datadir.static-files <PATH> [action: Set] [num-args: 1] [aliases: datadir
 arg: --datadir.rocksdb <PATH> [action: Set] [num-args: 1] help: The absolute path to store `RocksDB` database in.
 arg: --datadir.pprof-dumps <PATH> [action: Set] [num-args: 1] help: The absolute path to store pprof dumps in.
 arg: --config <FILE> [action: Set] [num-args: 1] help: The path to the configuration file to use
-arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: optimism] [global] help: The chain this node is running
+arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: mantle] [global] help: The chain this node is running
 arg: --db.log-level <LOG_LEVEL> [action: Set] [num-args: 1] [possible: fatal, error, warn, notice, verbose, debug, trace, extra] help: Database logging level. Levels higher than "notice" require a debug build
 arg: --db.exclusive <EXCLUSIVE> [action: Set] [num-args: 1] [possible: true, false] help: Open environment in exclusive/monopolistic mode. Makes it possible to open a database on an NFS volume
 arg: --db.max-size <MAX_SIZE> [action: Set] [num-args: 1] help: Maximum database size (e.g., 4TB, 8TB)
@@ -378,7 +379,7 @@ arg: --datadir.static-files <PATH> [action: Set] [num-args: 1] [aliases: datadir
 arg: --datadir.rocksdb <PATH> [action: Set] [num-args: 1] help: The absolute path to store `RocksDB` database in.
 arg: --datadir.pprof-dumps <PATH> [action: Set] [num-args: 1] help: The absolute path to store pprof dumps in.
 arg: --config <FILE> [action: Set] [num-args: 1] help: The path to the configuration file to use
-arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: optimism] [global] help: The chain this node is running
+arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: mantle] [global] help: The chain this node is running
 arg: --db.log-level <LOG_LEVEL> [action: Set] [num-args: 1] [possible: fatal, error, warn, notice, verbose, debug, trace, extra] help: Database logging level. Levels higher than "notice" require a debug build
 arg: --db.exclusive <EXCLUSIVE> [action: Set] [num-args: 1] [possible: true, false] help: Open environment in exclusive/monopolistic mode. Makes it possible to open a database on an NFS volume
 arg: --db.max-size <MAX_SIZE> [action: Set] [num-args: 1] help: Maximum database size (e.g., 4TB, 8TB)
@@ -405,7 +406,7 @@ arg: --without-ovm [action: SetTrue] [num-args: 0] [default: false] help: Specif
 
 == op-reth dump-genesis
 about: Dumps genesis block JSON configuration to stdout
-arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: optimism] help: The chain this node is running
+arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: mantle] help: The chain this node is running
 
 == op-reth db
 command: [arg-required-else-help] [subcommand-required]
@@ -415,7 +416,7 @@ arg: --datadir.static-files <PATH> [action: Set] [num-args: 1] [aliases: datadir
 arg: --datadir.rocksdb <PATH> [action: Set] [num-args: 1] help: The absolute path to store `RocksDB` database in.
 arg: --datadir.pprof-dumps <PATH> [action: Set] [num-args: 1] help: The absolute path to store pprof dumps in.
 arg: --config <FILE> [action: Set] [num-args: 1] help: The path to the configuration file to use
-arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: optimism] [global] help: The chain this node is running
+arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: mantle] [global] help: The chain this node is running
 arg: --db.log-level <LOG_LEVEL> [action: Set] [num-args: 1] [possible: fatal, error, warn, notice, verbose, debug, trace, extra] help: Database logging level. Levels higher than "notice" require a debug build
 arg: --db.exclusive <EXCLUSIVE> [action: Set] [num-args: 1] [possible: true, false] help: Open environment in exclusive/monopolistic mode. Makes it possible to open a database on an NFS volume
 arg: --db.max-size <MAX_SIZE> [action: Set] [num-args: 1] help: Maximum database size (e.g., 4TB, 8TB)
@@ -642,7 +643,7 @@ arg: --datadir.static-files <PATH> [action: Set] [num-args: 1] [aliases: datadir
 arg: --datadir.rocksdb <PATH> [action: Set] [num-args: 1] help: The absolute path to store `RocksDB` database in.
 arg: --datadir.pprof-dumps <PATH> [action: Set] [num-args: 1] help: The absolute path to store pprof dumps in.
 arg: --config <FILE> [action: Set] [num-args: 1] help: The path to the configuration file to use
-arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: optimism] [global] help: The chain this node is running
+arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: mantle] [global] help: The chain this node is running
 arg: --db.log-level <LOG_LEVEL> [action: Set] [num-args: 1] [possible: fatal, error, warn, notice, verbose, debug, trace, extra] help: Database logging level. Levels higher than "notice" require a debug build
 arg: --db.exclusive <EXCLUSIVE> [action: Set] [num-args: 1] [possible: true, false] help: Open environment in exclusive/monopolistic mode. Makes it possible to open a database on an NFS volume
 arg: --db.max-size <MAX_SIZE> [action: Set] [num-args: 1] help: Maximum database size (e.g., 4TB, 8TB)
@@ -726,7 +727,7 @@ arg: --datadir.static-files <PATH> [action: Set] [num-args: 1] [aliases: datadir
 arg: --datadir.rocksdb <PATH> [action: Set] [num-args: 1] help: The absolute path to store `RocksDB` database in.
 arg: --datadir.pprof-dumps <PATH> [action: Set] [num-args: 1] help: The absolute path to store pprof dumps in.
 arg: --config <FILE> [action: Set] [num-args: 1] help: The path to the configuration file to use
-arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: optimism] [global] help: The chain this node is running
+arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: mantle] [global] help: The chain this node is running
 arg: --db.log-level <LOG_LEVEL> [action: Set] [num-args: 1] [possible: fatal, error, warn, notice, verbose, debug, trace, extra] help: Database logging level. Levels higher than "notice" require a debug build
 arg: --db.exclusive <EXCLUSIVE> [action: Set] [num-args: 1] [possible: true, false] help: Open environment in exclusive/monopolistic mode. Makes it possible to open a database on an NFS volume
 arg: --db.max-size <MAX_SIZE> [action: Set] [num-args: 1] help: Maximum database size (e.g., 4TB, 8TB)
@@ -755,7 +756,7 @@ arg: --datadir.static-files <PATH> [action: Set] [num-args: 1] [aliases: datadir
 arg: --datadir.rocksdb <PATH> [action: Set] [num-args: 1] help: The absolute path to store `RocksDB` database in.
 arg: --datadir.pprof-dumps <PATH> [action: Set] [num-args: 1] help: The absolute path to store pprof dumps in.
 arg: --config <FILE> [action: Set] [num-args: 1] help: The path to the configuration file to use
-arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: optimism] [global] help: The chain this node is running
+arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: mantle] [global] help: The chain this node is running
 arg: --db.log-level <LOG_LEVEL> [action: Set] [num-args: 1] [possible: fatal, error, warn, notice, verbose, debug, trace, extra] help: Database logging level. Levels higher than "notice" require a debug build
 arg: --db.exclusive <EXCLUSIVE> [action: Set] [num-args: 1] [possible: true, false] help: Open environment in exclusive/monopolistic mode. Makes it possible to open a database on an NFS volume
 arg: --db.max-size <MAX_SIZE> [action: Set] [num-args: 1] help: Maximum database size (e.g., 4TB, 8TB)
@@ -811,7 +812,7 @@ arg: --datadir.static-files <PATH> [action: Set] [num-args: 1] [aliases: datadir
 arg: --datadir.rocksdb <PATH> [action: Set] [num-args: 1] help: The absolute path to store `RocksDB` database in.
 arg: --datadir.pprof-dumps <PATH> [action: Set] [num-args: 1] help: The absolute path to store pprof dumps in.
 arg: --config <FILE> [action: Set] [num-args: 1] help: The path to the configuration file to use
-arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: optimism] [global] help: The chain this node is running
+arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: mantle] [global] help: The chain this node is running
 arg: --db.log-level <LOG_LEVEL> [action: Set] [num-args: 1] [possible: fatal, error, warn, notice, verbose, debug, trace, extra] help: Database logging level. Levels higher than "notice" require a debug build
 arg: --db.exclusive <EXCLUSIVE> [action: Set] [num-args: 1] [possible: true, false] help: Open environment in exclusive/monopolistic mode. Makes it possible to open a database on an NFS volume
 arg: --db.max-size <MAX_SIZE> [action: Set] [num-args: 1] help: Maximum database size (e.g., 4TB, 8TB)
@@ -901,7 +902,7 @@ arg: --datadir.static-files <PATH> [action: Set] [num-args: 1] [aliases: datadir
 arg: --datadir.rocksdb <PATH> [action: Set] [num-args: 1] help: The absolute path to store `RocksDB` database in.
 arg: --datadir.pprof-dumps <PATH> [action: Set] [num-args: 1] help: The absolute path to store pprof dumps in.
 arg: --config <FILE> [action: Set] [num-args: 1] help: The path to the configuration file to use.
-arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: optimism] help: The chain this node is running
+arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: mantle] help: The chain this node is running
 arg: [positional: id] <ID> [action: Set] [num-args: 1] [required] help: The header number or hash
 
 == op-reth p2p body
@@ -961,7 +962,7 @@ arg: --datadir.static-files <PATH> [action: Set] [num-args: 1] [aliases: datadir
 arg: --datadir.rocksdb <PATH> [action: Set] [num-args: 1] help: The absolute path to store `RocksDB` database in.
 arg: --datadir.pprof-dumps <PATH> [action: Set] [num-args: 1] help: The absolute path to store pprof dumps in.
 arg: --config <FILE> [action: Set] [num-args: 1] help: The path to the configuration file to use.
-arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: optimism] help: The chain this node is running
+arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: mantle] help: The chain this node is running
 arg: [positional: id] <ID> [action: Set] [num-args: 1] [required] help: The block number or hash
 
 == op-reth p2p rlpx
@@ -998,7 +999,7 @@ arg: --datadir.static-files <PATH> [action: Set] [num-args: 1] [aliases: datadir
 arg: --datadir.rocksdb <PATH> [action: Set] [num-args: 1] help: The absolute path to store `RocksDB` database in.
 arg: --datadir.pprof-dumps <PATH> [action: Set] [num-args: 1] help: The absolute path to store pprof dumps in.
 arg: --config <FILE> [action: Set] [num-args: 1] help: The path to the configuration file to use
-arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: optimism] [global] help: The chain this node is running
+arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: mantle] [global] help: The chain this node is running
 arg: --db.log-level <LOG_LEVEL> [action: Set] [num-args: 1] [possible: fatal, error, warn, notice, verbose, debug, trace, extra] help: Database logging level. Levels higher than "notice" require a debug build
 arg: --db.exclusive <EXCLUSIVE> [action: Set] [num-args: 1] [possible: true, false] help: Open environment in exclusive/monopolistic mode. Makes it possible to open a database on an NFS volume
 arg: --db.max-size <MAX_SIZE> [action: Set] [num-args: 1] help: Maximum database size (e.g., 4TB, 8TB)
@@ -1042,7 +1043,7 @@ arg: --datadir.static-files <PATH> [action: Set] [num-args: 1] [aliases: datadir
 arg: --datadir.rocksdb <PATH> [action: Set] [num-args: 1] help: The absolute path to store `RocksDB` database in.
 arg: --datadir.pprof-dumps <PATH> [action: Set] [num-args: 1] help: The absolute path to store pprof dumps in.
 arg: --config <FILE> [action: Set] [num-args: 1] help: The path to the configuration file to use
-arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: optimism] [global] help: The chain this node is running
+arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: mantle] [global] help: The chain this node is running
 arg: --db.log-level <LOG_LEVEL> [action: Set] [num-args: 1] [possible: fatal, error, warn, notice, verbose, debug, trace, extra] help: Database logging level. Levels higher than "notice" require a debug build
 arg: --db.exclusive <EXCLUSIVE> [action: Set] [num-args: 1] [possible: true, false] help: Open environment in exclusive/monopolistic mode. Makes it possible to open a database on an NFS volume
 arg: --db.max-size <MAX_SIZE> [action: Set] [num-args: 1] help: Maximum database size (e.g., 4TB, 8TB)
@@ -1088,7 +1089,7 @@ arg: --datadir.static-files <PATH> [action: Set] [num-args: 1] [aliases: datadir
 arg: --datadir.rocksdb <PATH> [action: Set] [num-args: 1] help: The absolute path to store `RocksDB` database in.
 arg: --datadir.pprof-dumps <PATH> [action: Set] [num-args: 1] help: The absolute path to store pprof dumps in.
 arg: --config <FILE> [action: Set] [num-args: 1] help: The path to the configuration file to use
-arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: optimism] [global] help: The chain this node is running
+arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: mantle] [global] help: The chain this node is running
 arg: --db.log-level <LOG_LEVEL> [action: Set] [num-args: 1] [possible: fatal, error, warn, notice, verbose, debug, trace, extra] help: Database logging level. Levels higher than "notice" require a debug build
 arg: --db.exclusive <EXCLUSIVE> [action: Set] [num-args: 1] [possible: true, false] help: Open environment in exclusive/monopolistic mode. Makes it possible to open a database on an NFS volume
 arg: --db.max-size <MAX_SIZE> [action: Set] [num-args: 1] help: Maximum database size (e.g., 4TB, 8TB)
@@ -1121,7 +1122,7 @@ arg: --datadir.static-files <PATH> [action: Set] [num-args: 1] [aliases: datadir
 arg: --datadir.rocksdb <PATH> [action: Set] [num-args: 1] help: The absolute path to store `RocksDB` database in.
 arg: --datadir.pprof-dumps <PATH> [action: Set] [num-args: 1] help: The absolute path to store pprof dumps in.
 arg: --config <FILE> [action: Set] [num-args: 1] help: The path to the configuration file to use
-arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: optimism] [global] help: The chain this node is running
+arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: mantle] [global] help: The chain this node is running
 arg: --db.log-level <LOG_LEVEL> [action: Set] [num-args: 1] [possible: fatal, error, warn, notice, verbose, debug, trace, extra] help: Database logging level. Levels higher than "notice" require a debug build
 arg: --db.exclusive <EXCLUSIVE> [action: Set] [num-args: 1] [possible: true, false] help: Open environment in exclusive/monopolistic mode. Makes it possible to open a database on an NFS volume
 arg: --db.max-size <MAX_SIZE> [action: Set] [num-args: 1] help: Maximum database size (e.g., 4TB, 8TB)
@@ -1153,7 +1154,7 @@ arg: --datadir.static-files <PATH> [action: Set] [num-args: 1] [aliases: datadir
 arg: --datadir.rocksdb <PATH> [action: Set] [num-args: 1] help: The absolute path to store `RocksDB` database in.
 arg: --datadir.pprof-dumps <PATH> [action: Set] [num-args: 1] help: The absolute path to store pprof dumps in.
 arg: --config <FILE> [action: Set] [num-args: 1] help: The path to the configuration file to use
-arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: optimism] [global] help: The chain this node is running
+arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: mantle] [global] help: The chain this node is running
 arg: --db.log-level <LOG_LEVEL> [action: Set] [num-args: 1] [possible: fatal, error, warn, notice, verbose, debug, trace, extra] help: Database logging level. Levels higher than "notice" require a debug build
 arg: --db.exclusive <EXCLUSIVE> [action: Set] [num-args: 1] [possible: true, false] help: Open environment in exclusive/monopolistic mode. Makes it possible to open a database on an NFS volume
 arg: --db.max-size <MAX_SIZE> [action: Set] [num-args: 1] help: Maximum database size (e.g., 4TB, 8TB)
@@ -1188,7 +1189,7 @@ arg: --datadir.static-files <PATH> [action: Set] [num-args: 1] [aliases: datadir
 arg: --datadir.rocksdb <PATH> [action: Set] [num-args: 1] help: The absolute path to store `RocksDB` database in.
 arg: --datadir.pprof-dumps <PATH> [action: Set] [num-args: 1] help: The absolute path to store pprof dumps in.
 arg: --config <FILE> [action: Set] [num-args: 1] help: The path to the configuration file to use
-arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: optimism] [global] help: The chain this node is running
+arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: mantle] [global] help: The chain this node is running
 arg: --db.log-level <LOG_LEVEL> [action: Set] [num-args: 1] [possible: fatal, error, warn, notice, verbose, debug, trace, extra] help: Database logging level. Levels higher than "notice" require a debug build
 arg: --db.exclusive <EXCLUSIVE> [action: Set] [num-args: 1] [possible: true, false] help: Open environment in exclusive/monopolistic mode. Makes it possible to open a database on an NFS volume
 arg: --db.max-size <MAX_SIZE> [action: Set] [num-args: 1] help: Maximum database size (e.g., 4TB, 8TB)
@@ -1218,7 +1219,7 @@ arg: --datadir.static-files <PATH> [action: Set] [num-args: 1] [aliases: datadir
 arg: --datadir.rocksdb <PATH> [action: Set] [num-args: 1] help: The absolute path to store `RocksDB` database in.
 arg: --datadir.pprof-dumps <PATH> [action: Set] [num-args: 1] help: The absolute path to store pprof dumps in.
 arg: --config <FILE> [action: Set] [num-args: 1] help: The path to the configuration file to use
-arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: optimism] [global] help: The chain this node is running
+arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: mantle] [global] help: The chain this node is running
 arg: --db.log-level <LOG_LEVEL> [action: Set] [num-args: 1] [possible: fatal, error, warn, notice, verbose, debug, trace, extra] help: Database logging level. Levels higher than "notice" require a debug build
 arg: --db.exclusive <EXCLUSIVE> [action: Set] [num-args: 1] [possible: true, false] help: Open environment in exclusive/monopolistic mode. Makes it possible to open a database on an NFS volume
 arg: --db.max-size <MAX_SIZE> [action: Set] [num-args: 1] help: Maximum database size (e.g., 4TB, 8TB)
@@ -1247,7 +1248,7 @@ arg: --datadir.static-files <PATH> [action: Set] [num-args: 1] [aliases: datadir
 arg: --datadir.rocksdb <PATH> [action: Set] [num-args: 1] help: The absolute path to store `RocksDB` database in.
 arg: --datadir.pprof-dumps <PATH> [action: Set] [num-args: 1] help: The absolute path to store pprof dumps in.
 arg: --config <FILE> [action: Set] [num-args: 1] help: The path to the configuration file to use
-arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: optimism] [global] help: The chain this node is running
+arg: --chain <CHAIN_OR_PATH> [action: Set] [num-args: 1] [default: mantle] [global] help: The chain this node is running
 arg: --db.log-level <LOG_LEVEL> [action: Set] [num-args: 1] [possible: fatal, error, warn, notice, verbose, debug, trace, extra] help: Database logging level. Levels higher than "notice" require a debug build
 arg: --db.exclusive <EXCLUSIVE> [action: Set] [num-args: 1] [possible: true, false] help: Open environment in exclusive/monopolistic mode. Makes it possible to open a database on an NFS volume
 arg: --db.max-size <MAX_SIZE> [action: Set] [num-args: 1] help: Maximum database size (e.g., 4TB, 8TB)
