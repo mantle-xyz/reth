@@ -35,7 +35,6 @@ pub trait FullEthApiServer:
         RpcHeader<Self::NetworkTypes>,
         TxTy<Self::Primitives>,
     > + FullEthApi
-    + Clone
 {
 }
 
@@ -48,7 +47,6 @@ impl<T> FullEthApiServer for T where
             RpcHeader<T::NetworkTypes>,
             TxTy<T::Primitives>,
         > + FullEthApi
-        + Clone
 {
 }
 
@@ -265,8 +263,11 @@ pub trait EthApi<
     #[method(name = "fillTransaction")]
     async fn fill_transaction(&self, request: TxReq) -> RpcResult<FillTransaction<RawTx>>;
 
-    /// Simulate arbitrary number of transactions at an arbitrary blockchain index, with the
-    /// optionality of state overrides
+    /// Simulate transactions at an arbitrary blockchain index, with the optionality of state
+    /// overrides.
+    ///
+    /// The request is bounded by [`CallManyBudget`](reth_rpc_eth_types::utils::CallManyBudget):
+    /// its calls share the RPC gas cap.
     #[method(name = "callMany")]
     async fn call_many(
         &self,
@@ -785,7 +786,6 @@ where
         request: RpcTxReq<T::NetworkTypes>,
     ) -> RpcResult<FillTransaction<TxTy<T::Primitives>>> {
         trace!(target: "rpc::eth", ?request, "Serving eth_fillTransaction");
-        let _permit = self.acquire_owned_blocking_io().await;
         Ok(EthTransactions::fill_transaction(self, request).await?)
     }
 
@@ -820,7 +820,6 @@ where
         block_overrides: Option<Box<BlockOverrides>>,
     ) -> RpcResult<U256> {
         trace!(target: "rpc::eth", ?request, ?block_number, "Serving eth_estimateGas");
-        let _permit = self.acquire_owned_blocking_io().await;
         Ok(EthCall::estimate_gas_at(
             self,
             request,

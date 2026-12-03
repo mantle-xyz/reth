@@ -5,7 +5,7 @@ use alloy_eips::BlockId;
 use alloy_evm::{call::CallError, overrides::StateOverrideError};
 use alloy_primitives::{Address, Bytes, B256, U256};
 use alloy_rpc_types_eth::{error::EthRpcErrorCode, request::TransactionInputError, BlockError};
-use alloy_sol_types::{ContractError, RevertReason};
+use alloy_sol_types::RevertReason;
 use alloy_transport::{RpcError, TransportErrorKind};
 pub use api::{AsEthApiError, FromEthApiError, FromEvmError, IntoEthApiError};
 use core::time::Duration;
@@ -224,6 +224,10 @@ pub enum EthApiError {
     /// Error thrown when trying to access block access list for blocks before Amsterdam
     #[error("Block access list not available for pre-Amsterdam blocks")]
     BlockAccessListNotAvailablePreAmsterdam,
+    /// Thrown when the calls of an `eth_callMany`, `trace_callMany` or `debug_traceCallMany`
+    /// request need more gas than the RPC gas cap they share.
+    #[error("the request's calls exceed the RPC gas cap of {0}")]
+    CallManyGasCapExceeded(u64),
     /// Any other error
     #[error("{0}")]
     Other(Box<dyn ToRpcError>),
@@ -298,6 +302,7 @@ impl From<EthApiError> for jsonrpsee_types::error::ErrorObject<'static> {
             EthApiError::EmptyRawTransactionData |
             EthApiError::InvalidBlockRange |
             EthApiError::RequestBeyondHead { .. } |
+            EthApiError::ExceedsMaxProofWindow |
             EthApiError::ConflictingFeeFieldsInRequest |
             EthApiError::Signing(_) |
             EthApiError::BothStateAndStateDiffInOverride(_) |
@@ -307,9 +312,6 @@ impl From<EthApiError> for jsonrpsee_types::error::ErrorObject<'static> {
             EthApiError::InvalidBytecode(_) => invalid_params_rpc_err(error.to_string()),
             EthApiError::InvalidTransaction(err) => err.into(),
             EthApiError::PoolError(err) => err.into(),
-            EthApiError::Internal(RethError::Provider(
-                reth_errors::ProviderError::StateAtBlockPruned(_),
-            )) => rpc_error_with_code(4444, error.to_string()),
             EthApiError::PrevrandaoNotSet |
             EthApiError::ExcessBlobGasNotSet |
             EthApiError::InvalidBlockData(_) |
@@ -353,16 +355,18 @@ impl From<EthApiError> for jsonrpsee_types::error::ErrorObject<'static> {
             EthApiError::Unsupported(msg) => internal_rpc_err(msg),
             EthApiError::InternalJsTracerError(msg) => internal_rpc_err(msg),
             EthApiError::InvalidParams(msg) => invalid_params_rpc_err(msg),
-            err @ EthApiError::ExecutionTimedOut(_) => rpc_error_with_code(
-                jsonrpsee_types::error::CALL_EXECUTION_FAILED_CODE,
-                err.to_string(),
-            ),
+            err @ (EthApiError::ExecutionTimedOut(_) | EthApiError::CallManyGasCapExceeded(_)) => {
+                rpc_error_with_code(
+                    jsonrpsee_types::error::CALL_EXECUTION_FAILED_CODE,
+                    err.to_string(),
+                )
+            }
             err @ (EthApiError::InternalBlockingTaskError | EthApiError::InternalEthError) => {
                 internal_rpc_err(err.to_string())
             }
             err @ EthApiError::TransactionInputError(_) => invalid_params_rpc_err(err.to_string()),
-            EthApiError::PrunedHistoryUnavailable { .. } | EthApiError::ExceedsMaxProofWindow => {
-                rpc_error_with_code(4444, error.to_string())
+            EthApiError::PrunedHistoryUnavailable { .. } => {
+                rpc_error_with_code(EthRpcErrorCode::PrunedHistory.code(), error.to_string())
             }
             EthApiError::Other(err) => err.to_rpc_error(),
             EthApiError::MuxTracerError(msg) => internal_rpc_err(msg.to_string()),
@@ -546,6 +550,11 @@ impl From<reth_errors::ProviderError> for EthApiError {
             ProviderError::SafeBlockNotFound => Self::HeaderNotFound(BlockId::safe()),
             ProviderError::BlockExpired { requested, earliest_available } => {
                 Self::PrunedHistoryUnavailable { requested, earliest_available }
+            }
+            ProviderError::InsufficientChangesets { requested, available }
+                if requested < *available.start() =>
+            {
+                Self::PrunedHistoryUnavailable { requested, earliest_available: *available.start() }
             }
             err => Self::Internal(err.into()),
         }
@@ -842,7 +851,12 @@ impl From<RpcInvalidTransactionError> for jsonrpsee_types::error::ErrorObject<'s
     fn from(err: RpcInvalidTransactionError) -> Self {
         match err {
             RpcInvalidTransactionError::Revert(revert) => {
-                rpc_err(revert.error_code(), revert.to_string(), Some(revert.output.as_ref()))
+                // include out data if some
+                rpc_err(
+                    revert.error_code(),
+                    revert.to_string(),
+                    revert.output.as_ref().map(|out| out.as_ref()),
+                )
             }
             RpcInvalidTransactionError::Other(err) => err.to_rpc_error(),
             err => rpc_err(err.error_code(), err.to_string(), None),
@@ -950,7 +964,9 @@ impl From<InvalidTransactionError> for RpcInvalidTransactionError {
 #[derive(Debug, Clone, thiserror::Error)]
 pub struct RevertError {
     /// The transaction output data
-    output: Bytes,
+    ///
+    /// Note: this is `None` if output was empty
+    output: Option<Bytes>,
 }
 
 // === impl RevertError ==
@@ -958,9 +974,13 @@ pub struct RevertError {
 impl RevertError {
     /// Wraps the output bytes
     ///
-    /// Note: this is intended to wrap an EVM revert output
-    pub const fn new(output: Bytes) -> Self {
-        Self { output }
+    /// Note: this is intended to wrap a revm output
+    pub fn new(output: Bytes) -> Self {
+        if output.is_empty() {
+            Self { output: None }
+        } else {
+            Self { output: Some(output) }
+        }
     }
 
     /// Returns error code to return for this error.
@@ -972,12 +992,10 @@ impl RevertError {
 impl std::fmt::Display for RevertError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("execution reverted")?;
-        if !self.output.is_empty() &&
-            let Some(reason) = RevertReason::decode(&self.output)
-        {
+        if let Some(reason) = self.output.as_ref().and_then(|out| RevertReason::decode(out)) {
             let error = reason.to_string();
             let mut error = error.as_str();
-            if matches!(reason, RevertReason::ContractError(ContractError::Revert(_))) {
+            if reason.is_revert() {
                 // we strip redundant `revert: ` prefix from the revert reason
                 error = error.trim_start_matches("revert: ");
             }
@@ -1181,9 +1199,7 @@ mod tests {
         let cases = [
             (EthApiError::TracingTransactionNotFound, "transaction not found"),
             (
-                EthApiError::TracingBlockNotFound(BlockId::hash(b256!(
-                    "0x0000000000000000000000000000000000000000000000000000000000000001"
-                ))),
+                EthApiError::TracingBlockNotFound(BlockId::hash(B256::with_last_byte(1))),
                 "block 0x0000000000000000000000000000000000000000000000000000000000000001 not found",
             ),
             (EthApiError::GenesisNotTraceable, "genesis is not traceable"),
@@ -1249,6 +1265,28 @@ mod tests {
     }
 
     #[test]
+    fn pruned_state_errors_use_history_unavailable_code() {
+        use reth_errors::ProviderError;
+
+        let err = EthApiError::from(ProviderError::InsufficientChangesets {
+            requested: 1,
+            available: 43..=48,
+        })
+        .into_rpc_err();
+        assert_eq!(err.code(), 4444);
+        assert_eq!(err.message(), "pruned history unavailable: requested 1, earliest available 43");
+
+        for requested in [43, 49] {
+            let err = EthApiError::from(ProviderError::InsufficientChangesets {
+                requested,
+                available: 43..=48,
+            })
+            .into_rpc_err();
+            assert_eq!(err.code(), -32603);
+        }
+    }
+
+    #[test]
     fn receipts_not_found_message() {
         let err: jsonrpsee_types::error::ErrorObject<'static> =
             EthApiError::ReceiptsNotFound(BlockId::hash(b256!(
@@ -1295,25 +1333,5 @@ mod tests {
         let err = RevertError::new(revert.abi_encode().into());
         let msg = err.to_string();
         assert_eq!(msg, "execution reverted: test_revert_reason");
-    }
-
-    #[test]
-    fn empty_revert_err_has_empty_data() {
-        let err: jsonrpsee_types::error::ErrorObject<'static> =
-            RpcInvalidTransactionError::Revert(RevertError::new(Bytes::new())).into();
-        assert_eq!(err.code(), 3);
-        assert_eq!(err.message(), "execution reverted");
-        assert_eq!(err.data().unwrap().get(), "\"0x\"");
-    }
-
-    #[test]
-    fn pruned_state_and_proof_window_use_pruned_history_code() {
-        for err in [
-            EthApiError::ExceedsMaxProofWindow,
-            EthApiError::from(reth_errors::ProviderError::StateAtBlockPruned(7)),
-        ] {
-            let err: jsonrpsee_types::error::ErrorObject<'static> = err.into();
-            assert_eq!(err.code(), 4444);
-        }
     }
 }

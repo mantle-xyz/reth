@@ -558,6 +558,7 @@ mod tests {
         state::{AccountOverride, EvmOverrides, StateOverride},
         Bundle, TransactionRequest,
     };
+    use alloy_rpc_types_trace::parity::TraceType;
     use jsonrpsee_types::error::INVALID_PARAMS_CODE;
     use rand::Rng;
     use reth_chain_state::CanonStateSubscriptions;
@@ -574,11 +575,12 @@ mod tests {
         node::RpcNodeCoreAdapter,
         EthApiServer,
     };
-    use reth_rpc_eth_types::RpcInvalidTransactionError;
+    use reth_rpc_eth_types::{EthConfig, RpcInvalidTransactionError};
+    use reth_rpc_server_types::constants::DEFAULT_MAX_CALL_MANY_CALLS;
     use reth_storage_api::{
-        BalProvider, BlockReader, BlockReaderIdExt, NodePrimitivesProvider, StateProviderFactory,
+        BalProvider, BlockReaderIdExt, NodePrimitivesProvider, StateProviderFactory,
     };
-    use reth_tasks::cancel::is_cancelled;
+    use reth_tasks::{cancel::is_cancelled, pool::BlockingTaskGuard, Runtime};
     use reth_testing_utils::generators;
     use reth_transaction_pool::test_utils::{testing_pool, TestPool};
     use std::time::{Duration, Instant};
@@ -594,9 +596,9 @@ mod tests {
                 Receipt = reth_ethereum_primitives::Receipt,
                 Header = alloy_consensus::Header,
                 Transaction = reth_ethereum_primitives::TransactionSigned,
-            > + BlockReader
-            + ChainSpecProvider<ChainSpec = ChainSpec>
-            + StateProviderFactory
+            > + ChainSpecProvider<ChainSpec = ChainSpec>
+            + StateProviderFactory<Primitives = reth_ethereum_primitives::EthPrimitives>
+            + NodePrimitivesProvider<Primitives = reth_ethereum_primitives::EthPrimitives>
             + CanonStateSubscriptions<Primitives = reth_ethereum_primitives::EthPrimitives>
             + StageCheckpointReader
             + PruneCheckpointReader
@@ -740,10 +742,36 @@ mod tests {
             api.eth_api_settings()
         }
 
+        fn assert_settings(actual: &EthApiSettings, expected: &EthApiSettings) {
+            assert_eq!(actual.proof_permits, expected.proof_permits);
+            assert_eq!(actual.max_batch_size, expected.max_batch_size);
+            assert_eq!(actual.max_blocking_io_requests, expected.max_blocking_io_requests);
+            assert_eq!(actual.cache_computed_bals, expected.cache_computed_bals);
+            assert_eq!(actual.gas_cap, expected.gas_cap);
+            assert_eq!(actual.max_simulate_blocks, expected.max_simulate_blocks);
+            assert_eq!(
+                actual.compute_state_root_for_eth_simulate,
+                expected.compute_state_root_for_eth_simulate
+            );
+            assert_eq!(actual.eth_proof_window, expected.eth_proof_window);
+            assert_eq!(actual.pending_block_kind, expected.pending_block_kind);
+            assert_eq!(
+                actual.send_raw_transaction_sync_timeout,
+                expected.send_raw_transaction_sync_timeout
+            );
+            assert_eq!(actual.evm_memory_limit, expected.evm_memory_limit);
+            assert_eq!(actual.force_blob_sidecar_upcasting, expected.force_blob_sidecar_upcasting);
+            assert_eq!(
+                actual.sender_recovery_cache.is_some(),
+                expected.sender_recovery_cache.is_some()
+            );
+        }
+
         let default_api = build_test_eth_api(MockEthProvider::default());
-        assert_eq!(settings(&default_api), &EthApiSettings::default());
+        assert_settings(settings(&default_api), &EthApiSettings::default());
 
         let expected = EthApiSettings {
+            sender_recovery_cache: Some(reth_evm::SenderRecoveryCache::new(16)),
             proof_permits: 3,
             max_batch_size: 5,
             max_blocking_io_requests: 7,
@@ -767,6 +795,7 @@ mod tests {
             cache_computed_bals: true,
             ..Default::default()
         })
+        .sender_recovery_cache(expected.sender_recovery_cache.clone())
         .proof_permits(expected.proof_permits)
         .max_batch_size(expected.max_batch_size)
         .max_blocking_io_requests(expected.max_blocking_io_requests)
@@ -780,7 +809,7 @@ mod tests {
         .force_blob_sidecar_upcasting(expected.force_blob_sidecar_upcasting)
         .build();
 
-        assert_eq!(settings(&api), &expected);
+        assert_settings(settings(&api), &expected);
         assert_eq!(
             api.inner.blocking_io_request_semaphore().available_permits(),
             expected.max_blocking_io_requests
@@ -1013,6 +1042,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn call_many_methods_limit_calls_and_share_gas_cap() {
+        let provider = MockEthProvider::default();
+        let header = Header { number: 1, gas_limit: 30_000_000, ..Default::default() };
+        provider.add_block(header.hash_slow(), Block { header, body: BlockBody::default() });
+        // Loops until it runs out of gas.
+        let looping = Address::with_last_byte(0x43);
+        provider.add_account(
+            looping,
+            ExtendedAccount::new(0, U256::ZERO).with_bytecode(alloy_primitives::bytes!("5b600056")),
+        );
+        // A transfer to an empty account uses 21_000 gas, so a third one only gets 8_000 and a
+        // loop after one transfer runs out of the 29_000 left.
+        let api = build_test_eth_api_with_gas_cap(provider, 50_000);
+        let trace_api =
+            crate::TraceApi::new(api.clone(), BlockingTaskGuard::new(1), EthConfig::default());
+        let debug_api = crate::DebugApi::new(
+            api.clone(),
+            BlockingTaskGuard::new(1),
+            &Runtime::test(),
+            futures::stream::empty(),
+        );
+        let transfer = TransactionRequest::default().to(Address::with_last_byte(0x42));
+        let transfers = |calls| vec![transfer.clone(); calls];
+        let transfer_and_loop = vec![transfer.clone(), TransactionRequest::default().to(looping)];
+        let bundles = |calls: Vec<TransactionRequest>| {
+            vec![Bundle { transactions: calls, block_override: None }]
+        };
+        let trace_calls = |calls: Vec<TransactionRequest>| {
+            calls
+                .into_iter()
+                .map(|call| (call, std::iter::once(TraceType::Trace).collect()))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            EthCall::call_many(&api, bundles(transfers(2)), None, None).await.unwrap()[0].len(),
+            2
+        );
+        assert_eq!(
+            trace_api.trace_call_many(trace_calls(transfers(2)), None).await.unwrap().len(),
+            2
+        );
+        assert_eq!(
+            debug_api.debug_trace_call_many(bundles(transfers(2)), None, None).await.unwrap()[0]
+                .len(),
+            2
+        );
+
+        let gas_cap_err = "the request's calls exceed the RPC gas cap of 50000";
+        for (calls, tx_index) in [(transfers(3), 2), (transfer_and_loop, 1)] {
+            assert_eq!(
+                EthCall::call_many(&api, bundles(calls.clone()), None, None)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                format!("call_many error in bundle 0 and transaction {tx_index}: {gas_cap_err}")
+            );
+            assert_eq!(
+                trace_api
+                    .trace_call_many(trace_calls(calls.clone()), None)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                gas_cap_err
+            );
+            assert_eq!(
+                debug_api
+                    .debug_trace_call_many(bundles(calls), None, None)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                gas_cap_err
+            );
+        }
+
+        let too_many = transfers(DEFAULT_MAX_CALL_MANY_CALLS + 1);
+        let limit_err = "call count 1025 exceeds limit 1024";
+        assert_eq!(
+            EthCall::call_many(&api, bundles(too_many.clone()), None, None)
+                .await
+                .unwrap_err()
+                .to_string(),
+            limit_err
+        );
+        assert_eq!(
+            trace_api
+                .trace_call_many(trace_calls(too_many.clone()), None)
+                .await
+                .unwrap_err()
+                .to_string(),
+            limit_err
+        );
+        assert_eq!(
+            debug_api
+                .debug_trace_call_many(bundles(too_many), None, None)
+                .await
+                .unwrap_err()
+                .to_string(),
+            limit_err
+        );
+    }
+
+    #[tokio::test]
     /// Requesting no block should result in a default response
     async fn test_fee_history_no_block_requested() {
         let block_count = 10;
@@ -1193,9 +1325,75 @@ mod tests {
         }
     }
 
-    /// `eth_estimateGas` waits for a blocking IO permit, like `eth_call`.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn estimate_gas_takes_blocking_io_permit() {
+    #[tokio::test]
+    async fn estimate_gas_respects_rpc_gas_cap() {
+        const LOW_GAS_CAP: u64 = 50_000;
+        const HIGH_GAS_CAP: u64 = 200_000;
+        // Revert unless GAS > 60_000. Retrying above the RPC cap would succeed and
+        // incorrectly turn the revert into an out-of-gas error.
+        let code = Bytes::from_static(&[
+            0x5a, 0x61, 0xea, 0x60, 0x10, 0x60, 0x0d, 0x57, 0x60, 0x00, 0x60, 0x00, 0xfd, 0x5b,
+            0x00,
+        ]);
+        let sender = Address::repeat_byte(0x11);
+        let contract = Address::repeat_byte(0xaa);
+        let mut state_override = StateOverride::default();
+        state_override.insert(contract, AccountOverride { code: Some(code), ..Default::default() });
+        let overrides = EvmOverrides::state(Some(state_override));
+        let at = BlockId::latest();
+
+        for chain_spec in [
+            ChainSpecBuilder::mainnet().cancun_activated().build(),
+            ChainSpecBuilder::mainnet().osaka_activated().build(),
+            ChainSpecBuilder::mainnet().amsterdam_activated().build(),
+        ] {
+            let provider = MockEthProvider::default().with_chain_spec(chain_spec);
+            provider.add_account(sender, ExtendedAccount::new(0, U256::MAX));
+            provider.add_block(
+                B256::repeat_byte(0x42),
+                Block {
+                    header: Header {
+                        number: 1,
+                        gas_limit: 30_000_000,
+                        excess_blob_gas: Some(0),
+                        ..Default::default()
+                    },
+                    body: BlockBody::default(),
+                },
+            );
+
+            for gas in [None, Some(1_000_000)] {
+                let request = TransactionRequest {
+                    gas,
+                    ..TransactionRequest::default().with_from(sender).with_to(contract)
+                };
+                let capped = build_test_eth_api_with_gas_cap(provider.clone(), LOW_GAS_CAP);
+                let err = EthCall::estimate_gas_at(&capped, request.clone(), at, overrides.clone())
+                    .await
+                    .expect_err("estimation above the RPC gas cap must fail");
+                assert!(
+                    matches!(
+                        err.as_invalid_transaction(),
+                        Some(RpcInvalidTransactionError::Revert(_))
+                    ),
+                    "{err}"
+                );
+
+                for gas_cap in [HIGH_GAS_CAP, 0] {
+                    let relaxed = build_test_eth_api_with_gas_cap(provider.clone(), gas_cap);
+                    let estimated =
+                        EthCall::estimate_gas_at(&relaxed, request.clone(), at, overrides.clone())
+                            .await
+                            .expect("same call fits under a higher or unlimited RPC gas cap");
+                    assert!(estimated > U256::from(LOW_GAS_CAP), "{estimated}");
+                    assert!(estimated <= U256::from(HIGH_GAS_CAP), "{estimated}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn estimate_gas_transfer_respects_rpc_gas_cap() {
         let provider = MockEthProvider::default();
         provider.add_block(
             B256::repeat_byte(0x42),
@@ -1204,27 +1402,50 @@ mod tests {
                 body: BlockBody::default(),
             },
         );
-        let api = EthApiBuilder::new(
-            provider.clone(),
-            testing_pool(),
-            NoopNetwork::default(),
-            EthEvmConfig::new(provider.chain_spec()),
-        )
-        .max_blocking_io_requests(1)
-        .build();
         let request = TransactionRequest::default().with_to(Address::repeat_byte(0xaa));
+        let at = BlockId::latest();
 
-        let permit = api.acquire_owned_blocking_io().await.unwrap();
-        assert!(tokio::time::timeout(
-            std::time::Duration::from_millis(200),
-            EthApiServer::estimate_gas(&api, request.clone(), None, None, None)
-        )
-        .await
-        .is_err());
+        let capped = build_test_eth_api_with_gas_cap(provider.clone(), 20_999);
+        let err = EthCall::estimate_gas_at(&capped, request.clone(), at, EvmOverrides::default())
+            .await
+            .expect_err("the transfer shortcut must respect the RPC gas cap");
+        assert!(
+            matches!(
+                err.as_invalid_transaction(),
+                Some(RpcInvalidTransactionError::GasRequiredExceedsAllowance { gas_limit: 20_999 })
+            ),
+            "{err}"
+        );
 
-        drop(permit);
-        let estimated = EthApiServer::estimate_gas(&api, request, None, None, None).await.unwrap();
+        let sufficient = build_test_eth_api_with_gas_cap(provider, 21_000);
+        let estimated = EthCall::estimate_gas_at(&sufficient, request, at, EvmOverrides::default())
+            .await
+            .unwrap();
         assert_eq!(estimated, U256::from(21_000));
     }
 
+    #[tokio::test]
+    async fn header_responses_omit_size_while_blocks_keep_it() {
+        let provider = MockEthProvider::default();
+        let block = Block {
+            header: Header { number: 1, ..Default::default() },
+            body: BlockBody::default(),
+        };
+        let hash = block.header.hash_slow();
+        let block_size = alloy_rlp::encode(&block).len();
+        provider.add_block(hash, block);
+
+        let api = build_test_eth_api(provider);
+        for block_id in [BlockId::number(1), BlockId::hash(hash)] {
+            let header = EthBlocks::rpc_block_header(&api, block_id).await.unwrap().unwrap();
+            let response = serde_json::to_value(&header).unwrap();
+            assert!(response.get("size").is_none());
+        }
+
+        for full in [false, true] {
+            let block =
+                EthBlocks::rpc_block(&api, BlockId::number(1), full).await.unwrap().unwrap();
+            assert_eq!(block.header.size, Some(U256::from(block_size)));
+        }
+    }
 }

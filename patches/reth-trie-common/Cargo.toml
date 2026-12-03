@@ -1,12 +1,12 @@
 [package]
 name = "reth-trie-common"
-version = "2.6.0"
+version = "2.8.1"
 edition.workspace = true
 homepage.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Commonly used types for trie usage in reth. [MANTLE PATCH: backport reth#28091 on ethereum-optimism/reth op-v2.6.0-1]"
+description = "Commonly used types for trie usage in reth. [MANTLE PATCH: backport reth#28091 on ethereum-optimism/reth op-v2.8.1-0]"
 
 [lints]
 workspace = true
@@ -48,7 +48,7 @@ rayon = { workspace = true, optional = true }
 
 [dev-dependencies]
 reth-primitives-traits = { workspace = true, features = ["serde"] }
-reth-codecs.workspace = true
+reth-codecs = { workspace = true, features = ["alloy"] }
 alloy-eips.workspace = true
 alloy-genesis.workspace = true
 
@@ -104,7 +104,7 @@ serde = [
     "revm/serde",
     "alloy-eips/serde",
 ]
-reth-codec = ["dep:reth-codecs", "dep:bytes", "dep:arrayvec"]
+reth-codec = ["dep:reth-codecs", "reth-codecs/alloy", "dep:bytes", "dep:arrayvec"]
 serde-bincode-compat = [
     "serde",
     "alloy-consensus/serde-bincode-compat",

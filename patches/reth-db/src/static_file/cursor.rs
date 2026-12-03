@@ -27,9 +27,6 @@ impl<'a> StaticFileCursor<'a> {
     }
 
     /// Gets a row of values.
-    ///
-    /// Returns `None` if the requested row is absent. Read and decompression failures are returned
-    /// as errors.
     pub fn get(
         &mut self,
         key_or_num: KeyOrNumber<'_>,
@@ -39,7 +36,7 @@ impl<'a> StaticFileCursor<'a> {
             return Ok(None)
         }
 
-        match key_or_num {
+        let row = match key_or_num {
             KeyOrNumber::Key(_) => unimplemented!(),
             KeyOrNumber::Number(n) => match self.jar().user_header().start() {
                 Some(offset) => {
@@ -51,7 +48,9 @@ impl<'a> StaticFileCursor<'a> {
                 None => Ok(None),
             },
         }
-        .map_err(ProviderError::other)
+        .unwrap_or(None);
+
+        Ok(row)
     }
 
     /// Gets one column value from a row.

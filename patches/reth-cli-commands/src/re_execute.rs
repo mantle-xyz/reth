@@ -28,7 +28,7 @@ use reth_revm::{
     },
 };
 use reth_stages::stages::calculate_gas_used_from_headers;
-use reth_storage_api::{ChangeSetReader, DBProvider, StorageChangeSetReader};
+use reth_storage_api::{ChangeSetReader, DBProvider, StateProvider, StorageChangeSetReader};
 use std::{
     collections::HashMap,
     sync::{
@@ -164,7 +164,8 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + Hardforks + EthereumHardforks>
                         })?;
                         eyre::Ok(StateProviderDatabase(
                             state_provider_factory
-                                .state_provider_from_database(provider, hash),
+                                .state_provider_from_database(provider, hash)
+                                .into_evm_state_provider(),
                         ))
                     }
                 };
@@ -177,10 +178,10 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + Hardforks + EthereumHardforks>
                     // Atomically grab the next chunk of blocks.
                     let chunk_start =
                         next_block.fetch_add(blocks_per_chunk, Ordering::Relaxed);
-                    if chunk_start > max_block {
+                    if chunk_start >= max_block {
                         break;
                     }
-                    let chunk_end = (chunk_start + blocks_per_chunk).min(max_block + 1);
+                    let chunk_end = (chunk_start + blocks_per_chunk).min(max_block);
 
                     let mut executor = evm_config.batch_executor(db_at(chunk_start - 1)?);
                     let mut executor_created = Instant::now();

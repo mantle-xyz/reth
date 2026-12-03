@@ -1,12 +1,12 @@
 [package]
 name = "reth-db-api"
-version = "2.6.0"
+version = "2.8.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-description = "Database abstraction used in reth. [MANTLE PATCH: backport reth#28067 on ethereum-optimism/reth op-v2.6.0-1]"
+description = "Database abstraction used in reth. [MANTLE PATCH: backport reth#28067 on ethereum-optimism/reth op-v2.8.1-0]"
 
 [lints]
 workspace = true
@@ -14,7 +14,7 @@ workspace = true
 [dependencies]
 # reth
 reth-codecs.workspace = true
-reth-db-models = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.6.0-1", default-features = false, features = ["serde", "reth-codec"] }
+reth-db-models = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-0", default-features = false, features = ["serde", "reth-codec"] }
 reth-ethereum-primitives = { workspace = true, features = ["serde", "reth-codec"] }
 reth-primitives-traits = { workspace = true, features = ["serde", "reth-codec"] }
 reth-stages-types = { workspace = true, features = ["serde", "reth-codec"] }
@@ -47,7 +47,7 @@ proptest = { workspace = true, optional = true }
 [dev-dependencies]
 # reth libs with arbitrary
 reth-codecs = { workspace = true, features = ["test-utils"] }
-reth-db-models = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.6.0-1", default-features = false, features = ["arbitrary"] }
+reth-db-models = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-0", default-features = false, features = ["arbitrary"] }
 
 alloy-primitives = { workspace = true, features = ["rand"] }
 rand.workspace = true

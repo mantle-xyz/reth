@@ -7,18 +7,19 @@
 )]
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
-// Vendored upstream code; upstream keeps the `unnameable-types` lint off.
-#![allow(unnameable_types)]
 #![cfg_attr(not(feature = "std"), no_std)]
 
 extern crate alloc;
+
+// Used directly only by the `eip1186` feature and tests.
+use alloy_consensus as _;
 
 mod execution_witness;
 pub use execution_witness::ExecutionWitnessMode;
 
 /// Lazy initialization wrapper for trie data.
 mod trie_data;
-pub use trie_data::{ComputedTrieData, LazyTrieData, SortedTrieData};
+pub use trie_data::{LazyTrieData, SortedTrieData};
 
 /// In-memory hashed state.
 mod hashed_state;
@@ -49,8 +50,8 @@ pub use key::{KeccakKeyHasher, KeyHasher};
 
 mod nibbles;
 pub use nibbles::{
-    Nibbles, PackedStoredNibbles, PackedStoredNibblesSubKey, StoredNibbles, StoredNibblesSubKey,
-    depth_first_cmp,
+    depth_first_cmp, Nibbles, PackedStoredNibbles, PackedStoredNibblesSubKey, StoredNibbles,
+    StoredNibblesSubKey,
 };
 
 mod storage;
@@ -104,5 +105,5 @@ pub mod serde_bincode_compat {
 
 /// Re-export
 pub use alloy_trie::{
-    BranchNodeCompact, EMPTY_ROOT_HASH, HashBuilder, TrieMask, TrieMaskIter, nodes::*, proof,
+    nodes::*, proof, BranchNodeCompact, HashBuilder, TrieMask, TrieMaskIter, EMPTY_ROOT_HASH,
 };

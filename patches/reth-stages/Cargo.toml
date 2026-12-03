@@ -1,12 +1,12 @@
 [package]
 name = "reth-stages"
-version = "2.6.0"
+version = "2.8.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-description = "Staged syncing primitives used in reth. [MANTLE PATCH: backport reth#27676, reth#28067 on ethereum-optimism/reth op-v2.6.0-1]"
+description = "Staged syncing primitives used in reth. [MANTLE PATCH: backport reth#27676, reth#28067 on ethereum-optimism/reth op-v2.8.1-0]"
 
 [lints]
 workspace = true
@@ -19,12 +19,12 @@ reth-config.workspace = true
 reth-consensus.workspace = true
 reth-db.workspace = true
 reth-db-api.workspace = true
-reth-etl = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.6.0-1" }
-reth-libmdbx = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.6.0-1" }
+reth-etl = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-0" }
+reth-libmdbx = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-0" }
 reth-evm = { workspace = true, features = ["metrics"] }
-reth-era-downloader = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.6.0-1" }
-reth-era-utils = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.6.0-1" }
-reth-era = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.6.0-1" }
+reth-era-downloader = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-0" }
+reth-era-utils = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-0" }
+reth-era = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-0" }
 reth-exex.workspace = true
 reth-fs-util.workspace = true
 reth-network-p2p.workspace = true
@@ -89,7 +89,7 @@ alloy-genesis.workspace = true
 alloy-eips.workspace = true
 alloy-primitives = { workspace = true, features = ["getrandom", "rand"] }
 reth-db-common.workspace = true
-reth-tracing = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.6.0-1" }
+reth-tracing = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-0" }
 
 tokio = { workspace = true, features = ["rt", "sync", "macros"] }
 assert_matches.workspace = true
