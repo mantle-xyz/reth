@@ -19,6 +19,7 @@ use alloy_primitives::{B64, B256};
 use op_alloy_consensus::{
     EIP1559ParamError, decode_eip_1559_params, decode_holocene_extra_data, decode_jovian_extra_data,
 };
+use reth_chainspec::EthereumHardforks;
 use reth_consensus::{Consensus, ConsensusError, FullConsensus, HeaderValidator, ReceiptRootBloom};
 use reth_consensus_common::validation::{
     MAX_RLP_BLOCK_SIZE, validate_against_parent_eip1559_base_fee,
@@ -1223,7 +1224,7 @@ mod tests {
         // Pass the WRONG (unstripped) pre-computed root — Mantle should ignore it
         // and re-compute with strip, matching the header.
         let post_exec =
-            <OpBeaconConsensus<OpChainSpec> as FullConsensus<OpPrimitives>>::validate_block_post_execution(
+            <OpBeaconConsensus as FullConsensus<OpPrimitives>>::validate_block_post_execution(
                 &mantle_consensus,
                 &block,
                 &result,
@@ -1237,7 +1238,7 @@ mod tests {
         // used, so validation should FAIL with receipt root mismatch.
         let op_consensus = OpBeaconConsensus::new(OP_MAINNET.clone());
         let post_exec_op =
-            <OpBeaconConsensus<OpChainSpec> as FullConsensus<OpPrimitives>>::validate_block_post_execution(
+            <OpBeaconConsensus as FullConsensus<OpPrimitives>>::validate_block_post_execution(
                 &op_consensus,
                 &block,
                 &result,

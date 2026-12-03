@@ -1956,7 +1956,7 @@ mod tests {
             historical_rpc_cutoff: Some(90_000_001),
             ..Default::default()
         });
-        let builder = node.add_ons_builder::<op_alloy_network::Optimism>();
+        let builder = node.add_ons_builder();
         assert_eq!(builder.historical_rpc.as_deref(), Some("http://history:8545"));
         assert_eq!(builder.historical_rpc_cutoff, Some(90_000_001));
     }

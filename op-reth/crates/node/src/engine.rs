@@ -1,5 +1,6 @@
 use alloy_consensus::BlockHeader;
 use alloy_primitives::keccak256;
+use reth_chainspec::EthereumHardforks;
 use reth_consensus::ConsensusError;
 use reth_node_api::{
     EngineApiValidator, InsertBlockErrorKind, PayloadValidator,

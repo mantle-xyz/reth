@@ -108,38 +108,6 @@ impl OpGasLimitConfig {
     }
 }
 
-/// Contains the Gas Limit configuration for the OP builder (`miner_setGasLimit`).
-///
-/// Cloning shares the value: the miner API writes it, and both the payload builder and the pool's
-/// validator read it.
-#[derive(Debug, Clone, Default)]
-pub struct OpGasLimitConfig {
-    /// The gas budget of the blocks this node builds. 0 means unset.
-    gas_limit: Arc<AtomicU64>,
-}
-
-impl OpGasLimitConfig {
-    /// Creates a new Gas Limit configuration with the given gas budget.
-    pub fn new(max_gas_limit: u64) -> Self {
-        let this = Self::default();
-        this.set_gas_limit(max_gas_limit);
-        this
-    }
-    /// Returns the gas budget, if any.
-    pub fn gas_limit(&self) -> Option<u64> {
-        let val = self.gas_limit.load(Ordering::Relaxed);
-        if val == 0 { None } else { Some(val) }
-    }
-    /// Sets the gas budget. 0 means unset.
-    pub fn set_gas_limit(&self, gas_limit: u64) {
-        self.gas_limit.store(gas_limit, Ordering::Relaxed);
-    }
-    /// Caps `block_gas_limit` at the gas budget, if one is set.
-    pub fn cap(&self, block_gas_limit: u64) -> u64 {
-        self.gas_limit().map_or(block_gas_limit, |limit| limit.min(block_gas_limit))
-    }
-}
-
 /// Tracks additional infos for the current block.
 #[derive(Debug, Default)]
 pub struct OpL1BlockInfo {
@@ -356,16 +324,6 @@ where
             return TransactionValidationOutcome::Invalid(
                 transaction,
                 InvalidPoolTransactionError::ExceedsGasLimit(gas_limit, effective_limit),
-            );
-        }
-
-        // Apply the operator's limit too, if that is lower, as the payload builder does. This limit
-        // is local to this node, so unlike the check above it isn't reported as a bad transaction.
-        let build_gas_limit = self.build_gas_limit().saturating_sub(L1_INFO_GAS_OVERHEAD);
-        if gas_limit > build_gas_limit {
-            return TransactionValidationOutcome::Invalid(
-                transaction,
-                InvalidPoolTransactionError::MaxTxGasLimitExceeded(gas_limit, build_gas_limit),
             );
         }
 

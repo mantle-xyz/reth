@@ -11,7 +11,7 @@ use alloy_consensus::{BlockHeader, Sealable, Transaction, Typed2718, transaction
 use alloy_eips::eip2718::Encodable2718;
 use alloy_evm::Evm as AlloyEvm;
 use alloy_op_evm::block::is_invalid_payload_error;
-use alloy_primitives::{Address, B256, Sealed, U256};
+use alloy_primitives::{Address, Sealed, U256};
 use alloy_rlp::Encodable;
 use alloy_rpc_types_debug::ExecutionWitness;
 use alloy_rpc_types_engine::PayloadId;
@@ -21,7 +21,7 @@ use op_alloy_consensus::{
 };
 use op_revm::{L1BlockInfo, constants::L1_BLOCK_CONTRACT};
 use reth_basic_payload_builder::*;
-use reth_chainspec::ChainSpecProvider;
+use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
 use reth_evm::{
     Database,
     execute::{
@@ -454,7 +454,7 @@ impl<Txs> OpBuilder<'_, Txs> {
             let block_number = builder.evm_mut().block().number().saturating_to();
             let entries = builder.executor_mut().take_post_exec_entries();
             let refund_gas = total_gas_refund(&entries);
-            try_include_post_exec_tx::<N::SignedTx, _>(block_number, entries, |tx| {
+            try_include_post_exec_tx::<OpTransactionSigned, _>(block_number, entries, |tx| {
                 let tx_rlp_length = tx.length();
                 builder
                     .execute_transaction(tx)
