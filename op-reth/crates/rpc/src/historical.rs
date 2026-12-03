@@ -709,9 +709,9 @@ mod tests {
     use reth_node_builder::rpc::RethRpcMiddleware;
     use reth_storage_api::noop::NoopProvider;
     use serde_json::json;
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicUsize, Ordering},
+    use std::{
+        cell::Cell,
+        sync::{Mutex, Once},
     };
     use tower::layer::util::Identity;
 
@@ -829,10 +829,17 @@ mod tests {
         json["error"]["message"].as_str().unwrap().to_string()
     }
 
-    /// A [`tracing::Subscriber`] that counts WARN-level events.
-    struct WarnCounter {
-        warns: Arc<AtomicUsize>,
+    thread_local! {
+        /// WARN events counted by [`WarnCounter`] on this thread.
+        static WARNS: Cell<usize> = const { Cell::new(0) };
     }
+
+    /// A global [`tracing::Subscriber`] that counts WARN-level events per thread.
+    ///
+    /// Global rather than scoped: with a single scoped dispatcher, tracing-core takes a callsite's
+    /// interest from the thread that reaches it first, so a `warn!` first hit by another test
+    /// thread stays disabled and the count reads 0.
+    struct WarnCounter;
 
     impl tracing::Subscriber for WarnCounter {
         fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
@@ -849,7 +856,7 @@ mod tests {
 
         fn event(&self, event: &tracing::Event<'_>) {
             if *event.metadata().level() == tracing::Level::WARN {
-                self.warns.fetch_add(1, Ordering::SeqCst);
+                WARNS.with(|warns| warns.set(warns.get() + 1));
             }
         }
 
@@ -860,15 +867,14 @@ mod tests {
 
     /// Runs `fut` on a current-thread runtime and returns the number of WARN events emitted.
     fn warns_during<F: Future<Output = ()>>(fut: F) -> usize {
-        let warns = Arc::new(AtomicUsize::new(0));
-        tracing::subscriber::with_default(WarnCounter { warns: warns.clone() }, || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(fut)
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            tracing::subscriber::set_global_default(WarnCounter)
+                .expect("no other global subscriber in this test binary");
         });
-        warns.load(Ordering::SeqCst)
+        WARNS.with(|warns| warns.set(0));
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(fut);
+        WARNS.with(Cell::get)
     }
 
     /// Failed unknown-hash lookups use local RPC; known history keeps the remote error.
