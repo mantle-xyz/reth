@@ -30,6 +30,7 @@
 
 mod admin;
 mod aliases;
+mod chain_config;
 mod debug;
 mod engine;
 pub mod eth;
@@ -46,7 +47,7 @@ mod web3;
 
 pub use admin::AdminApi;
 pub use aliases::*;
-pub use debug::DebugApi;
+pub use debug::{DebugApi, JsTraceInterrupt};
 pub use engine::{EngineApi, EngineEthApi};
 pub use eth::{helpers::SyncListener, EthApi, EthApiBuilder, EthBundle, EthFilter, EthPubSub};
 pub use miner::MinerApi;

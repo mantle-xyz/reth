@@ -11,7 +11,7 @@
 //!    `build_payload` signature verbatim).
 //! 3. A fresh [`JobCancel`] and a `watch::channel(None)` are created. A tokio task is spawned that
 //!    drives [`PreconfPayloadBuilder::build_payload`] to completion, then sends the final
-//!    `Option<OpBuiltPayload<N>>` into the watch sender. On error the sender is dropped (without
+//!    `Option<OpBuiltPayload>` into the watch sender. On error the sender is dropped (without
 //!    sending); a job abandoned while it waited for the build lock ends this way too, but is logged
 //!    at `debug!` and not counted as a failed build. A panic inside the build is caught
 //!    (`catch_unwind`), logged at `error!`, counted via `preconf.build.panic_total`, and then
@@ -49,20 +49,16 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-use alloy_consensus::TxEnvelope;
 use alloy_primitives::B256;
 use reth_basic_payload_builder::{BuildArguments, PayloadConfig};
-use reth_optimism_evm::ConfigurePostExecEvm;
+use reth_optimism_evm::{ConfigurePostExecEvm, OpNextBlockEnvAttributes};
 use reth_optimism_node::OpBuiltPayload;
-use reth_optimism_payload_builder::{
-    OpPayloadAttrs, OpPayloadBuilderAttributes, OpPayloadPrimitives,
-};
+use reth_optimism_payload_builder::{OpPayloadAttrs, OpPayloadBuilderAttributes};
+use reth_optimism_primitives::{OpPrimitives, OpTransactionSigned};
 use reth_payload_builder::{BuildNewPayload, PayloadId, PayloadJobGenerator};
 use reth_payload_builder_primitives::PayloadBuilderError;
-use reth_payload_primitives::BuildNextEnv;
-use reth_primitives_traits::{HeaderTy, TxTy};
-use reth_revm::cancelled::CancelOnDrop;
 use reth_storage_api::BlockReaderIdExt;
+use reth_tasks::CancelOnDrop;
 use tokio::sync::watch;
 use tracing::{error, warn};
 
@@ -83,7 +79,7 @@ type LiveBuild = (JobCancel, Arc<OnceLock<B256>>);
 ///
 /// **OP-stack specific**: hardcodes
 /// [`OpPayloadAttrs`] (RPC variant) as the job's exposed payload
-/// attributes and [`OpPayloadBuilderAttributes<N::SignedTx>`] (builder
+/// attributes and [`OpPayloadBuilderAttributes<OpTransactionSigned>`] (builder
 /// variant) for internal block building. This mirrors upstream's
 /// `OpPayloadBuilder::try_build` / `convert_build_args` split — see
 /// `op-reth/crates/payload/src/builder.rs`. A generic `Attrs`
@@ -93,7 +89,7 @@ type LiveBuild = (JobCancel, Arc<OnceLock<B256>>);
 /// upstream itself takes.
 ///
 /// `N` is bound on the type so the associated `Job` type can name
-/// `OpBuiltPayload<N>` concretely. For mantle's OP-stack target, pick
+/// `OpBuiltPayload` concretely. For mantle's OP-stack target, pick
 /// `N = OpPrimitives`.
 pub struct PreconfPayloadJobGenerator<Pool, Client, Evm, N> {
     /// Template builder — cloned per job. Carries the shared
@@ -108,7 +104,7 @@ pub struct PreconfPayloadJobGenerator<Pool, Client, Evm, N> {
     /// That block is what tells one the consensus layer built on from one it
     /// took and discarded: the next job's parent is the former and not the
     /// latter. A bare `OnceLock` rather than the payload channel because
-    /// `OpBuiltPayload<N>` would force `N: NodePrimitives` onto this struct,
+    /// `OpBuiltPayload` would force `N: NodePrimitives` onto this struct,
     /// which it deliberately does not constrain.
     last_cancel: Arc<Mutex<Option<LiveBuild>>>,
     /// `fn() -> N` marker so the struct is `Send + Sync` without
@@ -140,7 +136,8 @@ where
     }
 }
 
-impl<Pool, Client, Evm, N> PayloadJobGenerator for PreconfPayloadJobGenerator<Pool, Client, Evm, N>
+impl<Pool, Client, Evm> PayloadJobGenerator
+    for PreconfPayloadJobGenerator<Pool, Client, Evm, OpPrimitives>
 where
     // Builder must be Clone + Send + 'static so we can move a clone
     // into the spawned tokio task.
@@ -149,34 +146,22 @@ where
     // clause. Repeated here because the trait impl is a fresh
     // generics scope.
     Pool: reth_transaction_pool::TransactionPoolExt<
-            Transaction: reth_optimism_txpool::OpPooledTx<Consensus = N::SignedTx>,
+            Transaction: reth_optimism_txpool::OpPooledTx<Consensus = OpTransactionSigned>,
         > + Clone
         + Send
         + 'static,
     Client: reth_storage_api::StateProviderFactory
-        + reth_chainspec::ChainSpecProvider<ChainSpec: reth_optimism_forks::OpHardforks>
-        + BlockReaderIdExt<Header = HeaderTy<N>>
+        + reth_chainspec::ChainSpecProvider<ChainSpec = reth_optimism_chainspec::OpChainSpec>
+        + BlockReaderIdExt<Header = alloy_consensus::Header>
         + Clone
         + Send
         + 'static,
-    <Client as reth_chainspec::ChainSpecProvider>::ChainSpec:
-        reth_chainspec::EthChainSpec + reth_optimism_forks::OpHardforks,
-    Evm: ConfigurePostExecEvm<
-            Primitives = N,
-            NextBlockEnvCtx: BuildNextEnv<
-                OpPayloadBuilderAttributes<TxTy<N>>,
-                HeaderTy<N>,
-                <Client as reth_chainspec::ChainSpecProvider>::ChainSpec,
-            >,
-        > + Clone
+    Evm: ConfigurePostExecEvm<Primitives = OpPrimitives, NextBlockEnvCtx = OpNextBlockEnvAttributes>
+        + Clone
         + Send
         + 'static,
-    N: OpPayloadPrimitives,
-    N::SignedTx:
-        From<alloy_primitives::Sealed<op_alloy_consensus::TxPostExec>> + TryFrom<TxEnvelope>,
-    op_alloy_consensus::OpTxEnvelope: From<N::SignedTx>,
 {
-    type Job = PreconfPayloadJob<OpPayloadAttrs, OpBuiltPayload<N>>;
+    type Job = PreconfPayloadJob<OpPayloadAttrs, OpBuiltPayload>;
 
     fn new_payload_job(
         &self,
@@ -203,32 +188,31 @@ where
         // The job exposes the RPC-variant attributes (`OpPayloadAttrs`,
         // the newtype wrapper the engine sends). Internally
         // `build_payload` consumes the builder-variant
-        // (`OpPayloadBuilderAttributes<N::SignedTx>`), so we unwrap
+        // (`OpPayloadBuilderAttributes<OpTransactionSigned>`), so we unwrap
         // `rpc_attrs.0 → OpPayloadAttributes` and feed it through
         // `from_rpc_attrs` — same shape as upstream's private
         // `convert_build_args` (op-reth `payload/src/builder.rs`).
         let attributes_for_job = rpc_attrs.clone();
         let builder_attrs =
-            OpPayloadBuilderAttributes::<TxTy<N>>::from_rpc_attrs(parent_hash, id, rpc_attrs.0)
+            OpPayloadBuilderAttributes::from_rpc_attrs(parent_hash, id, rpc_attrs.0)
                 .map_err(PayloadBuilderError::invalid_attributes)?;
 
         let config = PayloadConfig::new(Arc::new(parent_header), builder_attrs, id);
-        let args: BuildArguments<OpPayloadBuilderAttributes<TxTy<N>>, OpBuiltPayload<N>> =
-            BuildArguments::new(
-                // No cached-reads yet — a follow-up may wire this in via
-                // `on_new_state` if pool-side cache misses become
-                // significant.
-                Default::default(),
-                cache,
-                state_root_handle,
-                config,
-                // The CancelOnDrop in BuildArguments is consumed by the
-                // upstream OpPayloadBuilderCtx. Our async cancel signal is
-                // separate (see build_payload's body) — this fresh handle
-                // is never flipped from the outside.
-                CancelOnDrop::default(),
-                None,
-            );
+        let args: BuildArguments<OpPayloadBuilderAttributes, OpBuiltPayload> = BuildArguments::new(
+            // No cached-reads yet — a follow-up may wire this in via
+            // `on_new_state` if pool-side cache misses become
+            // significant.
+            Default::default(),
+            cache,
+            state_root_handle,
+            config,
+            // The CancelOnDrop in BuildArguments is consumed by the
+            // upstream OpPayloadBuilderCtx. Our async cancel signal is
+            // separate (see build_payload's body) — this fresh handle
+            // is never flipped from the outside.
+            CancelOnDrop::default(),
+            None,
+        );
 
         // Wire up the (cancel, payload-result) channels shared with
         // the spawned build task.
@@ -264,7 +248,7 @@ where
         }
 
         let cancel_for_build = cancel.clone();
-        let (payload_tx, payload_rx) = watch::channel::<Option<OpBuiltPayload<N>>>(None);
+        let (payload_tx, payload_rx) = watch::channel::<Option<OpBuiltPayload>>(None);
         let built_block_for_build = Arc::clone(&built_block);
 
         let builder_clone = self.builder.clone();

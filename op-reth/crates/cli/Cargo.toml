@@ -32,6 +32,8 @@ metrics.workspace = true
 reth-optimism-primitives.workspace = true
 reth-optimism-chainspec = { workspace = true, features = ["superchain-configs"] }
 reth-optimism-consensus.workspace = true
+# [MANTLE] Mantle's chains for `--chain`.
+mantle-reth-chainspec.workspace = true
 reth-optimism-trie.workspace = true
 # [MANTLE] MantleHardfork for the hardfork activation metrics.
 alloy-op-hardforks.workspace = true

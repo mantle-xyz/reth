@@ -13,10 +13,7 @@ use reth_evm::{
 use reth_optimism_evm::extract_l1_info;
 use reth_optimism_forks::OpHardforks;
 use reth_primitives_traits::Block;
-use reth_revm::{
-    database::{EvmStateProvider, StateProviderDatabase},
-    db::State,
-};
+use reth_revm::{database::StateProviderDatabase, db::State};
 use reth_rpc_eth_api::{
     AsEthApiError, FromEthApiError, FromEvmError, IntoEthApiError, RpcConvert, RpcTxReq,
     helpers::{
@@ -29,7 +26,7 @@ use reth_rpc_eth_types::{
     error::api::{FromEvmHalt, FromRevert},
 };
 use reth_rpc_server_types::constants::gas_oracle::{CALL_STIPEND_GAS, ESTIMATE_GAS_ERROR_RATIO};
-use reth_storage_api::{BlockReaderIdExt, StateProviderFactory};
+use reth_storage_api::{BlockReaderIdExt, EvmStateProvider, StateProviderFactory};
 use reth_tasks::cancel::is_cancelled;
 use revm::{
     Database,

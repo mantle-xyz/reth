@@ -1,7 +1,7 @@
 [package]
 name = "reth-cli-commands"
-version = "2.6.0"
-description = "[MANTLE PATCH: backport reth#27981, reth#27984, reth#28067, reth#28269 on ethereum-optimism/reth op-v2.6.0-1]"
+version = "2.8.1"
+description = "[MANTLE PATCH: backport reth#28067, reth#28269 on ethereum-optimism/reth op-v2.8.1-0]"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -23,16 +23,16 @@ reth-db = { workspace = true, features = ["mdbx"] }
 reth-db-api.workspace = true
 reth-db-common.workspace = true
 reth-downloaders = { workspace = true, features = ["file-client"] }
-reth-ecies = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.6.0-1" }
+reth-ecies = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-0" }
 reth-eth-wire.workspace = true
-reth-era = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.6.0-1" }
-reth-era-downloader = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.6.0-1" }
-reth-era-utils = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.6.0-1" }
-reth-etl = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.6.0-1" }
+reth-era = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-0" }
+reth-era-downloader = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-0" }
+reth-era-utils = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-0" }
+reth-etl = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-0" }
 reth-evm.workspace = true
 reth-exex.workspace = true
 reth-fs-util.workspace = true
-reth-net-nat = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.6.0-1" }
+reth-net-nat = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-0" }
 reth-network = { workspace = true, features = ["serde"] }
 reth-network-p2p.workspace = true
 reth-network-peers = { workspace = true, features = ["secp256k1"] }
@@ -56,8 +56,8 @@ reth-trie = { workspace = true, features = ["metrics"] }
 reth-trie-db = { workspace = true, features = ["metrics"] }
 reth-trie-common = { workspace = true, optional = true }
 reth-primitives-traits.workspace = true
-reth-discv4 = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.6.0-1" }
-reth-discv5 = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.6.0-1" }
+reth-discv4 = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-0" }
+reth-discv5 = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-0" }
 
 # ethereum
 alloy-eip7928 = { version = "0.4.10", default-features = false, features = ["rlp"] }
@@ -90,7 +90,7 @@ tokio-stream.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "blocking"] }
 url.workspace = true
 metrics = { version = "0.24.0" }
-blake3 = { version = "1.8" }
+blake3 = { version = "1.8", features = ["rayon"] }
 rayon.workspace = true
 
 # io

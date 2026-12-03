@@ -7,6 +7,9 @@
 )]
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
+// Vendored upstream code: `eyre::bail!` in expression position trips this rustc lint on Rust
+// 1.99, which upstream builds do not deny.
+#![allow(semicolon_in_expressions_from_non_local_macros)]
 
 pub mod common;
 pub mod config_cmd;

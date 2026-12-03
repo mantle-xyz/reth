@@ -1,12 +1,12 @@
 [package]
 name = "reth-db"
-version = "2.6.0"
+version = "2.8.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-description = "Database primitives used in reth. [MANTLE PATCH: backport reth#28064, reth#28405 on ethereum-optimism/reth op-v2.6.0-1]"
+description = "Database primitives used in reth. [MANTLE PATCH: backport reth#28064, reth#28405 on ethereum-optimism/reth op-v2.8.1-0]"
 
 [lints]
 workspace = true
@@ -17,7 +17,7 @@ reth-db-api.workspace = true
 reth-fs-util.workspace = true
 reth-storage-errors.workspace = true
 reth-nippy-jar.workspace = true
-reth-tracing = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.6.0-1" }
+reth-tracing = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-0" }
 tracing = { version = "0.1.0", default-features = false, features = ["attributes"] }
 reth-static-file-types.workspace = true
 reth-primitives-traits = { workspace = true, optional = true, features = ["quanta"] }
@@ -26,7 +26,7 @@ reth-primitives-traits = { workspace = true, optional = true, features = ["quant
 alloy-primitives.workspace = true
 
 # mdbx
-reth-libmdbx = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.6.0-1", features = ["return-borrowed", "read-tx-timeouts"], optional = true }
+reth-libmdbx = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-0", features = ["return-borrowed", "read-tx-timeouts"], optional = true }
 eyre = { workspace = true, optional = true }
 
 # metrics
@@ -68,6 +68,7 @@ proptest.workspace = true
 assert_matches.workspace = true
 
 [features]
+dst = ["reth-libmdbx?/dst"]
 default = ["mdbx"]
 mdbx = [
     "dep:reth-libmdbx",

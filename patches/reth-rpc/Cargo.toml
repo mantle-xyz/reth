@@ -1,12 +1,12 @@
 [package]
 name = "reth-rpc"
-version = "2.6.0"
+version = "2.8.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-description = "Reth RPC implementation [MANTLE PATCH: backport reth#27415, reth#27455, reth#27462, reth#27586, reth#27716, reth#28510, reth#28616, reth#28690 on ethereum-optimism/reth op-v2.6.0-1]"
+description = "Reth RPC implementation [MANTLE PATCH: backport reth#28510, reth#28616, reth#28690 on ethereum-optimism/reth op-v2.8.1-0; Mantle: JS tracer timeout on debug_traceBlock*]"
 
 [lints]
 workspace = true
@@ -20,7 +20,7 @@ reth-rpc-eth-api.workspace = true
 reth-engine-primitives.workspace = true
 reth-errors.workspace = true
 reth-metrics.workspace = true
-reth-storage-api.workspace = true
+reth-storage-api = { workspace = true, features = ["chain-state"] }
 reth-execution-types = { workspace = true, features = ["serde"] }
 reth-chain-state.workspace = true
 reth-transaction-pool.workspace = true
@@ -35,7 +35,7 @@ reth-evm.workspace = true
 reth-evm-ethereum.workspace = true
 reth-rpc-eth-types.workspace = true
 reth-rpc-server-types.workspace = true
-reth-network-types = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.6.0-1" }
+reth-network-types = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-0" }
 reth-consensus.workspace = true
 reth-consensus-common.workspace = true
 reth-ethereum-engine-primitives.workspace = true
@@ -90,6 +90,7 @@ sha2.workspace = true
 thiserror.workspace = true
 derive_more = { version = "2", default-features = false, features = ["full"] }
 itertools.workspace = true
+humantime = { workspace = true, optional = true }
 
 [dev-dependencies]
 reth-testing-utils.workspace = true
@@ -106,7 +107,17 @@ jsonrpsee = { workspace = true, features = ["client"] }
 
 [features]
 js-tracer = [
+    "dep:humantime",
     "revm-inspectors/js-tracer",
     "reth-rpc-eth-types/js-tracer",
     "reth-rpc-eth-api/js-tracer",
+]
+account-ext = [
+    "reth-rpc-eth-api/account-ext",
+    "reth-primitives-traits/account-ext",
+    "alloy-genesis/account-ext",
+    "alloy-rpc-types-eth/account-ext",
+    "reth-provider/account-ext",
+    "reth-revm/account-ext",
+    "revm/account-ext",
 ]

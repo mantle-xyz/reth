@@ -319,7 +319,7 @@ pub fn filler_deposit(seed: u64) -> Bytes {
         source_hash: B256::from(source),
         from: Address::ZERO,
         to: TxKind::Call(Address::ZERO),
-        mint: 0,
+        mint: U256::ZERO,
         value: U256::ZERO,
         gas_limit: 100_000,
         is_system_transaction: false,
@@ -572,24 +572,6 @@ pub fn flashblocks_test_chain_spec() -> Arc<OpChainSpec> {
     Arc::new(from_mantle_genesis(flashblocks_test_genesis()))
 }
 
-/// [`flashblocks_test_chain_spec`] whose genesis lets another node's block 1
-/// import: the expected base fee comes from the parent's Jovian `extra_data`,
-/// which the default genesis lacks. A node skips this check for blocks it built
-/// itself, so only a test with a separate sequencer node needs it.
-pub fn flashblocks_importable_chain_spec() -> Arc<OpChainSpec> {
-    let mut spec = from_mantle_genesis(flashblocks_test_genesis());
-    let mut header = spec.inner.genesis_header.clone_header();
-    // Jovian layout: version 1, denominator, elasticity, minimum base fee.
-    let mut extra_data = vec![1u8];
-    extra_data.extend_from_slice(&50u32.to_be_bytes());
-    extra_data.extend_from_slice(&6u32.to_be_bytes());
-    extra_data.extend_from_slice(&0u64.to_be_bytes());
-    header.extra_data = extra_data.into();
-    header.base_fee_per_gas = Some(0);
-    spec.inner.genesis_header = reth_primitives_traits::SealedHeader::seal_slow(header);
-    Arc::new(spec)
-}
-
 fn flashblocks_test_genesis() -> Genesis {
     let mut genesis: Genesis = serde_json::from_str(
         r#"{
@@ -618,6 +600,7 @@ fn flashblocks_test_genesis() -> Genesis {
                 "optimism": { "eip1559Elasticity": 6, "eip1559Denominator": 50 }
             },
             "alloc": {},
+            "extraData": "0x0100000032000000060000000000000000",
             "gasLimit": "0x1c9c380",
             "baseFeePerGas": "0x0",
             "difficulty": "0x0",
@@ -704,7 +687,7 @@ pub fn l1_info_deposit(origin: u64) -> Bytes {
         source_hash: B256::from(source),
         from: Address::ZERO,
         to: TxKind::Call(L1_BLOCK),
-        mint: 0,
+        mint: U256::ZERO,
         value: U256::ZERO,
         gas_limit: 1_000_000,
         // Regolith removed system transactions; a `true` here halts the deposit.

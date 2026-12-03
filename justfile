@@ -158,15 +158,21 @@ lint: fmt clippy
 # CI wall clock, same run: 57 min, of which ~54 min is compilation and 2.6 min is
 # nextest running its 267 tests. `ci.yml`'s `timeout-minutes` is sized against the
 # compile, not the test count.
+#
+# op-reth's `deny_args_set_through_env` sets an environment variable that the other CLI
+# tests read; upstream runs it under nextest, one process per test. Here it runs alone,
+# after the threaded run skips it.
 test-ci:
-  cargo test --workspace --lib --bins
+  cargo test --workspace --lib --bins -- --skip deny_args_set_through_env
+  cargo test --workspace --lib --bins deny_args_set_through_env
   cargo test -p mantle-reth-cli --test build_version
   cargo nextest run -p mantle-reth-integration-tests --tests
   cargo test --doc --workspace
 
-# Run the full local test suite (examples + benches + all features)
+# Run the full local test suite (examples + benches + all features); see `test-ci` for the skip
 test:
-  cargo test --workspace --lib --examples --tests --benches --all-features
+  cargo test --workspace --lib --examples --tests --benches --all-features -- --skip deny_args_set_through_env
+  cargo test --workspace --lib --examples --tests --benches --all-features deny_args_set_through_env
 
 # Run documentation tests
 test-doc:

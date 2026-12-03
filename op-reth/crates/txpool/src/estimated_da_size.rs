@@ -91,7 +91,7 @@ mod tests {
                 (op_revm::estimate_tx_compressed_size(&tx.encoded_2718()) / 1_000_000)
                     .saturating_mul(u64::from(scalar));
             let encoded_len = tx.encode_2718_len();
-            let pooled = OpPooledTransaction::<OpTransactionSigned, OpTransactionSigned>::new(
+            let pooled = OpPooledTransaction::new(
                 Recovered::new_unchecked(tx, Address::with_last_byte(1)),
                 encoded_len,
             );

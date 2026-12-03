@@ -22,7 +22,7 @@ use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
 use reth_errors::RethError;
 use reth_evm::{ConfigureEvm, EvmEnvFor};
 use reth_primitives_traits::{Block, BlockBody, RecoveredBlock};
-use reth_rpc::DebugApi;
+use reth_rpc::{DebugApi, JsTraceInterrupt};
 use reth_rpc_api::DebugApiServer;
 use reth_rpc_convert::RpcTxReq;
 use reth_rpc_eth_api::{
@@ -157,14 +157,18 @@ where
         evm_env: EvmEnvFor<Eth::Evm>,
         opts: GethDebugTracingOptions,
     ) -> Result<Vec<TraceResult>, Eth::Error> {
-        self.eth_api
-            .spawn_with_state_at_block(block.parent_hash(), move |eth_api, mut db| {
+        // The same JS tracer timeout and interrupt-on-drop as upstream's `trace_block`.
+        let interrupt = JsTraceInterrupt::new(&opts).map_err(Eth::Error::from_eth_err)?;
+        let attach = interrupt.clone();
+        let trace =
+            self.eth_api.spawn_with_state_at_block(block.parent_hash(), move |eth_api, mut db| {
                 let mut results = Vec::with_capacity(block.body().transactions().len());
 
                 eth_api.apply_pre_execution_changes(&block, &mut db)?;
 
                 let mut transactions = block.transactions_recovered().enumerate().peekable();
-                let mut inspector = DebugInspector::new(opts).map_err(Eth::Error::from_eth_err)?;
+                let mut inspector =
+                    attach.attach(DebugInspector::new(opts).map_err(Eth::Error::from_eth_err)?);
                 while let Some((index, tx)) = transactions.next() {
                     if is_cancelled() {
                         return Err(EthApiError::InternalEthError.into());
@@ -211,8 +215,8 @@ where
                 }
 
                 Ok(results)
-            })
-            .await
+            });
+        interrupt.run(trace).await
     }
 }
 

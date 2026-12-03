@@ -9,8 +9,8 @@
 //!   in-memory provider configured for OP primitives. Satisfies `BlockReaderIdExt +
 //!   StateProviderFactory + ChainSpecProvider + CanonStateSubscriptions` — all bounds the preconf
 //!   fork's generator needs.
-//! - **`OpEvmConfig<OpChainSpec>`** ([`evm::test_evm_config`]): the default OP EVM config bound to
-//!   the test chainspec.
+//! - **`OpEvmConfig`** ([`evm::test_evm_config`]): the default OP EVM config bound to the test
+//!   chainspec.
 //! - **`TestSigners`** ([`signer::test_signers`]): three pre-funded addresses (`Addr1` / `Addr2` /
 //!   `Addr3`) backed by deterministic private keys — matches op-geth's preconf test fixtures so
 //!   behaviour stays comparable across implementations.

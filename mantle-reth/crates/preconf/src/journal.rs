@@ -393,7 +393,7 @@ impl PreconfJournal {
         self.pending_bytes.store(bytes, Ordering::Relaxed);
         if dropped > 0 {
             metrics::counter!("preconf.journal.dropped_entries_total").increment(dropped);
-            let _ = self.unplaced.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            let _ = self.unplaced.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 Some(n.saturating_sub(dropped as usize))
             });
         }

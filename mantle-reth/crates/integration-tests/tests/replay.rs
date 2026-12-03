@@ -201,7 +201,7 @@ fn replay_fixture(fixture_json: &str) {
     let deposit = match fixture["source_hash"].as_str() {
         Some(sh) => DepositTransactionParts {
             source_hash: sh.parse::<B256>().unwrap(),
-            mint: fixture["mint"].as_u64().map(u128::from),
+            mint: fixture["mint"].as_u64().map(U256::from),
             is_system_transaction: fixture["is_system_transaction"].as_bool().unwrap_or(false),
             ..Default::default()
         },

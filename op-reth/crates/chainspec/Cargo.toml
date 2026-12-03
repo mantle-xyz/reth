@@ -112,6 +112,5 @@ serde = [
     "reth-optimism-primitives/serde",
     "reth-primitives-traits/serde",
     "op-alloy-consensus/serde",
-    "alloy-op-hardforks/serde",
     "toml/serde",
 ]

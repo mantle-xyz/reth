@@ -13,15 +13,13 @@ extern crate alloc;
 
 use alloc::{format, sync::Arc};
 use alloy_consensus::{
-    BlockHeader as _, EMPTY_OMMER_ROOT_HASH, constants::MAXIMUM_EXTRA_DATA_SIZE,
+    BlockHeader as _, EMPTY_OMMER_ROOT_HASH, Header, constants::MAXIMUM_EXTRA_DATA_SIZE,
 };
 use alloy_primitives::{B64, B256};
-use core::fmt::Debug;
 use op_alloy_consensus::{
-    EIP1559ParamError, OpTransaction, decode_eip_1559_params, decode_holocene_extra_data,
-    decode_jovian_extra_data,
+    EIP1559ParamError, decode_eip_1559_params, decode_holocene_extra_data, decode_jovian_extra_data,
 };
-use reth_chainspec::EthChainSpec;
+use reth_chainspec::EthereumHardforks;
 use reth_consensus::{Consensus, ConsensusError, FullConsensus, HeaderValidator, ReceiptRootBloom};
 use reth_consensus_common::validation::{
     MAX_RLP_BLOCK_SIZE, validate_against_parent_eip1559_base_fee,
@@ -29,12 +27,10 @@ use reth_consensus_common::validation::{
     validate_header_base_fee, validate_header_extra_data, validate_header_gas,
 };
 use reth_execution_types::BlockExecutionResult;
+use reth_optimism_chainspec::OpChainSpec;
 use reth_optimism_forks::{OpHardfork, OpHardforks};
-use reth_optimism_primitives::DepositReceipt;
-use reth_primitives_traits::{
-    Block, BlockBody, BlockHeader, GotExpected, NodePrimitives, RecoveredBlock, SealedBlock,
-    SealedHeader,
-};
+use reth_optimism_primitives::{OpBlock, OpBlockBody, OpPrimitives, OpReceipt};
+use reth_primitives_traits::{BlockBody, GotExpected, RecoveredBlock, SealedBlock, SealedHeader};
 
 mod proof;
 pub use proof::calculate_receipt_root_optimism;
@@ -54,14 +50,10 @@ pub use error::OpConsensusError;
 /// Before Holocene, the rollup genesis block may carry arbitrary `extraData`. That is the Bedrock
 /// transition block: block 0, or on chains migrated from a legacy chain (OP Mainnet) the first
 /// Bedrock block, whose chain-spec genesis is the legacy block 0.
-fn validate_op_header_extra_data<H, ChainSpec>(
-    header: &H,
-    chain_spec: &ChainSpec,
-) -> Result<(), ConsensusError>
-where
-    H: BlockHeader,
-    ChainSpec: OpHardforks,
-{
+fn validate_op_header_extra_data(
+    header: &Header,
+    chain_spec: &OpChainSpec,
+) -> Result<(), ConsensusError> {
     let jovian = chain_spec.is_jovian_active_at_timestamp(header.timestamp());
     let (expected_len, version) = if jovian {
         (17, 1)
@@ -107,16 +99,16 @@ where
 ///
 /// Provides basic checks as outlined in the execution specs.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OpBeaconConsensus<ChainSpec> {
+pub struct OpBeaconConsensus {
     /// Configuration
-    chain_spec: Arc<ChainSpec>,
+    chain_spec: Arc<OpChainSpec>,
     /// Maximum allowed extra data size in bytes
     max_extra_data_size: usize,
 }
 
-impl<ChainSpec> OpBeaconConsensus<ChainSpec> {
+impl OpBeaconConsensus {
     /// Create a new instance of [`OpBeaconConsensus`]
-    pub const fn new(chain_spec: Arc<ChainSpec>) -> Self {
+    pub const fn new(chain_spec: Arc<OpChainSpec>) -> Self {
         Self { chain_spec, max_extra_data_size: MAXIMUM_EXTRA_DATA_SIZE }
     }
 
@@ -132,15 +124,11 @@ impl<ChainSpec> OpBeaconConsensus<ChainSpec> {
     }
 }
 
-impl<N, ChainSpec> FullConsensus<N> for OpBeaconConsensus<ChainSpec>
-where
-    N: NodePrimitives<Receipt: DepositReceipt, SignedTx: OpTransaction>,
-    ChainSpec: EthChainSpec<Header = N::BlockHeader> + OpHardforks + Debug + Send + Sync,
-{
+impl FullConsensus<OpPrimitives> for OpBeaconConsensus {
     fn validate_block_post_execution(
         &self,
-        block: &RecoveredBlock<N::Block>,
-        result: &BlockExecutionResult<N::Receipt>,
+        block: &RecoveredBlock<OpBlock>,
+        result: &BlockExecutionResult<OpReceipt>,
         receipt_root_bloom: Option<ReceiptRootBloom>,
         _block_access_list_hash: Option<B256>,
     ) -> Result<(), ConsensusError> {
@@ -157,25 +145,30 @@ where
             receipt_root_bloom,
         )?;
         #[cfg(feature = "std")]
-        sdm_metrics::record_validated_block(block.header().gas_used(), block.body().transactions());
+        sdm_metrics::record_validated_block(block.header().gas_used(), &block.body().transactions);
         Ok(())
     }
 }
 
-impl<B, ChainSpec> Consensus<B> for OpBeaconConsensus<ChainSpec>
-where
-    B: Block,
-    ChainSpec: EthChainSpec<Header = B::Header> + OpHardforks + Debug + Send + Sync,
-{
+impl Consensus<OpBlock> for OpBeaconConsensus {
     fn validate_body_against_header(
         &self,
-        body: &B::Body,
-        header: &SealedHeader<B::Header>,
+        body: &OpBlockBody,
+        header: &SealedHeader,
     ) -> Result<(), ConsensusError> {
         validation::validate_body_against_header_op(&self.chain_spec, body, header.header())
     }
 
-    fn validate_block_pre_execution(&self, block: &SealedBlock<B>) -> Result<(), ConsensusError> {
+    /// UPSTREAM-MIRROR(copy): reth@op-v2.8.1-0
+    /// `reth_consensus_common::validation::validate_block_pre_execution`
+    ///
+    /// Follows upstream's checks with OP forks in place of Ethereum's: Canyon for Shanghai,
+    /// Ecotone and Jovian for Cancun blob gas, Isthmus for the withdrawals root. Upstream's Osaka
+    /// EIP-7934 block size check is not mirrored.
+    fn validate_block_pre_execution(
+        &self,
+        block: &SealedBlock<OpBlock>,
+    ) -> Result<(), ConsensusError> {
         // Upstream OP Stack disables EIP-7934, but Mantle activates the rule with Limb/Osaka to
         // match Mantle op-geth consensus.
         if self.chain_spec.is_mantle() &&
@@ -191,7 +184,7 @@ where
         }
 
         // Check ommers hash
-        let ommers_hash = block.body().calculate_ommers_root();
+        let ommers_hash = BlockBody::calculate_ommers_root(block.body());
         if Some(block.ommers_hash()) != ommers_hash {
             return Err(ConsensusError::BodyOmmersHashDiff(
                 GotExpected {
@@ -212,6 +205,10 @@ where
             canyon::ensure_empty_shanghai_withdrawals(block.body()).map_err(|err| {
                 ConsensusError::msg(format!("failed to verify block {}: {err}", block.number()))
             })?
+        } else if block.body().withdrawals.is_some() {
+            // Pre-Canyon headers carry no withdrawals root, so the block hash does not commit to
+            // body withdrawals.
+            return Err(ConsensusError::BodyWithdrawalsUnexpected);
         } else {
             return Ok(());
         }
@@ -241,14 +238,9 @@ where
     }
 }
 
-impl<H, ChainSpec> HeaderValidator<H> for OpBeaconConsensus<ChainSpec>
-where
-    H: BlockHeader,
-    ChainSpec: EthChainSpec<Header = H> + OpHardforks + Debug + Send + Sync,
-{
-    fn validate_header(&self, header: &SealedHeader<H>) -> Result<(), ConsensusError> {
-        let sealed_header = header;
-        let header = sealed_header.header();
+impl HeaderValidator for OpBeaconConsensus {
+    fn validate_header(&self, header: &SealedHeader) -> Result<(), ConsensusError> {
+        let header = header.header();
         // with OP-stack Bedrock activation number determines when TTD (eth Merge) has been reached.
         debug_assert!(
             self.chain_spec.is_bedrock_active_at_block(header.number()),
@@ -280,8 +272,8 @@ where
 
     fn validate_header_against_parent(
         &self,
-        header: &SealedHeader<H>,
-        parent: &SealedHeader<H>,
+        header: &SealedHeader,
+        parent: &SealedHeader,
     ) -> Result<(), ConsensusError> {
         validate_against_parent_hash_number(header.header(), parent)?;
 
@@ -616,6 +608,32 @@ mod tests {
     }
 
     #[test]
+    fn pre_canyon_block_with_withdrawals_fails() {
+        let chain_spec = OpChainSpecBuilder::default()
+            .regolith_activated()
+            .genesis(OP_MAINNET.genesis.clone())
+            .chain(OP_MAINNET.chain)
+            .build();
+        let consensus = OpBeaconConsensus::new(Arc::new(chain_spec));
+
+        let header = Header {
+            transactions_root: proofs::calculate_transaction_root::<OpTransactionSigned>(&[]),
+            ..Default::default()
+        };
+        let body = BlockBody::<OpTransactionSigned>::default();
+        let block =
+            SealedBlock::seal_slow(alloy_consensus::Block::new(header.clone(), body.clone()));
+        assert!(consensus.validate_block_pre_execution(&block).is_ok());
+
+        let body = BlockBody { withdrawals: Some(Withdrawals::default()), ..body };
+        let block = SealedBlock::seal_slow(alloy_consensus::Block::new(header, body));
+        assert!(matches!(
+            consensus.validate_block_pre_execution(&block).unwrap_err(),
+            ConsensusError::BodyWithdrawalsUnexpected
+        ));
+    }
+
+    #[test]
     fn test_block_blob_gas_used_validation_isthmus() {
         let chain_spec = OpChainSpecBuilder::default()
             .isthmus_activated()
@@ -751,13 +769,14 @@ mod tests {
 
         let block = RecoveredBlock::new_sealed(block, vec![Address::default()]);
 
-        let post_execution = <OpBeaconConsensus<OpChainSpec> as FullConsensus<OpPrimitives>>::validate_block_post_execution(
-            &beacon_consensus,
-            &block,
-            &result,
-            None,
-            None,
-        );
+        let post_execution =
+            <OpBeaconConsensus as FullConsensus<OpPrimitives>>::validate_block_post_execution(
+                &beacon_consensus,
+                &block,
+                &result,
+                None,
+                None,
+            );
 
         // validate blob, it should pass blob gas used validation
         assert!(post_execution.is_ok());
@@ -822,13 +841,14 @@ mod tests {
 
         let block = RecoveredBlock::new_sealed(block, vec![Address::default()]);
 
-        let post_execution = <OpBeaconConsensus<OpChainSpec> as FullConsensus<OpPrimitives>>::validate_block_post_execution(
-            &beacon_consensus,
-            &block,
-            &result,
-            None,
-            None,
-        );
+        let post_execution =
+            <OpBeaconConsensus as FullConsensus<OpPrimitives>>::validate_block_post_execution(
+                &beacon_consensus,
+                &block,
+                &result,
+                None,
+                None,
+            );
 
         // validate blob, it should fail blob gas used validation post execution.
         assert!(matches!(
@@ -1204,7 +1224,7 @@ mod tests {
         // Pass the WRONG (unstripped) pre-computed root — Mantle should ignore it
         // and re-compute with strip, matching the header.
         let post_exec =
-            <OpBeaconConsensus<OpChainSpec> as FullConsensus<OpPrimitives>>::validate_block_post_execution(
+            <OpBeaconConsensus as FullConsensus<OpPrimitives>>::validate_block_post_execution(
                 &mantle_consensus,
                 &block,
                 &result,
@@ -1218,7 +1238,7 @@ mod tests {
         // used, so validation should FAIL with receipt root mismatch.
         let op_consensus = OpBeaconConsensus::new(OP_MAINNET.clone());
         let post_exec_op =
-            <OpBeaconConsensus<OpChainSpec> as FullConsensus<OpPrimitives>>::validate_block_post_execution(
+            <OpBeaconConsensus as FullConsensus<OpPrimitives>>::validate_block_post_execution(
                 &op_consensus,
                 &block,
                 &result,

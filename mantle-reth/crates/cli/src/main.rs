@@ -2,9 +2,8 @@
 
 use eyre::ErrReport;
 use mantle_reth_cli::{
-    MantleArgs, MantleChainSpecParser, MantleConfigs, MantleNode,
-    proofs_history::with_proofs_history_launch_ctx, seed_blockchain_tree_metrics,
-    spawn_proofs_db_metrics,
+    MantleArgs, MantleConfigs, MantleNode, proofs_history::with_proofs_history_launch_ctx,
+    seed_blockchain_tree_metrics, spawn_proofs_db_metrics,
 };
 use mantle_reth_preconf::{PreconfServiceBuilder, seed_preconf_metrics};
 use reth_db::DatabaseEnv;
@@ -35,7 +34,7 @@ fn main() {
 
     // op-reth's own entrypoint: defaults state masking to 0 and rejects a nonzero value and the
     // other arguments op-reth does not support.
-    let cli = reth_optimism_cli::Cli::<MantleChainSpecParser, MantleArgs>::parse_with_denied_args();
+    let cli = reth_optimism_cli::Cli::<MantleArgs>::parse_with_denied_args();
     if let Err(err) = cli.run(
         async move |builder, args| {
             info!(target: "reth::cli", "Launching Mantle node");

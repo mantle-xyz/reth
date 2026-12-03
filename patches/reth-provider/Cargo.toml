@@ -1,12 +1,12 @@
 [package]
 name = "reth-provider"
-version = "2.6.0"
+version = "2.8.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-description = "Reth storage provider. [MANTLE PATCH: backport reth#27229, reth#27678, reth#28053, reth#28064, reth#28067, reth#28370, reth#28405, reth#28481 on ethereum-optimism/reth op-v2.6.0-1; Mantle: hashed-only snapshot exec-read fallback]"
+description = "Reth storage provider. [MANTLE PATCH: backport reth#28053, reth#28064, reth#28067, reth#28405, reth#28481 on ethereum-optimism/reth op-v2.8.1-0; Mantle: hashed-only snapshot exec-read fallback]"
 
 [lints]
 workspace = true
@@ -19,7 +19,7 @@ reth-ethereum-primitives = { workspace = true, features = ["reth-codec"] }
 reth-primitives-traits = { workspace = true, features = ["reth-codec", "secp256k1", "dashmap"] }
 reth-errors.workspace = true
 reth-storage-errors.workspace = true
-reth-storage-api = { workspace = true, features = ["std", "db-api"] }
+reth-storage-api = { workspace = true, features = ["std", "db-api", "chain-state"] }
 reth-storage-overlay.workspace = true
 reth-db = { workspace = true, features = ["mdbx"] }
 reth-db-api.workspace = true
@@ -58,7 +58,6 @@ parking_lot.workspace = true
 smallvec.workspace = true
 strum.workspace = true
 eyre.workspace = true
-reth-tokio-util.workspace = true
 tokio = { workspace = true, features = ["sync"], optional = true }
 
 # test-utils
@@ -80,14 +79,13 @@ reth-trie = { workspace = true, features = ["test-utils"] }
 reth-testing-utils.workspace = true
 reth-ethereum-engine-primitives.workspace = true
 reth-ethereum-primitives.workspace = true
-reth-tracing = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.6.0-1" }
+reth-tracing = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-0" }
 
 tempfile.workspace = true
 assert_matches.workspace = true
 rand.workspace = true
 
 tokio = { workspace = true, features = ["sync", "macros", "rt-multi-thread"] }
-tokio-stream = { workspace = true, features = ["sync"] }
 
 [features]
 jemalloc = ["rocksdb/jemalloc"]
@@ -107,4 +105,13 @@ test-utils = [
     "reth-stages-types/test-utils",
     "reth-tasks/test-utils",
     "dep:tokio",
+]
+account-ext = [
+    "reth-stages-types/account-ext",
+    "alloy-genesis/account-ext",
+    "reth-codecs/account-ext",
+    "reth-primitives-traits/account-ext",
+    "revm/account-ext",
+    "reth-trie/account-ext",
+    "reth-trie-db/account-ext",
 ]

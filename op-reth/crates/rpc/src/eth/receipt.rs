@@ -570,7 +570,9 @@ mod test {
         transaction::TransactionMeta,
     };
 
-    use alloy_op_hardforks::{OP_MAINNET_ISTHMUS_TIMESTAMP, OP_MAINNET_JOVIAN_TIMESTAMP};
+    // alloy-op-hardforks no longer exports OP Mainnet's activation timestamps.
+    const OP_MAINNET_ISTHMUS_TIMESTAMP: u64 = 1_746_806_401;
+    const OP_MAINNET_JOVIAN_TIMESTAMP: u64 = 1_764_691_201;
     use alloy_primitives::{Address, B256, Bytes, Signature, U256, hex};
     use op_alloy_consensus::{OpTypedTransaction, SDMGasEntry, TxDeposit, build_post_exec_tx};
     use op_alloy_network::eip2718::Decodable2718;
@@ -633,7 +635,7 @@ mod test {
             source_hash: B256::ZERO,
             from: Address::ZERO,
             to: Address::ZERO.into(),
-            mint: 0,
+            mint: U256::ZERO,
             value: U256::ZERO,
             gas_limit: 1_000_000,
             is_system_transaction: false,
@@ -1162,7 +1164,7 @@ mod test {
             source_hash: Default::default(),
             from,
             to,
-            mint: 0,
+            mint: U256::ZERO,
             value: U256::ZERO,
             gas_limit: 1_000_000,
             is_system_transaction: false,
@@ -1343,7 +1345,7 @@ mod test {
             source_hash: B256::ZERO,
             from,
             to: Address::with_last_byte(0x99).into(),
-            mint: 0,
+            mint: U256::ZERO,
             value: U256::ZERO,
             gas_limit: 1_000_000,
             is_system_transaction: false,
@@ -1469,7 +1471,7 @@ mod test {
             source_hash: B256::ZERO,
             from,
             to: Address::with_last_byte(0x99).into(), // TxKind::Call
-            mint: 0,
+            mint: U256::ZERO,
             value: U256::ZERO,
             gas_limit: 1_000_000,
             is_system_transaction: false,
