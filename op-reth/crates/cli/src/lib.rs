@@ -18,15 +18,13 @@ pub mod commands;
 pub mod metrics;
 pub use app::CliApp;
 use reth_optimism_chainspec::OpChainSpec;
-use reth_rpc_server_types::{DefaultRpcModuleValidator, RpcModuleValidator};
 
-use std::{ffi::OsString, fmt, marker::PhantomData};
+use std::{ffi::OsString, fmt};
 
 use chainspec::OpChainSpecParser;
 use clap::Parser;
 use commands::Commands;
 use futures_util::Future;
-use reth_cli::chainspec::ChainSpecParser;
 use reth_cli_commands::launcher::FnLauncher;
 use reth_cli_runner::CliRunner;
 use reth_db::DatabaseEnv;
@@ -47,24 +45,20 @@ use reth_node_metrics as _;
 ///
 /// # Parsing
 ///
-/// Production callers must use [`Cli::parse_args`] / [`Cli::try_parse_args_from`] when using the
-/// default type parameters, or [`Cli::parse_with_denied_args`] /
-/// [`Cli::try_parse_with_denied_args_from`] for a customized CLI. These methods hide and reject
-/// unsupported upstream arguments from `DENIED_ARGS`.
+/// Production callers must use [`Cli::parse_args`] / [`Cli::try_parse_args_from`] with the default
+/// extension args ([`RollupArgs`]), or [`Cli::parse_with_denied_args`] /
+/// [`Cli::try_parse_with_denied_args_from`] for a CLI with custom extension args. These methods
+/// hide and reject unsupported upstream arguments from `DENIED_ARGS`.
 ///
 /// Do not use the plain parsing methods from [`clap::Parser`] in production. They build the
 /// upstream clap command directly and therefore neither hide nor reject denied arguments. Plain
 /// parsing remains useful in tests that construct controlled inputs without denied arguments.
 #[derive(Debug, Parser)]
 #[command(author, name = version_metadata().name_client.as_ref(), version = version_metadata().short_version.as_ref(), long_version = version_metadata().long_version.as_ref(), about = "Reth", long_about = None)]
-pub struct Cli<
-    Spec: ChainSpecParser = OpChainSpecParser,
-    Ext: clap::Args + fmt::Debug = RollupArgs,
-    Rpc: RpcModuleValidator = DefaultRpcModuleValidator,
-> {
+pub struct Cli<Ext: clap::Args + fmt::Debug = RollupArgs> {
     /// The command to run
     #[command(subcommand)]
-    pub command: Commands<Spec, Ext>,
+    pub command: Commands<Ext>,
 
     /// The logging configuration for the CLI.
     #[command(flatten)]
@@ -73,10 +67,6 @@ pub struct Cli<
     /// The metrics configuration for the CLI.
     #[command(flatten)]
     pub traces: TraceArgs,
-
-    /// Type marker for the RPC module validator
-    #[arg(skip)]
-    _phantom: PhantomData<Rpc>,
 }
 
 /// Upstream reth CLI arguments that op-reth does not support, as
@@ -90,6 +80,7 @@ pub struct Cli<
 const DENIED_ARGS: &[(&str, &str, &str)] = &[
     ("node", "minimal", MINIMAL_REMOVED_HELP),
     ("node", "max_bals", BAL_ARGS_UNSUPPORTED_HELP),
+    ("node", "max_bals_bytes", BAL_ARGS_UNSUPPORTED_HELP),
     ("node", "cache_computed_bals", BAL_ARGS_UNSUPPORTED_HELP),
     ("node", "prewarm_bals", BAL_ARGS_UNSUPPORTED_HELP),
     // Part of the database args, which most subcommands take.
@@ -97,6 +88,12 @@ const DENIED_ARGS: &[(&str, &str, &str)] = &[
     ("node", "bal_parallel_execution_disabled", BAL_ARGS_UNSUPPORTED_HELP),
     ("node", "bal_parallel_state_root_disabled", BAL_ARGS_UNSUPPORTED_HELP),
     ("node", "disable_bal_batch_io", BAL_ARGS_UNSUPPORTED_HELP),
+    // snap/2 syncs from block access lists, which OP blocks never carry. Part of the network
+    // args, which `node`, `p2p` and `stage run` take.
+    (ANY_SUBCOMMAND, "snap_v2", BAL_ARGS_UNSUPPORTED_HELP),
+    ("node", "cpu_cores", CPU_CORES_UNSUPPORTED_HELP),
+    ("node", "prewarm_reuse", PREWARM_REUSE_NO_EFFECT_HELP),
+    ("node", "lazy_kzg_settings", LAZY_KZG_SETTINGS_NO_EFFECT_HELP),
 ];
 
 /// `DENIED_ARGS` subcommand wildcard.
@@ -127,15 +124,16 @@ fn hide_denied_args(cmd: clap::Command) -> clap::Command {
     .mut_subcommands(hide_denied_args)
 }
 
-/// Returns the error of the first `DENIED_ARGS` entry set on the command line anywhere in the
-/// selected subcommand chain.
+/// Returns the error of the first `DENIED_ARGS` entry set from any source other than its default
+/// (the command line or an environment variable) anywhere in the selected subcommand chain.
 fn find_denied_arg(matches: &clap::ArgMatches) -> Option<&'static str> {
     let (name, sub) = matches.subcommand()?;
     denied_args_for(name)
         .find(|(_, id, _)| {
             // `value_source` panics on ids the subcommand doesn't define, so check that first.
             sub.try_get_raw(id).is_ok() &&
-                sub.value_source(id) == Some(clap::parser::ValueSource::CommandLine)
+                sub.value_source(id)
+                    .is_some_and(|source| source != clap::parser::ValueSource::DefaultValue)
         })
         .map(|(_, _, help)| *help)
         .or_else(|| find_denied_arg(sub))
@@ -147,6 +145,15 @@ const MINIMAL_REMOVED_HELP: &str = "--minimal is not supported by op-reth and ha
 
 /// Startup error for block access list options, which are not useful on OP chains.
 const BAL_ARGS_UNSUPPORTED_HELP: &str = "Block access list options are not supported by op-reth.\n\nOP blocks do not carry EIP-7928 block access lists.";
+
+/// Startup error for `--cpu-cores`, which op-reth does not use to size its runtime.
+const CPU_CORES_UNSUPPORTED_HELP: &str = "--cpu-cores is not supported by op-reth yet.\n\nop-reth does not size its runtime from it, so it would enable the CPU-gated state root task\nwithout sizing the thread pools to match. Give the node more CPUs instead.";
+
+/// Startup error for `--engine.prewarm-reuse`; see the `ConfigureEvm` impl of `OpEvmConfig`.
+const PREWARM_REUSE_NO_EFFECT_HELP: &str = "--engine.prewarm-reuse has no effect on op-reth.\n\nOP block execution never reuses prewarm results: it adds per-transaction fee and post-exec\nwork that a speculative prewarm result does not capture.";
+
+/// Startup error for `--debug.lazy-kzg-settings`: op-reth's pool never loads KZG settings eagerly.
+const LAZY_KZG_SETTINGS_NO_EFFECT_HELP: &str = "--debug.lazy-kzg-settings has no effect on op-reth.\n\nop-reth's transaction pool does not accept blob transactions, so it never loads the KZG\ntrusted setup on startup.";
 
 /// Argument id of upstream `--engine.num-state-masking-blocks`.
 ///
@@ -174,12 +181,7 @@ impl Cli {
     }
 }
 
-impl<C, Ext, Rpc> Cli<C, Ext, Rpc>
-where
-    C: ChainSpecParser,
-    Ext: clap::Args + fmt::Debug,
-    Rpc: RpcModuleValidator,
-{
+impl<Ext: clap::Args + fmt::Debug> Cli<Ext> {
     /// Returns the clap command with all `DENIED_ARGS` and the state masking flag hidden from help
     /// output.
     pub fn command_with_denied_args_hidden() -> clap::Command {
@@ -225,19 +227,12 @@ where
         }
         <Self as clap::FromArgMatches>::from_arg_matches_mut(&mut matches)
     }
-}
 
-impl<C, Ext, Rpc> Cli<C, Ext, Rpc>
-where
-    C: ChainSpecParser<ChainSpec = OpChainSpec>,
-    Ext: clap::Args + fmt::Debug,
-    Rpc: RpcModuleValidator,
-{
     /// Configures the CLI and returns a [`CliApp`] instance.
     ///
     /// This method is used to prepare the CLI for execution by wrapping it in a
     /// [`CliApp`] that can be further configured before running.
-    pub fn configure(self) -> CliApp<C, Ext, Rpc> {
+    pub fn configure(self) -> CliApp<Ext> {
         CliApp::new(self)
     }
 
@@ -247,7 +242,7 @@ where
     /// [`NodeCommand`](reth_cli_commands::node::NodeCommand).
     pub fn run<L, Fut>(self, launcher: L) -> eyre::Result<()>
     where
-        L: FnOnce(WithLaunchContext<NodeBuilder<DatabaseEnv, C::ChainSpec>>, Ext) -> Fut,
+        L: FnOnce(WithLaunchContext<NodeBuilder<DatabaseEnv, OpChainSpec>>, Ext) -> Fut,
         Fut: Future<Output = eyre::Result<()>>,
     {
         self.with_runner(CliRunner::try_default_runtime()?, launcher)
@@ -256,12 +251,12 @@ where
     /// Execute the configured cli command with the provided [`CliRunner`].
     pub fn with_runner<L, Fut>(self, runner: CliRunner, launcher: L) -> eyre::Result<()>
     where
-        L: FnOnce(WithLaunchContext<NodeBuilder<DatabaseEnv, C::ChainSpec>>, Ext) -> Fut,
+        L: FnOnce(WithLaunchContext<NodeBuilder<DatabaseEnv, OpChainSpec>>, Ext) -> Fut,
         Fut: Future<Output = eyre::Result<()>>,
     {
         let mut this = self.configure();
         this.set_runner(runner);
-        this.run(FnLauncher::new::<C, Ext>(async move |builder, chain_spec| {
+        this.run(FnLauncher::new::<OpChainSpecParser, Ext>(async move |builder, chain_spec| {
             launcher(builder, chain_spec).await
         }))
     }
@@ -272,17 +267,16 @@ mod test {
     use crate::{Cli, chainspec::OpChainSpecParser, commands::Commands};
     use clap::Parser;
     use reth_cli_commands::{NodeCommand, node::NoArgs};
+    use reth_node_builder::components::PoolBuilderConfigOverrides;
+    use reth_node_core::cli::config::RethTransactionPoolConfig;
     use reth_optimism_chainspec::{OP_DEV, OP_MAINNET};
     use reth_optimism_node::args::RollupArgs;
 
     #[test]
     fn deny_minimal_on_parse() {
-        let err = Cli::<OpChainSpecParser, RollupArgs>::try_parse_with_denied_args_from([
-            "op-reth",
-            "node",
-            "--minimal",
-        ])
-        .unwrap_err();
+        let err =
+            Cli::<RollupArgs>::try_parse_with_denied_args_from(["op-reth", "node", "--minimal"])
+                .unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
         let msg = err.to_string();
         assert!(msg.contains("--minimal is not supported by op-reth"), "{msg}");
@@ -291,8 +285,42 @@ mod test {
     }
 
     #[test]
+    fn deny_args_set_through_env() {
+        // SAFETY: nextest runs each test in its own process, so no other thread reads the
+        // environment concurrently.
+        unsafe { std::env::set_var("RETH_ENGINE_PREWARM_REUSE", "true") };
+        let result = Cli::<RollupArgs>::try_parse_with_denied_args_from(["op-reth", "node"]);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("RETH_ENGINE_PREWARM_REUSE") };
+
+        let err = result.unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert!(err.to_string().contains("--engine.prewarm-reuse has no effect"), "{err}");
+    }
+
+    #[test]
+    fn deny_upstream_args_op_reth_does_not_wire() {
+        for (args, expected) in [
+            (&["op-reth", "node", "--cpu-cores", "5"][..], "--cpu-cores is not supported"),
+            (
+                &["op-reth", "node", "--engine.prewarm-reuse"],
+                "--engine.prewarm-reuse has no effect",
+            ),
+            (
+                &["op-reth", "node", "--debug.lazy-kzg-settings"],
+                "--debug.lazy-kzg-settings has no effect",
+            ),
+        ] {
+            let err = Cli::<RollupArgs>::try_parse_with_denied_args_from(args).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation, "{args:?}");
+            let msg = err.to_string();
+            assert!(msg.contains(expected), "{args:?}: {msg}");
+        }
+    }
+
+    #[test]
     fn deny_minimal_hidden_from_help() {
-        let mut cmd = Cli::<OpChainSpecParser, RollupArgs>::command_with_denied_args_hidden();
+        let mut cmd = Cli::<RollupArgs>::command_with_denied_args_hidden();
         let help = cmd
             .find_subcommand_mut("node")
             .expect("node subcommand")
@@ -307,13 +335,16 @@ mod test {
         for args in [
             &["op-reth", "node", "--engine.disable-bal-parallel-execution"][..],
             &["op-reth", "node", "--rpc-cache.max-bals", "10"],
+            &["op-reth", "node", "--rpc-cache.max-bals-bytes", "10"],
             &["op-reth", "node", "--db.balstore-cache-size", "10"],
             &["op-reth", "prune", "--db.balstore-cache-size", "10"],
             &["op-reth", "db", "--db.balstore-cache-size", "10", "stats"],
             &["op-reth", "stage", "drop", "--db.balstore-cache-size", "10", "headers"],
+            &["op-reth", "node", "--snap.v2"],
+            &["op-reth", "stage", "run", "--from", "0", "--to", "1", "--snap.v2", "headers"],
+            &["op-reth", "p2p", "header", "--snap.v2", "1"],
         ] {
-            let err = Cli::<OpChainSpecParser, RollupArgs>::try_parse_with_denied_args_from(args)
-                .unwrap_err();
+            let err = Cli::<RollupArgs>::try_parse_with_denied_args_from(args).unwrap_err();
             assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation, "{args:?}");
             let msg = err.to_string();
             assert!(msg.contains("Block access list options are not supported"), "{args:?}: {msg}");
@@ -322,7 +353,7 @@ mod test {
 
     #[test]
     fn deny_bal_args_hidden_from_nested_help() {
-        let mut cmd = Cli::<OpChainSpecParser, RollupArgs>::command_with_denied_args_hidden();
+        let mut cmd = Cli::<RollupArgs>::command_with_denied_args_hidden();
         for path in [&["prune"][..], &["db"], &["stage", "drop"], &["proofs", "snapshot", "init"]] {
             let mut sub = &mut cmd;
             for name in path {
@@ -339,10 +370,7 @@ mod test {
 
     #[test]
     fn state_masking_defaults_to_off() {
-        let cli = Cli::<OpChainSpecParser, RollupArgs>::try_parse_with_denied_args_from([
-            "op-reth", "node",
-        ])
-        .unwrap();
+        let cli = Cli::<RollupArgs>::try_parse_with_denied_args_from(["op-reth", "node"]).unwrap();
         match cli.command {
             Commands::Node(command) => assert_eq!(command.engine.num_state_masking_blocks(), 0),
             _ => panic!("unexpected command"),
@@ -351,7 +379,7 @@ mod test {
 
     #[test]
     fn state_masking_accepts_explicit_zero() {
-        let cli = Cli::<OpChainSpecParser, RollupArgs>::try_parse_with_denied_args_from([
+        let cli = Cli::<RollupArgs>::try_parse_with_denied_args_from([
             "op-reth",
             "node",
             "--engine.num-state-masking-blocks",
@@ -366,7 +394,7 @@ mod test {
 
     #[test]
     fn state_masking_rejects_nonzero() {
-        let err = Cli::<OpChainSpecParser, RollupArgs>::try_parse_with_denied_args_from([
+        let err = Cli::<RollupArgs>::try_parse_with_denied_args_from([
             "op-reth",
             "node",
             "--engine.num-state-masking-blocks",
@@ -380,7 +408,7 @@ mod test {
 
     #[test]
     fn state_masking_hidden_from_help() {
-        let mut cmd = Cli::<OpChainSpecParser, RollupArgs>::command_with_denied_args_hidden();
+        let mut cmd = Cli::<RollupArgs>::command_with_denied_args_hidden();
         let help = cmd
             .find_subcommand_mut("node")
             .expect("node subcommand")
@@ -398,10 +426,8 @@ mod test {
 
     #[test]
     fn deny_list_does_not_affect_other_args() {
-        let cli = Cli::<OpChainSpecParser, RollupArgs>::try_parse_with_denied_args_from([
-            "op-reth", "node", "--full",
-        ])
-        .unwrap();
+        let cli = Cli::<RollupArgs>::try_parse_with_denied_args_from(["op-reth", "node", "--full"])
+            .unwrap();
         match cli.command {
             Commands::Node(command) => {
                 assert!(command.pruning.full);
@@ -409,6 +435,27 @@ mod test {
             }
             _ => panic!("unexpected command"),
         }
+    }
+
+    /// `--txpool.enforce-tracked-nonce` survives op-reth's CLI parsing and the composition
+    /// `OpPoolBuilder::build_pool` uses, `pool_config_overrides.apply(ctx.pool_config())`.
+    #[test]
+    fn enforce_tracked_nonce_reaches_the_pool_config() {
+        let final_pool_config = |args: &[&str]| {
+            let cli = Cli::<RollupArgs>::try_parse_with_denied_args_from(
+                ["op-reth", "node"].iter().chain(args),
+            )
+            .unwrap();
+            let Commands::Node(command) = cli.command else { panic!("unexpected command") };
+            let overrides =
+                PoolBuilderConfigOverrides { max_account_slots: Some(1), ..Default::default() };
+            overrides.apply(command.txpool.pool_config())
+        };
+
+        assert!(!final_pool_config(&[]).enforce_tracked_nonce);
+        let config = final_pool_config(&["--txpool.enforce-tracked-nonce"]);
+        assert!(config.enforce_tracked_nonce);
+        assert_eq!(config.max_account_slots, 1);
     }
 
     #[test]
@@ -431,7 +478,7 @@ mod test {
 
     #[test]
     fn parse_node() {
-        let cmd = Cli::<OpChainSpecParser, RollupArgs>::parse_from([
+        let cmd = Cli::<RollupArgs>::parse_from([
             "op-reth",
             "node",
             "--chain",
