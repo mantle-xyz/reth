@@ -245,12 +245,14 @@ where
     T: PoolTransaction<Consensus = OpTransactionSigned> + OpPooledTx + Clone,
 {
     let mut state_provider = StateProviderTest::default();
-    state_provider.insert_account(
-        signer,
-        Account { balance: U256::MAX, ..Default::default() },
-        None,
-        Default::default(),
-    );
+    for sender in std::iter::once(signer).chain(txs.iter().map(|tx| tx.sender())) {
+        state_provider.insert_account(
+            sender,
+            Account { balance: U256::MAX, ..Default::default() },
+            None,
+            Default::default(),
+        );
+    }
 
     let best_txs = PayloadTransactionsFixed::new(txs);
 
@@ -419,6 +421,69 @@ fn is_tx_over_limits_enforces_max_uncompressed_block_size() {
 
     // One byte over the limit is rejected (100 + 51 > 150).
     assert!(info.is_tx_over_limits(0, u64::MAX, None, None, 0, None, 51, Some(150)));
+}
+
+#[test]
+fn is_tx_over_limits_enforces_da_limits() {
+    let mut info = ExecutionInfo::new();
+    info.cumulative_da_bytes_used = 100;
+
+    // Per-tx DA limit: a tx exactly at the limit fits, one byte more does not.
+    assert!(!info.is_tx_over_limits(50, u64::MAX, Some(50), None, 0, None, 0, None));
+    assert!(info.is_tx_over_limits(51, u64::MAX, Some(50), None, 0, None, 0, None));
+
+    // Per-block DA limit counts what the block already holds (100 + 50 == 150 fits).
+    assert!(!info.is_tx_over_limits(50, u64::MAX, None, Some(150), 0, None, 0, None));
+    assert!(info.is_tx_over_limits(51, u64::MAX, None, Some(150), 0, None, 0, None));
+
+    // Jovian DA footprint: (100 + 50) * 2 == 300 fits a 300 gas block, (100 + 51) * 2 does not.
+    assert!(!info.is_tx_over_limits(50, 300, None, None, 0, Some(2), 0, None));
+    assert!(info.is_tx_over_limits(51, 300, None, None, 0, Some(2), 0, None));
+}
+
+#[test]
+fn is_tx_over_limits_rejects_a_single_tx_over_the_uncompressed_cap_on_an_empty_block() {
+    let info = ExecutionInfo::new();
+    assert!(!info.is_tx_over_limits(0, u64::MAX, None, None, 0, None, 150, Some(150)));
+    assert!(info.is_tx_over_limits(0, u64::MAX, None, None, 0, None, 151, Some(150)));
+}
+
+/// A tx that would push the block past its DA limit is skipped, not dropped: the next block,
+/// with a fresh DA budget, includes it.
+#[test]
+fn execute_best_transactions_defers_a_tx_over_the_block_da_limit_to_the_next_block() {
+    let tx0 = op_pooled_tx(0, Address::repeat_byte(0x11), Address::repeat_byte(0x22));
+    let tx1 = op_pooled_tx(0, Address::repeat_byte(0x12), Address::repeat_byte(0x33));
+    // The block DA limit holds exactly one of the two equally sized txs.
+    let da_limit = tx0.estimated_da_size();
+    assert_eq!(tx1.estimated_da_size(), da_limit);
+
+    let ctx_with_da_limit = || {
+        let chain_spec =
+            Arc::new(OpChainSpecBuilder::optimism_mainnet().regolith_activated().build());
+        let ctx = payload_builder_ctx(chain_spec, 1_000_000);
+        ctx.builder_config.da_config.set_max_da_size(0, da_limit);
+        ctx
+    };
+
+    let (info, block) = run_execute_best_transactions_with_ctx(
+        ctx_with_da_limit(),
+        tx0.sender(),
+        vec![tx0.clone(), tx1.clone()],
+        None,
+        None,
+    );
+    assert_eq!(block, vec![*tx0.hash()]);
+    assert_eq!(info.cumulative_da_bytes_used, da_limit);
+
+    let (_, next_block) = run_execute_best_transactions_with_ctx(
+        ctx_with_da_limit(),
+        tx1.sender(),
+        vec![tx1.clone()],
+        None,
+        None,
+    );
+    assert_eq!(next_block, vec![*tx1.hash()]);
 }
 
 #[test]
