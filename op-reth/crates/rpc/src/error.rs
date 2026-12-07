@@ -77,6 +77,9 @@ pub enum OpInvalidTransactionError {
     /// A deposit transaction halted post-regolith
     #[error("deposit transaction halted after regolith")]
     HaltedDepositPostRegolith,
+    /// Native AA is not enabled at this fork.
+    #[error("native AA is not active")]
+    NativeAaNotActive,
     /// The encoded transaction was missing during evm execution.
     #[error("missing enveloped transaction bytes")]
     MissingEnvelopedTx,
@@ -100,6 +103,7 @@ impl From<OpInvalidTransactionError> for jsonrpsee_types::error::ErrorObject<'st
         match err {
             OpInvalidTransactionError::DepositSystemTxPostRegolith |
             OpInvalidTransactionError::HaltedDepositPostRegolith |
+            OpInvalidTransactionError::NativeAaNotActive |
             OpInvalidTransactionError::MissingEnvelopedTx |
             OpInvalidTransactionError::BvmEthValueTooLarge |
             OpInvalidTransactionError::BvmEthError(_) |
@@ -121,6 +125,7 @@ impl TryFrom<OpTxError> for OpInvalidTransactionError {
                 Ok(Self::DepositSystemTxPostRegolith)
             }
             OpTransactionError::HaltedDepositPostRegolith => Ok(Self::HaltedDepositPostRegolith),
+            OpTransactionError::NativeAaNotActive => Ok(Self::NativeAaNotActive),
             OpTransactionError::MissingEnvelopedTx => Ok(Self::MissingEnvelopedTx),
             OpTransactionError::Base(err) => Err(err),
             // [MANTLE] Map BvmEth variants to specific error types aligned with op-geth.
@@ -242,6 +247,16 @@ impl FromRevert for OpEthApiError {
 impl From<TransactionConversionError> for OpEthApiError {
     fn from(value: TransactionConversionError) -> Self {
         Self::Eth(EthApiError::from(value))
+    }
+}
+
+impl From<reth_optimism_evm::tx::OpTxEnvError> for OpEthApiError {
+    fn from(error: reth_optimism_evm::tx::OpTxEnvError) -> Self {
+        use reth_optimism_evm::tx::OpTxEnvError;
+        match error {
+            OpTxEnvError::Ethereum(error) => error.into(),
+            OpTxEnvError::NativeAaNotActive => EthApiError::InvalidParams(error.to_string()).into(),
+        }
     }
 }
 

@@ -61,6 +61,9 @@ impl OpTransactionSigned {
     #[cfg(test)]
     fn input_mut(&mut self) -> &mut Bytes {
         match &mut self.transaction {
+            OpTypedTransaction::Eip8430(_) => {
+                unreachable!("legacy single-signature compatibility fixture")
+            }
             OpTypedTransaction::Legacy(tx) => &mut tx.input,
             OpTypedTransaction::Eip2930(tx) => &mut tx.input,
             OpTypedTransaction::Eip1559(tx) => &mut tx.input,
@@ -141,6 +144,9 @@ impl SignerRecoverable for OpTransactionSigned {
 
     fn recover_unchecked_with_buf(&self, buf: &mut Vec<u8>) -> Result<Address, RecoveryError> {
         match &self.transaction {
+            OpTypedTransaction::Eip8430(_) => {
+                unreachable!("legacy single-signature compatibility fixture")
+            }
             // Optimism's Deposit transaction does not have a signature. Directly return the
             // `from` address.
             OpTypedTransaction::Deposit(tx) => Ok(tx.from),
@@ -175,7 +181,8 @@ impl TxHashRef for OpTransactionSigned {
 
 impl IsTyped2718 for OpTransactionSigned {
     fn is_type(type_id: u8) -> bool {
-        <op_alloy_consensus::OpTxEnvelope as IsTyped2718>::is_type(type_id)
+        type_id != op_alloy_consensus::EIP8430_TX_TYPE_ID &&
+            <op_alloy_consensus::OpTxEnvelope as IsTyped2718>::is_type(type_id)
     }
 }
 
@@ -192,11 +199,14 @@ macro_rules! impl_from_signed {
     };
 }
 
-impl_from_signed!(TxLegacy, TxEip2930, TxEip1559, TxEip7702, OpTypedTransaction);
+impl_from_signed!(TxLegacy, TxEip2930, TxEip1559, TxEip7702);
 
 impl From<OpTxEnvelope> for OpTransactionSigned {
     fn from(value: OpTxEnvelope) -> Self {
         match value {
+            OpTxEnvelope::Eip8430(_) => {
+                unreachable!("legacy single-signature compatibility fixture")
+            }
             OpTxEnvelope::Legacy(tx) => tx.into(),
             OpTxEnvelope::Eip2930(tx) => tx.into(),
             OpTxEnvelope::Eip1559(tx) => tx.into(),
@@ -225,6 +235,9 @@ impl From<OpTransactionSigned> for OpTxEnvelope {
     fn from(value: OpTransactionSigned) -> Self {
         let (tx, signature, hash) = value.into_parts();
         match tx {
+            OpTypedTransaction::Eip8430(_) => {
+                unreachable!("legacy single-signature compatibility fixture")
+            }
             OpTypedTransaction::Legacy(tx) => Signed::new_unchecked(tx, signature, hash).into(),
             OpTypedTransaction::Eip2930(tx) => Signed::new_unchecked(tx, signature, hash).into(),
             OpTypedTransaction::Eip1559(tx) => Signed::new_unchecked(tx, signature, hash).into(),
@@ -270,6 +283,9 @@ impl Encodable2718 for OpTransactionSigned {
 
     fn encode_2718_len(&self) -> usize {
         match &self.transaction {
+            OpTypedTransaction::Eip8430(_) => {
+                unreachable!("legacy single-signature compatibility fixture")
+            }
             OpTypedTransaction::Legacy(legacy_tx) => {
                 legacy_tx.eip2718_encoded_length(&self.signature)
             }
@@ -291,6 +307,9 @@ impl Encodable2718 for OpTransactionSigned {
         let Self { transaction, signature, .. } = self;
 
         match &transaction {
+            OpTypedTransaction::Eip8430(_) => {
+                unreachable!("legacy single-signature compatibility fixture")
+            }
             OpTypedTransaction::Legacy(legacy_tx) => {
                 // do nothing w/ with_header
                 legacy_tx.eip2718_encode(signature, out)
@@ -311,6 +330,7 @@ impl Encodable2718 for OpTransactionSigned {
 impl Decodable2718 for OpTransactionSigned {
     fn typed_decode(ty: u8, buf: &mut &[u8]) -> Eip2718Result<Self> {
         match ty.try_into().map_err(|_| Eip2718Error::UnexpectedType(ty))? {
+            op_alloy_consensus::OpTxType::Eip8430 => Err(Eip2718Error::UnexpectedType(ty)),
             op_alloy_consensus::OpTxType::Legacy => Err(Eip2718Error::UnexpectedType(0)),
             op_alloy_consensus::OpTxType::Eip2930 => {
                 let (tx, signature, hash) = TxEip2930::rlp_decode_signed(buf)?.into_parts();
@@ -527,7 +547,15 @@ impl reth_codecs::Compact for OpTransactionSigned {
 #[cfg(any(test, feature = "arbitrary"))]
 impl<'a> arbitrary::Arbitrary<'a> for OpTransactionSigned {
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
-        let mut transaction = OpTypedTransaction::arbitrary(u)?;
+        // This fixture models the rc2 single-signature type only.
+        let transaction = match u.int_in_range(0..=5)? {
+            0 => OpTypedTransaction::Legacy(u.arbitrary()?),
+            1 => OpTypedTransaction::Eip2930(u.arbitrary()?),
+            2 => OpTypedTransaction::Eip1559(u.arbitrary()?),
+            3 => OpTypedTransaction::Eip7702(u.arbitrary()?),
+            4 => OpTypedTransaction::Deposit(u.arbitrary()?),
+            _ => OpTypedTransaction::PostExec(u.arbitrary()?),
+        };
 
         let secp = secp256k1::Secp256k1::new();
         let key_pair = secp256k1::Keypair::new(&secp, &mut rand::rng());
@@ -550,6 +578,9 @@ impl<'a> arbitrary::Arbitrary<'a> for OpTransactionSigned {
 /// Calculates the signing hash for the transaction.
 fn signature_hash(tx: &OpTypedTransaction) -> B256 {
     match tx {
+        OpTypedTransaction::Eip8430(_) => {
+            unreachable!("legacy single-signature compatibility fixture")
+        }
         OpTypedTransaction::Legacy(tx) => tx.signature_hash(),
         OpTypedTransaction::Eip2930(tx) => tx.signature_hash(),
         OpTypedTransaction::Eip1559(tx) => tx.signature_hash(),

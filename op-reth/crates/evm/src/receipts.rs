@@ -20,7 +20,7 @@ impl OpReceiptBuilder for OpRethReceiptBuilder {
         ctx: ReceiptBuilderCtx<'a, OpTxType, E>,
     ) -> Result<Self::Receipt, ReceiptBuilderCtx<'a, OpTxType, E>> {
         match ctx.tx_type {
-            OpTxType::Deposit => Err(ctx),
+            OpTxType::Deposit | OpTxType::Eip8430 => Err(ctx),
             ty => {
                 let receipt = Receipt {
                     // Success flag was added in `EIP-658: Embedding transaction status code in
@@ -36,7 +36,7 @@ impl OpReceiptBuilder for OpRethReceiptBuilder {
                     OpTxType::Eip2930 => OpReceipt::Eip2930(receipt),
                     OpTxType::Eip7702 => OpReceipt::Eip7702(receipt),
                     OpTxType::PostExec => OpReceipt::PostExec(receipt),
-                    OpTxType::Deposit => unreachable!(),
+                    OpTxType::Deposit | OpTxType::Eip8430 => unreachable!(),
                 })
             }
         }
