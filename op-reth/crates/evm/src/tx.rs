@@ -42,13 +42,13 @@ mod rpc_impl {
             req: OpTransactionRequest,
             evm_env: &reth_evm::EvmEnvFor<Evm>,
         ) -> Result<reth_evm::TxEnvFor<Evm>, Self::Error> {
-            if req.is_aa() {
+            if req.is_eip8430() {
                 return Err(OpTxEnvError::NativeAaNotActive);
             }
             let base: revm::context::TxEnv = req.as_ref().clone().try_into_tx_env(evm_env)?;
             let op_tx = OpTx(op_revm::OpTransaction {
                 base,
-                aa: None,
+                eip8430: None,
                 enveloped_tx: Some(alloy_primitives::Bytes::new()),
                 deposit: Default::default(),
             });

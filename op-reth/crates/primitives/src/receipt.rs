@@ -102,7 +102,7 @@ pub(super) mod serde_bincode_compat {
                 OpReceipt::Eip7702(receipt) => Self::Eip7702(receipt.into()),
                 OpReceipt::PostExec(receipt) => Self::PostExec(receipt.into()),
                 OpReceipt::Eip8430(r, n) => {
-                    Self::Eip8430(op_alloy_consensus::AaReceipt::new(r.into(), n))
+                    Self::Eip8430(op_alloy_consensus::Eip8430Receipt::new(r.into(), n))
                 }
                 OpReceipt::Deposit(receipt) => Self::Deposit(receipt.into()),
             }

@@ -481,7 +481,7 @@ impl OpReceiptBuilder {
                 OpReceipt::Eip1559(receipt) => OpReceipt::Eip1559(map_logs(receipt)),
                 OpReceipt::Eip7702(receipt) => OpReceipt::Eip7702(map_logs(receipt)),
                 OpReceipt::Eip8430(receipt) => {
-                    OpReceipt::Eip8430(op_alloy_consensus::AaReceipt::new(
+                    OpReceipt::Eip8430(op_alloy_consensus::Eip8430Receipt::new(
                         map_logs(receipt.inner),
                         receipt.committed_phases,
                     ))
