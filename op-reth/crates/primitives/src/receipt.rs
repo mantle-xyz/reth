@@ -73,6 +73,8 @@ pub(super) mod serde_bincode_compat {
         Deposit(
             op_alloy_consensus::serde_bincode_compat::OpDepositReceipt<'a, alloy_primitives::Log>,
         ),
+        /// Native AA receipt. Appended to preserve all existing discriminants.
+        Eip8430(alloy_consensus::serde_bincode_compat::Receipt<'a, alloy_primitives::Log>, u64),
     }
 
     impl<'a> From<&'a super::OpReceipt> for OpReceipt<'a> {
@@ -83,6 +85,9 @@ pub(super) mod serde_bincode_compat {
                 super::OpReceipt::Eip1559(receipt) => Self::Eip1559(receipt.into()),
                 super::OpReceipt::Eip7702(receipt) => Self::Eip7702(receipt.into()),
                 super::OpReceipt::PostExec(receipt) => Self::PostExec(receipt.into()),
+                super::OpReceipt::Eip8430(r) => {
+                    Self::Eip8430((&r.inner).into(), r.committed_phases)
+                }
                 super::OpReceipt::Deposit(receipt) => Self::Deposit(receipt.into()),
             }
         }
@@ -96,6 +101,9 @@ pub(super) mod serde_bincode_compat {
                 OpReceipt::Eip1559(receipt) => Self::Eip1559(receipt.into()),
                 OpReceipt::Eip7702(receipt) => Self::Eip7702(receipt.into()),
                 OpReceipt::PostExec(receipt) => Self::PostExec(receipt.into()),
+                OpReceipt::Eip8430(r, n) => {
+                    Self::Eip8430(op_alloy_consensus::Eip8430Receipt::new(r.into(), n))
+                }
                 OpReceipt::Deposit(receipt) => Self::Deposit(receipt.into()),
             }
         }
