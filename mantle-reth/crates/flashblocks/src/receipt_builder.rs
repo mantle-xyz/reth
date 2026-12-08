@@ -13,6 +13,9 @@ pub enum ReceiptBuildError {
     /// Failed to load the deposit sender's account from the database.
     #[error("failed to load deposit account")]
     DepositAccountLoad,
+    /// EIP-8430 receipt construction requires a committed phase count.
+    #[error("missing committed phase count for EIP-8430 receipt")]
+    MissingCommittedPhases,
 }
 
 /// A receipt builder that handles both deposit and non-deposit transactions
@@ -39,7 +42,7 @@ impl<C: OpHardforks> UnifiedReceiptBuilder<C> {
     ///
     /// # Errors
     /// Returns [`ReceiptBuildError`] if the deposit sender's account cannot be
-    /// loaded from the database.
+    /// loaded from the database or an EIP-8430 result lacks a committed phase count.
     pub fn build<E>(
         &self,
         evm: &mut E,
@@ -88,6 +91,7 @@ impl<C: OpHardforks> UnifiedReceiptBuilder<C> {
                 OpTxType::Eip1559 => OpReceipt::Eip1559(receipt),
                 OpTxType::Eip7702 => OpReceipt::Eip7702(receipt),
                 OpTxType::PostExec => OpReceipt::PostExec(receipt),
+                OpTxType::Eip8430 => return Err(ReceiptBuildError::MissingCommittedPhases),
                 OpTxType::Deposit => unreachable!(),
             })
         }

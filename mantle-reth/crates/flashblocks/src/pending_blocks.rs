@@ -950,6 +950,7 @@ mod tests {
             },
             l1_block_info: L1BlockInfo::default(),
             op_gas_refund: None,
+            payer: None,
         }
     }
 

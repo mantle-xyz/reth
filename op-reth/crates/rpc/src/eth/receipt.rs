@@ -453,6 +453,8 @@ pub struct OpReceiptBuilder {
     pub core_receipt: TransactionReceipt<ReceiptWithBloom<OpReceipt<Log>>>,
     /// Additional OP receipt fields.
     pub op_receipt_fields: OpTransactionReceiptFields,
+    /// Resolved gas payer for included EIP-8430 transactions.
+    pub payer: Option<alloy_primitives::Address>,
 }
 
 impl OpReceiptBuilder {
@@ -469,6 +471,12 @@ impl OpReceiptBuilder {
         let timestamp = input.meta.timestamp;
         let block_number = input.meta.block_number;
         let tx_signed = *input.tx.inner();
+        // [MANTLE] The payer is derived from the included transaction at RPC time.
+        let payer = tx_signed
+            .as_eip8430()
+            .map(|tx| tx.resolved_payer(input.tx.signer()))
+            .transpose()
+            .map_err(|err| EthApiError::Internal(reth_errors::RethError::other(err)))?;
         let mut core_receipt = build_receipt(input, None, |receipt, next_log_index, meta| {
             let map_logs = move |receipt: alloy_consensus::Receipt| {
                 let Receipt { status, cumulative_gas_used, logs } = receipt;
@@ -491,6 +499,10 @@ impl OpReceiptBuilder {
             };
             mapped_receipt.into_with_bloom()
         });
+        if payer.is_some() {
+            // The native transaction's calls have individual recipients.
+            core_receipt.to = None;
+        }
 
         // op-geth only populates L1/DA fee fields for non-deposit transactions. Compute this
         // once and use it to gate both `blobGasUsed` (jovian DA footprint) and the L1 fee
@@ -549,13 +561,13 @@ impl OpReceiptBuilder {
                 .build()
         };
 
-        Ok(Self { core_receipt, op_receipt_fields })
+        Ok(Self { core_receipt, op_receipt_fields, payer })
     }
 
     /// Builds [`OpTransactionReceipt`] by combining core (l1) receipt fields and additional OP
     /// receipt fields.
     pub fn build(self) -> OpTransactionReceipt {
-        let Self { core_receipt: inner, op_receipt_fields } = self;
+        let Self { core_receipt: inner, op_receipt_fields, payer } = self;
 
         let OpTransactionReceiptFields {
             l1_block_info,
@@ -564,7 +576,7 @@ impl OpReceiptBuilder {
             deposit_receipt_version: _,
         } = op_receipt_fields;
 
-        OpTransactionReceipt { inner, l1_block_info, op_gas_refund }
+        OpTransactionReceipt { inner, l1_block_info, op_gas_refund, payer }
     }
 }
 
@@ -1029,7 +1041,7 @@ mod test {
 
         let signature = Signature::new(U256::default(), U256::default(), true);
 
-        let tx: OpTransactionSigned = OpTypedTransaction::Eip7702(tx).into_signed(signature).into();
+        let tx: OpTransactionSigned = tx.into_signed(signature).into();
 
         let mut l1_block_info = op_revm::L1BlockInfo {
             da_footprint_gas_scalar: Some(DA_FOOTPRINT_GAS_SCALAR),
@@ -1044,6 +1056,65 @@ mod test {
             .build();
 
         assert_eq!(receipt.l1_block_info.da_footprint_gas_scalar, Some(DA_FOOTPRINT_GAS_SCALAR));
+    }
+
+    #[test]
+    fn eip8430_receipt_reports_the_actual_payer() {
+        use alloy_consensus::crypto::secp256k1::sign_message;
+        use alloy_primitives::address;
+        use op_alloy_consensus::{
+            Eip8430Receipt, SignedEip8430, TxEip8430, transaction::eip8430::Payer,
+        };
+
+        // The public fixture keys 1 and 2 from the P0 vectors.
+        let sender = address!("7e5f4552091a69125d5dfcb7b8c2659029395bdf");
+        let sponsor = address!("2b5ad5c4795c026514f8317c7a215e218dccd6cf");
+        for (payer, expected, key) in [
+            (Payer::SelfPay, sender, 1),
+            (Payer::Open, sponsor, 2),
+            (Payer::named(sender).unwrap(), sender, 1),
+            (Payer::named(sponsor).unwrap(), sponsor, 2),
+        ] {
+            let body = TxEip8430 { payer, chain_id: 1, gas_limit: 50000, ..Default::default() };
+            let sender_sig =
+                sign_message(B256::with_last_byte(1), body.sender_signature_hash()).unwrap();
+            let mut payer_auth = Vec::new();
+            if payer != Payer::SelfPay {
+                if matches!(payer, Payer::Named(_)) {
+                    payer_auth.extend_from_slice(Address::with_last_byte(1).as_slice());
+                }
+                let sig =
+                    sign_message(B256::with_last_byte(key), body.payer_signature_hash(sender))
+                        .unwrap();
+                payer_auth.extend_from_slice(&sig.as_bytes());
+            }
+            let signed =
+                SignedEip8430::new(body, sender_sig.as_bytes().to_vec().into(), payer_auth.into());
+            let tx = OpTransactionSigned::Eip8430(signed);
+            let receipt = OpReceiptBuilder::new(
+                &mantle_test_chain_spec(),
+                ConvertReceiptInput::<OpPrimitives> {
+                    tx: Recovered::new_unchecked(&tx, sender),
+                    receipt: OpReceipt::Eip8430(Eip8430Receipt::new(
+                        Receipt { status: true.into(), cumulative_gas_used: 17148, logs: vec![] },
+                        0,
+                    )),
+                    gas_used: 17148,
+                    next_log_index: 0,
+                    meta: Default::default(),
+                },
+                &mut op_revm::L1BlockInfo { token_ratio: U256::from(42), ..Default::default() },
+                None,
+            )
+            .unwrap()
+            .build();
+            let json = serde_json::to_value(&receipt).unwrap();
+            assert_eq!(json["payer"], serde_json::json!(expected));
+            assert_eq!(json["committedPhases"], "0x0");
+            assert_eq!(json["tokenRatio"], "0x2a");
+            assert_eq!(json.get("to"), Some(&serde_json::Value::Null));
+            assert_eq!(serde_json::from_value::<OpTransactionReceipt>(json).unwrap(), receipt);
+        }
     }
 
     #[test]
@@ -1064,7 +1135,7 @@ mod test {
 
         let signature = Signature::new(U256::default(), U256::default(), true);
 
-        let tx: OpTransactionSigned = OpTypedTransaction::Eip7702(tx).into_signed(signature).into();
+        let tx: OpTransactionSigned = tx.into_signed(signature).into();
 
         let mut l1_block_info = op_revm::L1BlockInfo {
             da_footprint_gas_scalar: Some(DA_FOOTPRINT_GAS_SCALAR),
@@ -1119,7 +1190,7 @@ mod test {
 
         let signature = Signature::new(U256::default(), U256::default(), true);
 
-        let tx: OpTransactionSigned = OpTypedTransaction::Eip7702(tx).into_signed(signature).into();
+        let tx: OpTransactionSigned = tx.into_signed(signature).into();
 
         let mut l1_block_info = op_revm::L1BlockInfo {
             da_footprint_gas_scalar: Some(DA_FOOTPRINT_GAS_SCALAR),
@@ -1181,7 +1252,7 @@ mod test {
         };
         let signature = Signature::new(U256::ZERO, U256::ZERO, false);
         let tx: OpTransactionSigned =
-            OpTransactionSigned::new_unhashed(OpTypedTransaction::Deposit(tx), signature);
+            OpTransactionSigned::new_unhashed(OpTypedTransaction::Deposit(tx), signature).unwrap();
 
         let mut l1_block_info = op_revm::L1BlockInfo::default();
         // [MANTLE] `OpReceiptBuilder::new` takes `impl OpHardforks + EthChainSpec` here, so the
@@ -1305,8 +1376,7 @@ mod test {
             input: Bytes::from_static(&hex!("604260005260206000f3")),
         };
         let signature = Signature::new(U256::default(), U256::default(), true);
-        let tx: OpTransactionSigned =
-            OpTypedTransaction::Eip1559(tx_inner).into_signed(signature).into();
+        let tx: OpTransactionSigned = tx_inner.into_signed(signature).into();
 
         let mut l1_block_info = op_revm::L1BlockInfo::default();
         let op_hardforks = OP_MAINNET.as_ref();
