@@ -53,6 +53,7 @@ mantle-reth-chainspec = { path = "../chainspec" }
 mantle-reth-flashblocks = { path = "../flashblocks" }
 mantle-reth-preconf = { path = "../preconf" }
 mantle-reth-rpc-ext = { path = "../rpc-ext" }
+mantle-reth-txpool = { path = "../txpool" }
 
 # ethereum
 alloy-consensus.workspace = true

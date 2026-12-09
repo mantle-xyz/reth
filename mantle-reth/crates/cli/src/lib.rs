@@ -13,7 +13,7 @@ pub use args::{
     PreconfArgs,
 };
 
-pub mod txpool;
+pub use mantle_reth_txpool as txpool;
 pub use txpool::{MantleTransactionValidator, MetaTxDisabled, UnprotectedTxDisabled};
 
 pub mod node;

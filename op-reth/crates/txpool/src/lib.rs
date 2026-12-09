@@ -9,7 +9,10 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod validator;
-pub use validator::{OpGasLimitConfig, OpL1BlockInfo, OpTransactionValidator};
+pub use validator::{
+    L1_INFO_GAS_OVERHEAD, OpGasLimitConfig, OpL1BlockInfo, OpTransactionValidator,
+    effective_gas_limit, operator_fee_addition,
+};
 
 pub mod conditional;
 mod pool;
@@ -20,7 +23,7 @@ pub use transaction::{OpPooledTransaction, OpPooledTx};
 mod error;
 pub mod interop;
 pub mod maintain;
-pub use error::{DaFootprintExceedsGasLimit, Eip8430PoolError, InvalidCrossTx};
+pub use error::{DaFootprintExceedsGasLimit, InvalidCrossTx};
 pub mod estimated_da_size;
 
 use reth_transaction_pool::{

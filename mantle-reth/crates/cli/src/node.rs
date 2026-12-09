@@ -22,6 +22,7 @@ use mantle_reth_preconf::{
 use mantle_reth_rpc_ext::{
     MantleDebugTrace, MantleDebugTraceApiServer, MantleEthApiExtServer, MantleRpcExt,
 };
+use mantle_reth_txpool::{MantlePooledTransaction, MantlePooledTx};
 use op_alloy_consensus::OpTxEnvelope;
 use reth_evm::ConfigureEvm;
 use reth_node_api::{FullNodeComponents, PrimitivesTy, TxTy};
@@ -39,7 +40,7 @@ use reth_optimism_node::{
 use reth_optimism_payload_builder::config::{OpBuilderConfig, OpDAConfig, OpGasLimitConfig};
 use reth_optimism_primitives::OpPrimitives;
 use reth_optimism_storage::OpStorage;
-use reth_optimism_txpool::{OpPool, OpPooledTransaction, OpPooledTx};
+use reth_optimism_txpool::OpPool;
 use reth_provider::{BlockReaderIdExt, CanonStateSubscriptions};
 use reth_rpc_builder::RethRpcModule;
 use reth_transaction_pool::{
@@ -55,20 +56,16 @@ use std::sync::Arc;
 /// Same structure as `OpTransactionPool` but the inner validator chain is:
 ///
 /// ```text
-/// MantleTransactionValidator<OpTransactionValidator<...>>
+/// MantleTransactionValidator<Client, T, Evm>  (wraps OpTransactionValidator<Client, T, Evm>)
 /// ```
 ///
 /// The pool knows nothing about preconf: the preconf replacement guard and
 /// per-tx gas ceiling are `PreconfAdmission`'s judgements, on a path the pool
 /// is not part of. The same chain is shared with admission rather than
 /// duplicated, so both give one answer to "is this transaction valid".
-pub type MantleTransactionPool<Client, S, Evm, T = OpPooledTransaction> = OpPool<
+pub type MantleTransactionPool<Client, S, Evm, T = MantlePooledTransaction> = OpPool<
     Pool<
-        TransactionValidationTaskExecutor<
-            MantleTransactionValidator<
-                reth_optimism_txpool::OpTransactionValidator<Client, T, Evm>,
-            >,
-        >,
+        TransactionValidationTaskExecutor<MantleTransactionValidator<Client, T, Evm>>,
         CoinbaseTipOrdering<T>,
         S,
     >,
@@ -82,7 +79,7 @@ pub type MantleTransactionPool<Client, S, Evm, T = OpPooledTransaction> = OpPool
 ///
 /// Mantle does not use OP Stack interop, so supervisor/interop logic is omitted.
 #[derive(Debug, Clone)]
-pub struct MantlePoolBuilder<T = OpPooledTransaction> {
+pub struct MantlePoolBuilder<T = MantlePooledTransaction> {
     pool_config_overrides: PoolBuilderConfigOverrides,
     enable_tx_conditional: bool,
     /// The operator's gas limit, shared with the payload builder.
@@ -168,7 +165,7 @@ impl<T> MantlePoolBuilder<T> {
 impl<N, T, Evm> PoolBuilder<N, Evm> for MantlePoolBuilder<T>
 where
     N: FullNodeTypes<Types: NodeTypes<ChainSpec: OpHardforks, Primitives = OpPrimitives>>,
-    T: EthPoolTransaction<Consensus = TxTy<N::Types>> + OpPooledTx,
+    T: EthPoolTransaction<Consensus = TxTy<N::Types>> + MantlePooledTx,
     Evm: ConfigureEvm<Primitives = PrimitivesTy<N::Types>> + Clone + 'static,
     // Admission converts the pool's consensus transaction into `OpTxEnvelope`
     // before it reaches the queue. This bound makes the conversion path
