@@ -108,6 +108,9 @@ pub(crate) fn op_envelope_to_alloy(op_tx: OpTxEnvelope) -> Option<TxEnvelope> {
         // PostExec (type 0x7D, mantle-specific) is a system tx emitted after
         // block execution — never user-submitted preconf-eligible.
         OpTxEnvelope::PostExec(_) => None,
+        // Native AA (type 0x79) has two signatures that `TxEnvelope` cannot carry. The preconf
+        // queue moves to the Mantle envelope before it admits them.
+        OpTxEnvelope::Eip8430(_) => None,
     }
 }
 

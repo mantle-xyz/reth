@@ -230,6 +230,7 @@ fn replay_fixture(fixture_json: &str) {
         },
         enveloped_tx: Some(raw_tx_bytes),
         deposit,
+        eip8430: None,
     };
 
     // Execute

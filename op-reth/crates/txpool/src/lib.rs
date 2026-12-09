@@ -20,7 +20,7 @@ pub use transaction::{OpPooledTransaction, OpPooledTx};
 mod error;
 pub mod interop;
 pub mod maintain;
-pub use error::{DaFootprintExceedsGasLimit, InvalidCrossTx};
+pub use error::{DaFootprintExceedsGasLimit, Eip8430PoolError, InvalidCrossTx};
 pub mod estimated_da_size;
 
 use reth_transaction_pool::{
