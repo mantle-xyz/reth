@@ -368,6 +368,7 @@ mod tests {
         let signature = Signature::new(U256::default(), U256::default(), true);
 
         OpTransactionSigned::new_unhashed(OpTypedTransaction::Eip7702(tx), signature)
+            .expect("an EIP-7702 transaction carries one signature")
     }
 
     fn test_chain_spec(builder: OpChainSpecBuilder, genesis_extra_data: Bytes) -> Arc<OpChainSpec> {

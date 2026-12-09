@@ -514,6 +514,7 @@ mod reorg_tests {
             OpTypedTransaction::Eip1559(inner),
             Signature::test_signature(),
         )
+        .expect("an EIP-1559 transaction carries one signature")
     }
 
     /// A reverted chain of one block holding `tx` from [`sender`].

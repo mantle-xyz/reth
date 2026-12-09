@@ -99,6 +99,7 @@ fn user_tx(caller: Address, to: Address, nonce: u64) -> OpTransaction<TxEnv> {
         },
         enveloped_tx: Some(short_envelope()),
         deposit: DepositTransactionParts::default(),
+        eip8430: None,
     }
 }
 
