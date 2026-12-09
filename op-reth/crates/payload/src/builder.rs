@@ -1109,7 +1109,8 @@ where
                     block_gas_limit,
                     tx_da_limit,
                     block_da_limit,
-                    tx.gas_limit(),
+                    // [MANTLE] Native AA reserves its effective gas limit.
+                    crate::eip8430::reserved_block_gas(tx.inner()),
                     da_footprint_gas_scalar,
                     tx_uncompressed_size,
                     max_uncompressed_block_size,
@@ -1124,6 +1125,12 @@ where
 
             // A sequencer's block should never contain blob or deposit transactions from the pool.
             if tx.is_eip4844() || tx.is_deposit() {
+                best_txs.mark_invalid(tx.signer(), tx.nonce());
+                continue;
+            }
+
+            // [MANTLE] A native AA transaction may have expired since the pool admitted it.
+            if !crate::eip8430::within_validity_window(tx.inner(), self.attributes().timestamp) {
                 best_txs.mark_invalid(tx.signer(), tx.nonce());
                 continue;
             }
