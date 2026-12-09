@@ -6,8 +6,14 @@
 mod error;
 pub use error::Eip8430PoolError;
 
+pub mod lane_pool;
+pub mod payer_ledger;
+
+mod pool;
+pub use pool::MantlePool;
+
 mod transaction;
-pub use transaction::{MantlePooledTransaction, MantlePooledTx};
+pub use transaction::{Eip8430PoolInfo, MantlePooledTransaction, MantlePooledTx};
 
 mod validator;
 

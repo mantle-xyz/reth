@@ -8,7 +8,7 @@ use alloy_eips::{
 use alloy_primitives::{Address, B256, Bytes, TxHash, TxKind, U256};
 use alloy_rpc_types_eth::erc4337::TransactionConditional;
 use c_kzg::KzgSettings;
-use op_alloy_consensus::SignedEip8430;
+use op_alloy_consensus::{SignedEip8430, transaction::eip8430::NonceMode};
 use reth_optimism_primitives::OpTransactionSigned;
 use reth_optimism_txpool::{
     OpPooledTransaction, OpPooledTx, conditional::MaybeConditionalTransaction,
@@ -28,6 +28,22 @@ pub struct MantlePooledTransaction {
     inner: OpPooledTransaction,
     /// The sender's up-front cost, as returned by [`PoolTransaction::cost`].
     cost: U256,
+    /// What validation learned about a native AA transaction; set by the validator.
+    eip8430: Option<Eip8430PoolInfo>,
+}
+
+/// What validation learned about a native AA transaction, for the lane pool and the payer ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Eip8430PoolInfo {
+    /// Authenticated payer; equals the sender when the sender pays.
+    pub payer: Address,
+    /// The most the payer can be charged: the fee bound over the effective gas limit, plus the L1
+    /// data fee and the operator fee.
+    pub max_payer_cost: U256,
+    /// How the transaction is protected against replay.
+    pub nonce: NonceMode,
+    /// Replay ID of a nonce-free transaction.
+    pub replay_id: Option<B256>,
 }
 
 impl MantlePooledTransaction {
@@ -53,7 +69,7 @@ impl From<OpPooledTransaction> for MantlePooledTransaction {
             Some(tx) => eip8430_sender_cost(tx, inner.sender()),
             None => *inner.cost(),
         };
-        Self { inner, cost }
+        Self { inner, cost, eip8430: None }
     }
 }
 
@@ -80,11 +96,25 @@ fn eip8430_sender_cost(tx: &SignedEip8430, sender: Address) -> U256 {
 pub trait MantlePooledTx: OpPooledTx {
     /// Returns the native AA transaction, if this is one.
     fn as_eip8430(&self) -> Option<&SignedEip8430>;
+
+    /// Returns what validation learned about a native AA transaction, once it is validated.
+    fn eip8430_info(&self) -> Option<&Eip8430PoolInfo>;
+
+    /// Records what validation learned about a native AA transaction.
+    fn set_eip8430_info(&mut self, info: Eip8430PoolInfo);
 }
 
 impl MantlePooledTx for MantlePooledTransaction {
     fn as_eip8430(&self) -> Option<&SignedEip8430> {
         eip8430(&self.inner)
+    }
+
+    fn eip8430_info(&self) -> Option<&Eip8430PoolInfo> {
+        self.eip8430.as_ref()
+    }
+
+    fn set_eip8430_info(&mut self, info: Eip8430PoolInfo) {
+        self.eip8430 = Some(info);
     }
 }
 

@@ -8,10 +8,13 @@
 //!
 //! and to validate native AA (0x79) transactions, which never reach the OP validator.
 
-use crate::{Eip8430PoolError, MantlePooledTx};
+use crate::{Eip8430PoolError, Eip8430PoolInfo, MantlePooledTx};
 use alloy_op_hardforks::is_mantle_meta_tx;
-use alloy_primitives::{Address, U256};
-use op_alloy_consensus::{EIP8430_TX_TYPE_ID, transaction::eip8430::NonceMode};
+use alloy_primitives::{Address, B256, U256};
+use op_alloy_consensus::{
+    EIP8430_TX_TYPE_ID,
+    transaction::eip8430::{NonceMode, nonce_manager},
+};
 use reth_chainspec::ChainSpecProvider;
 use reth_evm::ConfigureEvm;
 use reth_optimism_evm::{RethL1BlockInfo, revm_spec_by_timestamp_after_bedrock};
@@ -66,6 +69,10 @@ struct Eip8430Admission {
     sender: Address,
     /// Authenticated payer; equals `sender` when the sender pays.
     payer: Address,
+    /// How the transaction is protected against replay.
+    nonce: NonceMode,
+    /// Replay ID of a nonce-free transaction.
+    replay_id: Option<B256>,
     /// Whether the transaction carries a delegation entry.
     delegates: bool,
     /// Sender gas limit plus payer authentication gas.
@@ -79,7 +86,8 @@ struct Eip8430Admission {
 /// - EIP-155 unprotected legacy transactions (type 0 without `chain_id`) are rejected
 /// - Legacy `MetaTx` transactions (disabled since `MantleEverest`) are rejected
 /// - Transactions whose max fee (`gas_limit * max_fee_per_gas`) exceeds the configured RPC tx fee
-///   cap (`--rpc.txfeecap`) are rejected, matching op-geth's `RPCTxFeeCap` behavior
+///   cap (`--rpc.txfeecap`) are rejected, matching op-geth's `RPCTxFeeCap` behavior. A native AA
+///   transaction's max fee is its effective gas limit at its fee cap, whoever pays it
 /// - Native AA (0x79) transactions are validated here in full; they carry their own gas, fee and
 ///   payment rules and never reach the OP or Ethereum validator
 ///
@@ -88,11 +96,9 @@ struct Eip8430Admission {
 /// # Why the fee cap lives here
 ///
 /// The inner (upstream) validator only enforces `--rpc.txfeecap` for transactions it
-/// considers *local* (`is_local`). Since upstream now submits `eth_sendRawTransaction`
-/// with [`TransactionOrigin::External`], that gate is never hit for RPC-submitted
-/// transactions, so `--rpc.txfeecap` is effectively dead for them. op-geth instead
-/// enforces the cap unconditionally at the RPC submission layer. To keep op-reth's
-/// user-facing behavior aligned with op-geth we enforce the cap here, for all origins.
+/// considers *local* (`is_local`). op-geth enforces the cap unconditionally at the RPC
+/// submission layer. To keep op-reth's user-facing behavior aligned with op-geth we enforce
+/// the cap here, for all origins.
 #[derive(Debug, Clone)]
 pub struct MantleTransactionValidator<Client, Tx, Evm> {
     inner: OpTransactionValidator<Client, Tx, Evm>,
@@ -144,11 +150,14 @@ where
     Tx: EthPoolTransaction + MantlePooledTx,
     Evm: ConfigureEvm,
 {
-    /// Validates a native AA transaction. The stateless checks run first; the sender's nonce and
-    /// code, and the balance of whichever account pays, are then read from the latest state.
+    /// Validates a native AA transaction. The stateless checks run first; the sender's code, the
+    /// nonce state of its replay protection, and the balance of whichever account pays are then
+    /// read from the latest state.
     ///
-    /// Only account-nonce transactions are admitted until the lane pool exists. Call values are
-    /// not reserved, so the sender's balance only has to cover the fees when it pays them.
+    /// The outcome's `state_nonce` is the on-chain sequence of the transaction's own nonce: the
+    /// account nonce, the lane sequence in the Nonce Manager, or zero for a nonce-free one. Call
+    /// values are not reserved, so the sender's balance only has to cover the fees when it pays
+    /// them.
     fn validate_eip8430(
         &self,
         origin: TransactionOrigin,
@@ -178,9 +187,54 @@ where
             Ok(Err(err)) => return TransactionValidationOutcome::Invalid(transaction, err),
             Ok(Ok(())) => {}
         }
-        if let Err(err) = eth.validate_sender_nonce(&transaction, &sender) {
-            return TransactionValidationOutcome::Invalid(transaction, err);
-        }
+        let state_nonce = match admission.nonce {
+            NonceMode::Account => {
+                if let Err(err) = eth.validate_sender_nonce(&transaction, &sender) {
+                    return TransactionValidationOutcome::Invalid(transaction, err);
+                }
+                sender.nonce
+            }
+            NonceMode::Lane(key) => {
+                let slot = nonce_manager::nonce_slot(admission.sender, key);
+                let lane = match state.storage(nonce_manager::ADDRESS, slot) {
+                    Ok(value) => value.unwrap_or_default().saturating_to::<u64>(),
+                    Err(err) => {
+                        return TransactionValidationOutcome::Error(
+                            *transaction.hash(),
+                            Box::new(err),
+                        );
+                    }
+                };
+                let sequence = transaction.nonce();
+                if sequence < lane {
+                    return TransactionValidationOutcome::Invalid(
+                        transaction,
+                        InvalidTransactionError::NonceNotConsistent { tx: sequence, state: lane }
+                            .into(),
+                    );
+                }
+                lane
+            }
+            NonceMode::NonceFree => {
+                let replay_id = admission.replay_id.expect("nonce-free transactions have one");
+                match state.storage(nonce_manager::ADDRESS, nonce_manager::seen_slot(replay_id)) {
+                    Ok(Some(expiry)) if !expiry.is_zero() => {
+                        return TransactionValidationOutcome::Invalid(
+                            transaction,
+                            InvalidPoolTransactionError::other(Eip8430PoolError::ReplayIdUsed),
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        return TransactionValidationOutcome::Error(
+                            *transaction.hash(),
+                            Box::new(err),
+                        );
+                    }
+                }
+                0
+            }
+        };
 
         // The payer is charged the fee bound over the effective gas limit, plus the L1 data fee
         // and the operator fee, as at execution.
@@ -235,6 +289,12 @@ where
         if admission.payer == admission.sender {
             transaction.set_extra_balance_cost(fee_addition);
         }
+        transaction.set_eip8430_info(Eip8430PoolInfo {
+            payer: admission.payer,
+            max_payer_cost: max_cost,
+            nonce: admission.nonce,
+            replay_id: admission.replay_id,
+        });
 
         if let Err(err) = self.inner.check_da_footprint(&transaction) {
             return TransactionValidationOutcome::Invalid(
@@ -245,7 +305,7 @@ where
 
         TransactionValidationOutcome::Valid {
             balance: sender.balance,
-            state_nonce: sender.nonce,
+            state_nonce,
             bytecode_hash: sender.bytecode_hash,
             transaction: ValidTransaction::Valid(transaction),
             propagate: match origin {
@@ -282,11 +342,8 @@ where
             return Err(InvalidPoolTransactionError::OversizedData { size, limit });
         }
 
-        let mode =
+        let nonce =
             body.validate_chain_and_nonce(eth.chain_id()).map_err(|err| reject(err.into()))?;
-        if mode != NonceMode::Account {
-            return Err(reject(Eip8430PoolError::LaneNotSupported));
-        }
         if !body.admissible_at_ms(self.inner.block_timestamp().saturating_mul(1000)) {
             return Err(reject(Eip8430PoolError::OutsideValidityWindow));
         }
@@ -325,10 +382,28 @@ where
         Ok(Eip8430Admission {
             sender: authorized.sender(),
             payer: authorized.payer(),
+            nonce,
+            replay_id: body.replay_id(authorized.sender()),
             delegates: !body.account_changes.is_empty(),
             effective_gas_limit: aa_gas_limit,
             l2_cost: U256::from(aa_gas_limit).saturating_mul(U256::from(body.max_fee_per_gas)),
         })
+    }
+}
+
+/// The most a transaction can be charged for gas, checked against `--rpc.txfeecap`.
+///
+/// A native AA transaction can be charged its effective gas limit at its fee cap whoever pays it,
+/// so a sponsored one, whose sender `cost()` is zero, is held to the cap as well.
+fn max_tx_fee<Tx: MantlePooledTx>(transaction: &Tx) -> U256 {
+    match transaction.as_eip8430() {
+        Some(tx) => {
+            let body = tx.body();
+            body.effective_gas_limit().map_or(U256::MAX, |gas| {
+                U256::from(gas).saturating_mul(U256::from(body.max_fee_per_gas))
+            })
+        }
+        None => transaction.cost().saturating_sub(transaction.value()),
     }
 }
 
@@ -365,13 +440,11 @@ where
 
         // [MANTLE] Enforce the RPC tx fee cap (`--rpc.txfeecap`) for ALL origins.
         //
-        // Upstream only enforces this cap for `is_local` transactions, but
-        // `eth_sendRawTransaction` now submits as `External`, so the upstream gate never
-        // fires for RPC-submitted transactions. op-geth enforces the cap unconditionally
-        // at the RPC layer; we mirror that here so op-reth stays aligned with op-geth.
-        // `0` disables the cap (same convention as op-geth / upstream reth).
+        // Upstream only enforces this cap for `is_local` transactions. op-geth enforces it
+        // unconditionally at the RPC layer; we mirror that here so op-reth stays aligned with
+        // op-geth. `0` disables the cap (same convention as op-geth / upstream reth).
         if self.rpc_tx_fee_cap != 0 {
-            let max_tx_fee_wei = transaction.cost().saturating_sub(transaction.value());
+            let max_tx_fee_wei = max_tx_fee(&transaction);
             if max_tx_fee_wei > self.rpc_tx_fee_cap {
                 return TransactionValidationOutcome::Invalid(
                     transaction,
@@ -399,13 +472,17 @@ where
 
 #[cfg(test)]
 mod eip8430_tests {
-    use crate::{Eip8430PoolError, MantlePooledTransaction, test_utils::*};
-    use alloy_primitives::{Address, Bytes, U256};
+    use crate::{
+        Eip8430PoolError, MantlePooledTransaction, MantlePooledTx, MantleTransactionValidator,
+        test_utils::*,
+    };
+    use alloy_primitives::{Address, B256, Bytes, U256};
     use op_alloy_consensus::transaction::eip8430::{
-        AccountChange, AuthorizationError, BoundedList, Call, Payer, ProtocolError, SignedEip8430,
-        TxEip8430,
+        AccountChange, AuthorizationError, BoundedList, Call, NonceMode, Payer, ProtocolError,
+        SignedEip8430, TxEip8430, nonce_manager,
     };
     use reth_primitives_traits::transaction::error::InvalidTransactionError;
+    use reth_provider::test_utils::ExtendedAccount;
     use reth_transaction_pool::{
         PoolTransaction, TransactionOrigin, TransactionValidationOutcome, TransactionValidator,
         error::InvalidPoolTransactionError,
@@ -515,14 +592,137 @@ mod eip8430_tests {
         ));
     }
 
+    /// Adds the Nonce Manager account holding `storage` to `validator`'s state.
+    fn nonce_manager_storage(validator: &Validator, storage: Vec<(B256, U256)>) {
+        validator.inner().client().add_account(
+            nonce_manager::ADDRESS,
+            ExtendedAccount::new(0, U256::ZERO).extend_storage(storage),
+        );
+    }
+
+    /// Returns the admitted transaction and the `state_nonce` its outcome reports.
+    fn admitted(
+        outcome: TransactionValidationOutcome<MantlePooledTransaction>,
+    ) -> (MantlePooledTransaction, u64) {
+        match outcome {
+            TransactionValidationOutcome::Valid { transaction, state_nonce, .. } => {
+                (transaction.into_transaction(), state_nonce)
+            }
+            other => panic!("expected admission, got {other:?}"),
+        }
+    }
+
+    fn lane(key: u64, sequence: u64) -> TxEip8430 {
+        TxEip8430 { nonce_key: U256::from(key), nonce_sequence: sequence, ..body() }
+    }
+
+    fn nonce_free(valid_before: u64) -> TxEip8430 {
+        TxEip8430 { nonce_key: U256::MAX, valid_before, ..body() }
+    }
+
     #[tokio::test]
-    async fn lanes_are_rejected_until_the_lane_pool_exists() {
+    async fn lane_transaction_reports_its_lane_sequence() {
         let sender = key(1);
-        let mut tx = body();
-        tx.nonce_key = U256::from(1);
         let validator = validator(&[(address(&sender), U256::MAX)], true);
-        let outcome = validate(&validator, pooled(sign(tx, &sender, None), address(&sender))).await;
-        assert_eq!(aa_error(outcome), Eip8430PoolError::LaneNotSupported);
+        let slot = nonce_manager::nonce_slot(address(&sender), U256::from(3));
+        nonce_manager_storage(&validator, vec![(slot, U256::from(5))]);
+
+        let tx = pooled(sign(lane(3, 7), &sender, None), address(&sender));
+        let (tx, state_nonce) = admitted(validate(&validator, tx).await);
+        assert_eq!(state_nonce, 5);
+        assert_eq!(tx.eip8430_info().unwrap().nonce, NonceMode::Lane(U256::from(3)));
+    }
+
+    #[tokio::test]
+    async fn lane_sequence_below_the_lane_state_is_rejected() {
+        let sender = key(1);
+        let validator = validator(&[(address(&sender), U256::MAX)], true);
+        let slot = nonce_manager::nonce_slot(address(&sender), U256::from(3));
+        nonce_manager_storage(&validator, vec![(slot, U256::from(5))]);
+
+        let tx = pooled(sign(lane(3, 4), &sender, None), address(&sender));
+        assert!(matches!(
+            validate(&validator, tx).await,
+            TransactionValidationOutcome::Invalid(
+                _,
+                InvalidPoolTransactionError::Consensus(
+                    InvalidTransactionError::NonceNotConsistent { tx: 4, state: 5 }
+                )
+            )
+        ));
+    }
+
+    #[tokio::test]
+    async fn nonce_free_transaction_is_admitted_with_its_replay_id() {
+        let sender = key(1);
+        let validator = validator(&[(address(&sender), U256::MAX)], true);
+        let tx = nonce_free(NOW + 10);
+        let replay_id = tx.replay_id(address(&sender));
+        let tx = pooled(sign(tx, &sender, None), address(&sender));
+        let (tx, state_nonce) = admitted(validate(&validator, tx).await);
+        assert_eq!(state_nonce, 0);
+        let info = tx.eip8430_info().unwrap();
+        assert_eq!(info.nonce, NonceMode::NonceFree);
+        assert_eq!(info.replay_id, replay_id);
+    }
+
+    #[tokio::test]
+    async fn nonce_free_transaction_must_expire_within_the_pool_window() {
+        // Execution accepts an expiry up to 30 seconds ahead; the pool only 20.
+        let sender = key(1);
+        let validator = validator(&[(address(&sender), U256::MAX)], true);
+        let tx = pooled(sign(nonce_free(NOW + 25), &sender, None), address(&sender));
+        assert_eq!(
+            aa_error(validate(&validator, tx).await),
+            Eip8430PoolError::OutsideValidityWindow
+        );
+    }
+
+    #[tokio::test]
+    async fn used_replay_id_is_rejected() {
+        let sender = key(1);
+        let validator = validator(&[(address(&sender), U256::MAX)], true);
+        let tx = nonce_free(NOW + 10);
+        let replay_id = tx.replay_id(address(&sender)).unwrap();
+        nonce_manager_storage(
+            &validator,
+            vec![(nonce_manager::seen_slot(replay_id), U256::from((NOW + 10) * 1000))],
+        );
+        let tx = pooled(sign(tx, &sender, None), address(&sender));
+        assert_eq!(aa_error(validate(&validator, tx).await), Eip8430PoolError::ReplayIdUsed);
+    }
+
+    #[tokio::test]
+    async fn sponsored_transaction_records_its_payer_and_payer_cost() {
+        let (sender, payer) = (key(1), key(2));
+        let mut tx = body();
+        tx.payer = Payer::named(address(&payer)).unwrap();
+        let cost = self_pay_cost(&tx);
+        let validator = validator(&[(address(&payer), cost)], true);
+        let tx = pooled(sign(tx, &sender, Some(&payer)), address(&sender));
+        let (tx, _) = admitted(validate(&validator, tx).await);
+        let info = tx.eip8430_info().unwrap();
+        assert_eq!(info.payer, address(&payer));
+        assert_eq!(info.max_payer_cost, cost);
+    }
+
+    #[tokio::test]
+    async fn fee_cap_applies_to_sponsored_transactions() {
+        let (sender, payer) = (key(1), key(2));
+        let mut tx = body();
+        tx.payer = Payer::named(address(&payer)).unwrap();
+        let cost = self_pay_cost(&tx);
+        let op = validator(&[(address(&payer), U256::MAX)], true).inner;
+        let validator =
+            MantleTransactionValidator::new(op, cost.to::<u128>() - 1).with_native_aa_activation(0);
+        let tx = pooled(sign(tx, &sender, Some(&payer)), address(&sender));
+        assert!(matches!(
+            validate(&validator, tx).await,
+            TransactionValidationOutcome::Invalid(
+                _,
+                InvalidPoolTransactionError::ExceedsFeeCap { .. }
+            )
+        ));
     }
 
     #[tokio::test]

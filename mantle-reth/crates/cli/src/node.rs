@@ -22,7 +22,10 @@ use mantle_reth_preconf::{
 use mantle_reth_rpc_ext::{
     MantleDebugTrace, MantleDebugTraceApiServer, MantleEthApiExtServer, MantleRpcExt,
 };
-use mantle_reth_txpool::{MantlePooledTransaction, MantlePooledTx};
+use mantle_reth_txpool::{
+    MantlePool, MantlePooledTransaction, MantlePooledTx, lane_pool::LanePoolConfig,
+    payer_ledger::PayerLimits,
+};
 use op_alloy_consensus::OpTxEnvelope;
 use reth_evm::ConfigureEvm;
 use reth_node_api::{FullNodeComponents, PrimitivesTy, TxTy};
@@ -59,16 +62,22 @@ use std::sync::Arc;
 /// MantleTransactionValidator<Client, T, Evm>  (wraps OpTransactionValidator<Client, T, Evm>)
 /// ```
 ///
+/// wrapped in a [`MantlePool`], which keeps native AA lane transactions and the payer ledger beside
+/// the OP pool.
+///
 /// The pool knows nothing about preconf: the preconf replacement guard and
 /// per-tx gas ceiling are `PreconfAdmission`'s judgements, on a path the pool
 /// is not part of. The same chain is shared with admission rather than
 /// duplicated, so both give one answer to "is this transaction valid".
-pub type MantleTransactionPool<Client, S, Evm, T = MantlePooledTransaction> = OpPool<
-    Pool<
-        TransactionValidationTaskExecutor<MantleTransactionValidator<Client, T, Evm>>,
-        CoinbaseTipOrdering<T>,
-        S,
+pub type MantleTransactionPool<Client, S, Evm, T = MantlePooledTransaction> = MantlePool<
+    OpPool<
+        Pool<
+            TransactionValidationTaskExecutor<MantleTransactionValidator<Client, T, Evm>>,
+            CoinbaseTipOrdering<T>,
+            S,
+        >,
     >,
+    Client,
 >;
 
 /// Mantle pool builder.
@@ -245,7 +254,12 @@ where
             .build(blob_store, final_pool_config.clone());
 
         // Mantle does not use OP interop — filter is always disabled
-        let transaction_pool = OpPool::new(inner_pool, false);
+        let transaction_pool = MantlePool::new(
+            OpPool::new(inner_pool, false),
+            ctx.provider().clone(),
+            LanePoolConfig::from_pool_config(&final_pool_config),
+            PayerLimits::default(),
+        );
 
         // Load the on-chain allowlists BEFORE anything can classify a
         // transaction, and start tracking updates.

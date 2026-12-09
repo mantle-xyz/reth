@@ -9,9 +9,9 @@ pub enum Eip8430PoolError {
     /// The native AA fork is not active at the pool's head.
     #[error("native AA transactions are not active")]
     NotActive,
-    /// Parallel lanes and nonce-free transactions need the lane pool, which is not available yet.
-    #[error("native AA nonce lanes are not supported by the pool")]
-    LaneNotSupported,
+    /// A nonce-free transaction with this replay ID is already on chain.
+    #[error("native AA replay ID already used")]
+    ReplayIdUsed,
     /// The pool transaction does not carry its native AA body.
     #[error("native AA body is unavailable")]
     MissingBody,
@@ -34,8 +34,8 @@ pub enum Eip8430PoolError {
 
 impl PoolTransactionError for Eip8430PoolError {
     fn is_bad_transaction(&self) -> bool {
-        // Malformed or forged transactions penalize the peer. Activation, window and lane
-        // support depend on this node's state and configuration, so they do not.
+        // Malformed or forged transactions penalize the peer. Activation, window and replay ID
+        // depend on this node's state and configuration, so they do not.
         matches!(
             self,
             Self::Authorization(_) | Self::SenderMismatch | Self::Protocol(_) | Self::Fee(_)
