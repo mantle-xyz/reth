@@ -14,7 +14,7 @@ use reth_primitives_traits::sync::LazyLock;
 /// only the `HoodiBvmUpgrade` timestamp is added on top of it.
 pub static MANTLE_HOODI: LazyLock<Arc<OpChainSpec>> = LazyLock::new(|| {
     let genesis = create_mantle_hoodi_genesis();
-    let spec = crate::from_mantle_genesis(genesis);
+    let spec = crate::from_mantle_genesis(genesis).expect("valid built-in Mantle genesis");
     Arc::new(spec)
 });
 

@@ -124,7 +124,7 @@ async fn hoodi_bvm_upgrade_writes_code_at_activation() {
             ..Default::default()
         },
     );
-    let chain_spec = Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis));
+    let chain_spec = Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis).unwrap());
     // op-reth runs without state masking; reth's default (30) needs a threshold above 35.
     let tree_config =
         TreeConfig::default().with_num_state_masking_blocks(0).with_persistence_threshold(8);

@@ -166,7 +166,7 @@ async fn oversized_deposits_fail_without_stalling_sequencer_or_verifier() {
         BvmEth::ADDRESS,
         GenesisAccount { code: Some(Bytes::from_static(&[0x00])), ..Default::default() },
     );
-    let chain_spec = Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis));
+    let chain_spec = Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis).unwrap());
     // Keep these two blocks in the engine's canonical memory overlay; this harness does not
     // run staged sync or construct the historical-state indices.
     // op-reth runs without state masking; reth's default (30) needs a threshold above 35.

@@ -23,7 +23,7 @@ use reth_primitives_traits::sync::LazyLock;
 /// do not depend on this synthetic header matching Mantle's public historical block zero.
 pub static MANTLE_SEPOLIA: LazyLock<Arc<OpChainSpec>> = LazyLock::new(|| {
     let genesis = create_mantle_sepolia_genesis();
-    let spec = crate::from_mantle_genesis(genesis);
+    let spec = crate::from_mantle_genesis(genesis).expect("valid built-in Mantle genesis");
     Arc::new(spec)
 });
 
@@ -37,6 +37,7 @@ fn create_mantle_sepolia_genesis() -> alloy_genesis::Genesis {
             mantle_skadi_time: Some(MANTLE_SEPOLIA_SKADI_TIMESTAMP),
             mantle_limb_time: Some(MANTLE_SEPOLIA_LIMB_TIMESTAMP),
             mantle_arsia_time: Some(MANTLE_SEPOLIA_ARSIA_TIMESTAMP),
+            mantle_eip8430_upgrade_time: None,
             mantle_hoodi_bvm_upgrade_time: None,
         },
     );

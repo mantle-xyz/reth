@@ -26,7 +26,7 @@ const MANTLE_MAINNET_GENESIS_HASH: alloy_primitives::B256 =
 /// do not depend on this synthetic header matching Mantle's public historical block zero.
 pub static MANTLE_MAINNET: LazyLock<Arc<OpChainSpec>> = LazyLock::new(|| {
     let genesis = create_mantle_mainnet_genesis();
-    let mut spec = crate::from_mantle_genesis(genesis);
+    let mut spec = crate::from_mantle_genesis(genesis).expect("valid built-in Mantle genesis");
     spec.inner.prune_delete_limit = 10000;
     spec.inner.genesis_header =
         SealedHeader::new(spec.inner.genesis_header.clone_header(), MANTLE_MAINNET_GENESIS_HASH);
@@ -47,6 +47,7 @@ fn create_mantle_mainnet_genesis() -> alloy_genesis::Genesis {
             mantle_skadi_time: Some(MANTLE_MAINNET_SKADI_TIMESTAMP),
             mantle_limb_time: Some(MANTLE_MAINNET_LIMB_TIMESTAMP),
             mantle_arsia_time: Some(MANTLE_MAINNET_ARSIA_TIMESTAMP),
+            mantle_eip8430_upgrade_time: None,
             mantle_hoodi_bvm_upgrade_time: None,
         },
     );
@@ -132,7 +133,7 @@ mod tests {
         assert_eq!(
             MANTLE_MAINNET.base_fee_params,
             BaseFeeParamsKind::Variable(
-                vec![(MantleHardfork::Arsia.boxed(), BaseFeeParams::new(8, 2))].into()
+                alloc::vec![(MantleHardfork::Arsia.boxed(), BaseFeeParams::new(8, 2))].into()
             )
         );
     }

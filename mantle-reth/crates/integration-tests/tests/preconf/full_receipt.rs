@@ -98,7 +98,7 @@ fn chain_spec_with_l1_fee_scalars(chain_id: u64) -> Arc<OpChainSpec> {
     );
 
     let genesis: Genesis = serde_json::from_value(genesis).expect("patched genesis deserialises");
-    Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis))
+    Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis).unwrap())
 }
 
 /// The L1-info system transaction every real block carries as transaction 0.

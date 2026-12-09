@@ -569,7 +569,7 @@ pub async fn signed_set_code(nonce: u64, authorizations: Vec<SignedAuthorization
 /// All OP and Mantle forks are active from genesis so slice replay exercises the
 /// same code paths as a live chain.
 pub fn flashblocks_test_chain_spec() -> Arc<OpChainSpec> {
-    Arc::new(from_mantle_genesis(flashblocks_test_genesis()))
+    Arc::new(from_mantle_genesis(flashblocks_test_genesis()).unwrap())
 }
 
 fn flashblocks_test_genesis() -> Genesis {

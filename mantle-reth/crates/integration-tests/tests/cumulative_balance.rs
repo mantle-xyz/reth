@@ -98,7 +98,7 @@ fn chain_spec_with_funded_sender(
     let mut genesis: Genesis =
         serde_json::from_str(include_str!("assets/genesis.json")).expect("valid genesis JSON");
     genesis.alloc.insert(sender, GenesisAccount { balance, ..Default::default() });
-    Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis))
+    Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis).unwrap())
 }
 
 /// A minimal value transfer with fixed gas/fee so `cost()` is exactly [`INTRINSIC`].

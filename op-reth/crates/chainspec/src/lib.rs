@@ -357,6 +357,12 @@ impl OpHardforks for OpChainSpec {
         self.fork(alloy_op_hardforks::MantleHardfork::Limb).active_at_timestamp(timestamp)
     }
 
+    // [MANTLE] Consult the fork table for the optional AA activation.
+    fn is_mantle_eip8430_upgrade_active_at_timestamp(&self, timestamp: u64) -> bool {
+        self.fork(alloy_op_hardforks::MantleHardfork::MantleEIP8430Upgrade)
+            .active_at_timestamp(timestamp)
+    }
+
     fn is_mantle_arsia_active_at_timestamp(&self, timestamp: u64) -> bool {
         self.fork(alloy_op_hardforks::MantleHardfork::Arsia).active_at_timestamp(timestamp)
     }
