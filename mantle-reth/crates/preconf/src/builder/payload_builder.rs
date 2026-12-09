@@ -49,6 +49,7 @@ use reth_optimism_payload_builder::{
     block_size::{BLOCK_SIZE_PACKING_TARGET, BlockSizeBudget, RawSizeAdmission},
     builder::OpPayloadBuilderCtx,
     config::OpBuilderConfig,
+    eip8430::{reserved_block_gas, within_validity_window},
     error::OpPayloadBuilderError,
 };
 use reth_optimism_primitives::{OpBlock, OpPrimitives, OpTransaction, OpTransactionSigned};
@@ -1392,7 +1393,7 @@ where
         constraints.block_gas_limit,
         constraints.tx_da_limit,
         constraints.block_da_limit,
-        tx.gas_limit(),
+        reserved_block_gas(tx.inner()),
         constraints.da_footprint_gas_scalar,
         tx_uncompressed_size,
         constraints.max_uncompressed_block_size,
@@ -1409,6 +1410,12 @@ where
         return Ok(BestTxStep::Continue);
     }
 
+    // A native AA transaction may have expired since the pool admitted it.
+    if !within_validity_window(tx.inner(), constraints.timestamp) {
+        best_txs.mark_invalid(tx.signer(), tx.nonce());
+        return Ok(BestTxStep::Continue);
+    }
+
     if let Some(interop) = interop &&
         !is_valid_interop(interop, constraints.timestamp)
     {
@@ -1419,7 +1426,7 @@ where
     // Charged before running, at the gas the transaction declares, because
     // what it actually burns is not known until it has. Whatever it does not
     // use comes back on settle.
-    let Some(ticket) = pacer.reserve(tx.gas_limit(), tx_da_size) else {
+    let Some(ticket) = pacer.reserve(reserved_block_gas(tx.inner()), tx_da_size) else {
         // Too big for what is left of this slice's allowance. Skipped rather
         // than treated as the end of the arm: stopping here would hold back
         // every smaller transaction behind it for the rest of the tick, and a

@@ -17,6 +17,7 @@ pub use builder::{
     CommittedTxGas, OpPayloadBuilder, PayloadTransactionsWithCommitHook, RethPayloadTransactions,
     is_invalid_derived_payload_error,
 };
+pub mod eip8430;
 pub mod error;
 pub mod payload;
 use alloy_rpc_types_engine::{ExecutionPayloadEnvelopeV2, ExecutionPayloadV1};
