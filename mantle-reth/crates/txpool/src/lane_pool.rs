@@ -323,6 +323,40 @@ impl<T: MantlePooledTx> LanePool<T> {
         pruned
     }
 
+    /// Records that `sender`'s lane `key` has moved on to `next` on chain, and drops the sequences
+    /// below it.
+    pub fn advance(
+        &mut self,
+        sender: Address,
+        key: U256,
+        next: u64,
+    ) -> Vec<Arc<ValidPoolTransaction<T>>> {
+        self.advance_lane(sender, key, next)
+    }
+
+    /// Drops the nonce-free transaction with `replay_id`, whose replay ID is now used on chain.
+    pub fn remove_replay(&mut self, replay_id: &B256) -> Option<Arc<ValidPoolTransaction<T>>> {
+        let hash = *self.nonce_free.get(replay_id)?.hash();
+        self.remove_one(&hash)
+    }
+
+    /// The pooled lanes and replay IDs, for rereading their on-chain state.
+    pub fn tracked(&self) -> (Vec<(Address, U256)>, Vec<B256>) {
+        (self.lanes.keys().copied().collect(), self.nonce_free.keys().copied().collect())
+    }
+
+    /// Transactions whose validity window has closed by `now_ms`.
+    pub fn expired(&self, now_ms: u64) -> Vec<TxHash> {
+        self.iter()
+            .filter(|tx| {
+                tx.transaction
+                    .as_eip8430()
+                    .is_some_and(|aa| valid_before_ms(aa.body().valid_before) < now_ms)
+            })
+            .map(|tx| *tx.hash())
+            .collect()
+    }
+
     /// Whether `hash` can be evicted without opening a gap: it is the last of its lane, or
     /// nonce-free.
     pub fn is_tail(&self, hash: &TxHash) -> bool {
@@ -514,6 +548,18 @@ impl<T: MantlePooledTx> LanePool<T> {
                 )
             })
             .map(|(tx, _)| *tx.hash())
+    }
+}
+
+/// A transaction's `valid_before` in milliseconds, or `u64::MAX` if it never expires. Raw
+/// timestamps below 10^11 are seconds, as in the protocol.
+///
+/// TODO(native-aa): use `TxEip8430::valid_before_ms` once the pinned mantle-v2 revision has it.
+const fn valid_before_ms(raw: u64) -> u64 {
+    match raw {
+        0 => u64::MAX,
+        seconds if seconds < 100_000_000_000 => seconds.saturating_mul(1000),
+        millis => millis,
     }
 }
 
