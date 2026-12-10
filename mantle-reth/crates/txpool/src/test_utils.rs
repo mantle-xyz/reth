@@ -3,11 +3,13 @@
 use crate::{Eip8430PoolInfo, MantlePooledTransaction, MantlePooledTx, MantleTransactionValidator};
 use alloy_consensus::{Header, transaction::Recovered};
 use alloy_eips::eip2718::Encodable2718;
+use alloy_op_hardforks::MantleHardfork;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_signer::k256::ecdsa::SigningKey;
 use op_alloy_consensus::transaction::eip8430::{
     BoundedList, Call, NonceMode, Payer, SignedEip8430, TxEip8430,
 };
+use reth_chainspec::ForkCondition;
 use reth_optimism_chainspec::{OP_MAINNET, OpChainSpec};
 use reth_optimism_evm::OpEvmConfig;
 use reth_optimism_primitives::{OpPrimitives, OpTransactionSigned};
@@ -85,26 +87,33 @@ pub(crate) fn pooled(signed: SignedEip8430, sender: Address) -> MantlePooledTran
     MantlePooledTransaction::new(recovered, len)
 }
 
+/// A validator over OP mainnet with native AA active from genesis if `activate`.
 pub(crate) fn validator(accounts: &[(Address, U256)], activate: bool) -> Validator {
+    let mut chain_spec = (**OP_MAINNET).clone();
+    if activate {
+        chain_spec
+            .inner
+            .hardforks
+            .insert(MantleHardfork::MantleEIP8430Upgrade, ForkCondition::Timestamp(0));
+    }
+    let chain_spec = Arc::new(chain_spec);
     let client = MockEthProvider::<OpPrimitives>::new()
-        .with_chain_spec(OP_MAINNET.clone())
+        .with_chain_spec(chain_spec.clone())
         .with_genesis_block();
     for (address, balance) in accounts {
         client.add_account(*address, ExtendedAccount::new(0, *balance));
     }
-    let inner =
-        EthTransactionValidatorBuilder::new(client, OpEvmConfig::optimism(OP_MAINNET.clone()))
-            // The head below predates OP mainnet's Prague; native AA activates after it, so a
-            // delegated sender must be admitted.
-            .set_prague(true)
-            .build(InMemoryBlobStore::default());
+    let inner = EthTransactionValidatorBuilder::new(client, OpEvmConfig::optimism(chain_spec))
+        // The head below predates OP mainnet's Prague; native AA activates after it, so a
+        // delegated sender must be admitted.
+        .set_prague(true)
+        .build(InMemoryBlobStore::default());
     let op = OpTransactionValidator::with_block_info(inner, OpL1BlockInfo::default());
     op.update_l1_block_info(
         &Header { timestamp: NOW, ..Default::default() },
         None::<&OpTransactionSigned>,
     );
-    let validator = MantleTransactionValidator::new(op, 0);
-    if activate { validator.with_native_aa_activation(0) } else { validator }
+    MantleTransactionValidator::new(op, 0)
 }
 
 /// A validated lane transaction; the pool reads only the body, sender and recorded info.

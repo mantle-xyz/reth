@@ -349,9 +349,10 @@ impl<T: MantlePooledTx> LanePool<T> {
     pub fn expired(&self, now_ms: u64) -> Vec<TxHash> {
         self.iter()
             .filter(|tx| {
-                tx.transaction
-                    .as_eip8430()
-                    .is_some_and(|aa| valid_before_ms(aa.body().valid_before) < now_ms)
+                tx.transaction.as_eip8430().is_some_and(|aa| {
+                    let body = aa.body();
+                    body.valid_before != 0 && body.valid_before_ms() < now_ms
+                })
             })
             .map(|tx| *tx.hash())
             .collect()
@@ -548,18 +549,6 @@ impl<T: MantlePooledTx> LanePool<T> {
                 )
             })
             .map(|(tx, _)| *tx.hash())
-    }
-}
-
-/// A transaction's `valid_before` in milliseconds, or `u64::MAX` if it never expires. Raw
-/// timestamps below 10^11 are seconds, as in the protocol.
-///
-/// TODO(native-aa): use `TxEip8430::valid_before_ms` once the pinned mantle-v2 revision has it.
-const fn valid_before_ms(raw: u64) -> u64 {
-    match raw {
-        0 => u64::MAX,
-        seconds if seconds < 100_000_000_000 => seconds.saturating_mul(1000),
-        millis => millis,
     }
 }
 
