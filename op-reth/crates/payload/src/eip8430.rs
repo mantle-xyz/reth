@@ -27,10 +27,6 @@ pub fn within_validity_window(tx: &OpTransactionSigned, timestamp: u64) -> bool 
     }
 }
 
-// TODO(native-aa): add builder-level regression tests (an expired native AA transaction is skipped,
-// a sponsored one reserves its effective gas limit) once execution accepts native AA. Until then
-// execution rejects every native AA transaction, so a test cannot tell a skip before execution
-// from a rejection during it.
 #[cfg(test)]
 mod tests {
     use super::*;

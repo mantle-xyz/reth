@@ -185,7 +185,9 @@ where
     /// Given build arguments including an Optimism client, transaction pool,
     /// and configuration, this function creates a transaction payload. Returns
     /// a result indicating success with the payload or an error in case of failure.
-    fn build_payload<'a, Txs>(
+    ///
+    /// [MANTLE] Public so the Mantle payload builder can supply its own pool iteration.
+    pub fn build_payload<'a, Txs>(
         &self,
         args: BuildArguments<OpPayloadBuilderAttributes, OpBuiltPayload>,
         best: impl FnOnce(BestTransactionsAttributes) -> Txs + Send + Sync + 'a,
@@ -317,7 +319,9 @@ where
 ///
 /// Counts a rejected post-exec transaction once per call, so a job that converts the same
 /// attributes more than once counts each conversion.
-fn convert_build_args(
+///
+/// [MANTLE] Public for the Mantle payload builder, as [`OpPayloadBuilder::build_payload`].
+pub fn convert_build_args(
     args: BuildArguments<crate::payload::OpPayloadAttrs, OpBuiltPayload>,
 ) -> Result<BuildArguments<OpPayloadBuilderAttributes, OpBuiltPayload>, PayloadBuilderError> {
     let BuildArguments {

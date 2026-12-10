@@ -29,6 +29,7 @@ use alloy_evm::{
 use alloy_primitives::{Address, B256, Sealed, TxHash, U256};
 use alloy_rlp::Encodable;
 use mantle_reth_flashblocks_types::FlashblockId;
+use mantle_reth_txpool::{MantlePayloadTransactions, MantlePooledTx};
 use op_alloy_consensus::{SDMGasEntry, TxPostExec, build_post_exec_tx};
 use op_alloy_rpc_types_engine::OpFlashblockPayloadBase;
 use op_revm::{L1BlockInfo, constants::L1_BLOCK_CONTRACT};
@@ -60,7 +61,7 @@ use reth_optimism_txpool::{
 };
 use reth_payload_builder_primitives::PayloadBuilderError;
 use reth_payload_primitives::{BuildNextEnv, BuiltPayloadExecutedBlock};
-use reth_payload_util::{BestPayloadTransactions, PayloadTransactions};
+use reth_payload_util::PayloadTransactions;
 use reth_primitives_traits::{
     Block as _, BlockBody as _, SealedBlock, SignedTransaction, WithEncoded,
 };
@@ -81,7 +82,7 @@ use crate::{
         best_tx_lead::BestTxLead,
         cancel::{AbandonedBeforeStart, CancelReason, JobCancel},
         dispatch,
-        execution_info::{carries_its_senders_nonce, record_executed},
+        execution_info::{is_user_transaction, record_executed},
         pacing::{AdmissionPacer, allowances_due, derive_pool_quota_schedule},
     },
     classifier::Whitelist,
@@ -208,12 +209,11 @@ where
         // EIP-7934 size check starts from the right total rather than zero.
         info.cumulative_uncompressed_bytes += recovered.encode_2718_len() as u64;
         // Mandatory: recorded but never admitted, and allowed to exceed the
-        // optional packing target. `carries_its_senders_nonce` doubles as the
-        // SDM refund gate — deposits and the post-exec transaction are neither
-        // nonce-carrying nor refundable. Must precede `record_executed`, which
-        // moves `recovered`.
+        // optional packing target. Deposits and the post-exec transaction are
+        // not refundable under SDM. Must precede `record_executed`, which moves
+        // `recovered`.
         info.block_size
-            .record_transaction(recovered.length(), carries_its_senders_nonce(recovered.inner()));
+            .record_transaction(recovered.length(), is_user_transaction(recovered.inner()));
         // Deposits dominate here, and the account view only counts those. On a
         // derivation build (`no_tx_pool=true`) the batched user transactions
         // arrive this way too, and those it reads outright — which is why this
@@ -768,7 +768,7 @@ where
     // receipt status still means the transaction was included by the executor.
     //
     // The refund flag is a constant `true` here where the other arms call
-    // `carries_its_senders_nonce`: a queued commitment is an
+    // `is_user_transaction`: a queued commitment is an
     // `alloy_consensus::TxEnvelope`, which has no deposit and no post-exec
     // variant, so that predicate could only ever return `true` for one.
     info.block_size.record_transaction(tx_rlp_length, true);
@@ -1379,8 +1379,8 @@ where
     // The block's RLP budget, which is not `tx_uncompressed_size`: that one is
     // the 2718 payload feeding `max_uncompressed_block_size` below, while this
     // is the block-body item length the sealed block's RLP is measured in.
-    // `carries_its_senders_nonce` doubles as the SDM refund gate.
-    let sdm_refund_possible = carries_its_senders_nonce(tx.inner());
+    // Only user transactions are refundable under SDM.
+    let sdm_refund_possible = is_user_transaction(tx.inner());
     let tx_rlp_length = tx.length();
     let rlp_admission = info.pool_rlp_admission(tx_hash, tx_rlp_length, sdm_refund_possible);
     if rlp_admission != RawSizeAdmission::Fits {
@@ -2066,7 +2066,7 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
     ) -> Result<OpBuiltPayload, PayloadBuilderError>
     where
         Pool: reth_transaction_pool::TransactionPoolExt<
-                Transaction: reth_optimism_txpool::OpPooledTx<Consensus = OpTransactionSigned>,
+                Transaction: MantlePooledTx<Consensus = OpTransactionSigned>,
             >,
         Client: reth_storage_api::StateProviderFactory
             + reth_storage_api::BlockHashReader
@@ -2237,7 +2237,7 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
         // Pool iterator — one-shot snapshot at build start.
         let best_txs_iter_opt = (!ctx.attributes().no_tx_pool).then(|| {
             let attrs = ctx.best_transaction_attributes(builder.evm_mut().block());
-            BestPayloadTransactions::new(
+            MantlePayloadTransactions::new(
                 self.pool.best_transactions_with_attributes(attrs).without_updates(),
             )
         });
@@ -2620,7 +2620,7 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
                         );
                         let refresh_started = std::time::Instant::now();
                         let attrs = ctx.best_transaction_attributes(builder.evm_mut().block());
-                        best_txs.refresh(BestPayloadTransactions::new(
+                        best_txs.refresh(MantlePayloadTransactions::new(
                             self.pool.best_transactions_with_attributes(attrs).without_updates(),
                         ));
                         metrics::histogram!("flashblocks.best_txs_refresh_duration_ms")

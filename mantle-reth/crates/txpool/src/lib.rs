@@ -3,6 +3,9 @@
 //! [`MantlePooledTransaction`] and [`MantleTransactionValidator`] wrap the OP pool transaction and
 //! validator, and add the rules that differ on Mantle.
 
+mod best;
+pub use best::{FailedInBlock, MantlePayloadTransactions, MergedBestTransactions};
+
 mod error;
 pub use error::Eip8430PoolError;
 

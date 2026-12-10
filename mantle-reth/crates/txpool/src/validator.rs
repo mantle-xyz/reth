@@ -104,13 +104,6 @@ pub struct MantleTransactionValidator<Client, Tx, Evm> {
     inner: OpTransactionValidator<Client, Tx, Evm>,
     /// Max transaction fee in wei allowed via RPC (`--rpc.txfeecap`). `0` disables the cap.
     rpc_tx_fee_cap: u128,
-    /// Head timestamp from which native AA transactions are admitted; `None` keeps them out.
-    /// Stands in for the native AA hardfork until the chain spec defines one.
-    ///
-    /// TODO(native-aa): replace with the chain spec's native AA hardfork check and remove this
-    /// field once mantle-v2 defines the fork. No network may schedule the fork before then,
-    /// otherwise the pool and execution would decide activation separately.
-    native_aa_activation: Option<u64>,
 }
 
 impl<Client, Tx, Evm> MantleTransactionValidator<Client, Tx, Evm> {
@@ -118,28 +111,12 @@ impl<Client, Tx, Evm> MantleTransactionValidator<Client, Tx, Evm> {
     ///
     /// `rpc_tx_fee_cap` is the configured `--rpc.txfeecap` value in wei (`0` disables it).
     pub const fn new(inner: OpTransactionValidator<Client, Tx, Evm>, rpc_tx_fee_cap: u128) -> Self {
-        Self { inner, rpc_tx_fee_cap, native_aa_activation: None }
+        Self { inner, rpc_tx_fee_cap }
     }
 
     /// Returns a reference to the inner validator.
     pub const fn inner(&self) -> &OpTransactionValidator<Client, Tx, Evm> {
         &self.inner
-    }
-
-    /// Admits native AA transactions once the head timestamp reaches `timestamp`.
-    ///
-    /// TODO(native-aa): temporary gate for tests; remove together with `native_aa_activation`
-    /// when the chain spec's native AA hardfork check replaces it. Do not wire it to a CLI flag
-    /// or node config.
-    pub const fn with_native_aa_activation(mut self, timestamp: u64) -> Self {
-        self.native_aa_activation = Some(timestamp);
-        self
-    }
-
-    /// Whether native AA transactions are admitted at the current head.
-    fn is_native_aa_active(&self) -> bool {
-        self.native_aa_activation
-            .is_some_and(|activation| self.inner.block_timestamp() >= activation)
     }
 }
 
@@ -331,7 +308,9 @@ where
         transaction: &Tx,
     ) -> Result<Eip8430Admission, InvalidPoolTransactionError> {
         let reject = |err: Eip8430PoolError| InvalidPoolTransactionError::other(err);
-        if !self.is_native_aa_active() {
+        // Admitted from the head at which the chain spec activates native AA, as execution is.
+        let head = self.inner.block_timestamp();
+        if !self.inner.chain_spec().is_mantle_eip8430_upgrade_active_at_timestamp(head) {
             return Err(reject(Eip8430PoolError::NotActive));
         }
         let signed =
@@ -716,8 +695,7 @@ mod eip8430_tests {
         tx.payer = Payer::named(address(&payer)).unwrap();
         let cost = self_pay_cost(&tx);
         let op = validator(&[(address(&payer), U256::MAX)], true).inner;
-        let validator =
-            MantleTransactionValidator::new(op, cost.to::<u128>() - 1).with_native_aa_activation(0);
+        let validator = MantleTransactionValidator::new(op, cost.to::<u128>() - 1);
         let tx = pooled(sign(tx, &sender, Some(&payer)), address(&sender));
         assert!(matches!(
             validate(&validator, tx).await,
