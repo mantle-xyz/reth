@@ -161,10 +161,11 @@ where
         } else {
             // otherwise, add to pool with the appended conditional
             tx.set_conditional(condition);
-            let AddedTransactionOutcome { hash, .. } =
-                self.pool().add_transaction(TransactionOrigin::Private, tx).await.map_err(|e| {
-                    OpEthApiError::Eth(reth_rpc_eth_types::EthApiError::PoolError(e.into()))
-                })?;
+            let AddedTransactionOutcome { hash, .. } = self
+                .pool()
+                .add_transaction(TransactionOrigin::Private, tx)
+                .await
+                .map_err(OpEthApiError::from_send_pool_error)?;
 
             Ok(hash)
         }

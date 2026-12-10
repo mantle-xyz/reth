@@ -1,14 +1,18 @@
 //! Loads and formats OP transaction RPC response.
 
-use crate::{OpEthApi, OpEthApiError, SequencerClient};
+use crate::{OpEthApi, OpEthApiError, SequencerClient, error::Eip8430SendError};
+use alloy_consensus::BlockHeader as _;
+use alloy_eips::Typed2718 as _;
 use alloy_primitives::{B256, Bytes};
 use alloy_rpc_types_eth::TransactionInfo;
 use futures::StreamExt;
 use op_alloy_consensus::{
-    OpTransaction,
+    EIP8430_TX_TYPE_ID, OpTransaction,
     transaction::{OpDepositInfo, OpTransactionInfo},
 };
 use reth_chain_state::CanonStateSubscriptions;
+use reth_chainspec::ChainSpecProvider;
+use reth_optimism_forks::OpHardforks;
 use reth_optimism_primitives::DepositReceipt;
 use reth_primitives_traits::{SignedTransaction, WithEncoded};
 use reth_rpc_eth_api::{
@@ -17,7 +21,9 @@ use reth_rpc_eth_api::{
     helpers::{EthTransactions, LoadReceipt, LoadTransaction, SpawnBlocking, spec::SignersForRpc},
 };
 use reth_rpc_eth_types::{EthApiError, TransactionSource, block::convert_transaction_receipt};
-use reth_storage_api::{ProviderTx, ReceiptProvider, TransactionsProvider, errors::ProviderError};
+use reth_storage_api::{
+    BlockReaderIdExt, ProviderTx, ReceiptProvider, TransactionsProvider, errors::ProviderError,
+};
 use reth_transaction_pool::{
     AddedTransactionOutcome, PoolTransaction, PoolTx, TransactionOrigin, TransactionPool,
 };
@@ -30,7 +36,7 @@ use tokio_stream::wrappers::WatchStream;
 
 impl<N, Rpc> EthTransactions for OpEthApi<N, Rpc>
 where
-    N: RpcNodeCore,
+    N: RpcNodeCore<Provider: BlockReaderIdExt + ChainSpecProvider<ChainSpec: OpHardforks>>,
     OpEthApiError: FromEvmError<N::Evm>,
     Rpc: RpcConvert<Primitives = N::Primitives, Error = OpEthApiError>,
 {
@@ -48,6 +54,13 @@ where
         tx: WithEncoded<PoolTx<Self::Pool>>,
     ) -> Result<B256, Self::Error> {
         let (tx, pool_transaction) = tx.split();
+
+        // [MANTLE] As on Base, refuse native AA before its fork is active at the latest block,
+        // ahead of broadcasting and sequencer forwarding. The pool gates its own head the same
+        // way for transactions that arrive over p2p.
+        if pool_transaction.ty() == EIP8430_TX_TYPE_ID && !self.is_native_aa_active_at_latest()? {
+            return Err(Eip8430SendError::not_active().into());
+        }
 
         // broadcast raw transaction to subscribers if there is any.
         self.eth_api().broadcast_raw_transaction(tx.clone());
@@ -74,7 +87,7 @@ where
             .pool()
             .add_transaction(origin, pool_transaction)
             .await
-            .map_err(Self::Error::from_eth_err)?;
+            .map_err(OpEthApiError::from_send_pool_error)?;
 
         Ok(hash)
     }
@@ -271,6 +284,19 @@ where
     /// Returns the [`SequencerClient`] if one is set.
     pub fn raw_tx_forwarder(&self) -> Option<SequencerClient> {
         self.inner.sequencer_client.clone()
+    }
+
+    /// [MANTLE] Whether the native AA fork is active at the latest block's timestamp. Without a
+    /// latest header nothing is active, as on Base.
+    fn is_native_aa_active_at_latest(&self) -> Result<bool, OpEthApiError>
+    where
+        N::Provider: BlockReaderIdExt + ChainSpecProvider<ChainSpec: OpHardforks>,
+    {
+        let Some(header) = self.provider().latest_header()? else { return Ok(false) };
+        Ok(self
+            .provider()
+            .chain_spec()
+            .is_mantle_eip8430_upgrade_active_at_timestamp(header.timestamp()))
     }
 }
 
