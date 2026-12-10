@@ -1,6 +1,6 @@
 //! Loads and formats OP transaction RPC response.
 
-use crate::{OpEthApi, OpEthApiError, SequencerClient, error::Eip8430SendError};
+use crate::{OpEthApi, OpEthApiError, SequencerClient};
 use alloy_consensus::BlockHeader as _;
 use alloy_eips::Typed2718 as _;
 use alloy_primitives::{B256, Bytes};
@@ -55,12 +55,9 @@ where
     ) -> Result<B256, Self::Error> {
         let (tx, pool_transaction) = tx.split();
 
-        // [MANTLE] As on Base, refuse native AA before its fork is active at the latest block,
-        // ahead of broadcasting and sequencer forwarding. The pool gates its own head the same
-        // way for transactions that arrive over p2p.
-        if pool_transaction.ty() == EIP8430_TX_TYPE_ID && !self.is_native_aa_active_at_latest()? {
-            return Err(Eip8430SendError::not_active().into());
-        }
+        // [MANTLE] Refuse native AA before its fork is active at the latest block, ahead of
+        // broadcasting and sequencer forwarding (Base `send_pool_transaction` does the same).
+        ensure_native_aa_active_at_latest(self.provider(), pool_transaction.ty())?;
 
         // broadcast raw transaction to subscribers if there is any.
         self.eth_api().broadcast_raw_transaction(tx.clone());
@@ -87,7 +84,7 @@ where
             .pool()
             .add_transaction(origin, pool_transaction)
             .await
-            .map_err(OpEthApiError::from_send_pool_error)?;
+            .map_err(Self::Error::from_eth_err)?;
 
         Ok(hash)
     }
@@ -285,19 +282,28 @@ where
     pub fn raw_tx_forwarder(&self) -> Option<SequencerClient> {
         self.inner.sequencer_client.clone()
     }
+}
 
-    /// [MANTLE] Whether the native AA fork is active at the latest block's timestamp. Without a
-    /// latest header nothing is active, as on Base.
-    fn is_native_aa_active_at_latest(&self) -> Result<bool, OpEthApiError>
-    where
-        N::Provider: BlockReaderIdExt + ChainSpecProvider<ChainSpec: OpHardforks>,
-    {
-        let Some(header) = self.provider().latest_header()? else { return Ok(false) };
-        Ok(self
-            .provider()
-            .chain_spec()
-            .is_mantle_eip8430_upgrade_active_at_timestamp(header.timestamp()))
+/// [MANTLE] Send-time fork gate for native AA (EIP-8430, type `0x79`) transactions.
+///
+/// Rejects `tx_type` `0x79` with [`OpEthApiError::NativeAaNotActiveAtLatest`] (`-32003`) unless
+/// the native AA fork is active at the latest block's timestamp. Without a latest header nothing
+/// is active. Other transaction types pass without reading the header. The pool checks its own
+/// head the same way for transactions that arrive over p2p.
+pub(crate) fn ensure_native_aa_active_at_latest<P>(
+    provider: &P,
+    tx_type: u8,
+) -> Result<(), OpEthApiError>
+where
+    P: BlockReaderIdExt + ChainSpecProvider<ChainSpec: OpHardforks>,
+{
+    if tx_type != EIP8430_TX_TYPE_ID {
+        return Ok(());
     }
+    let active = provider.latest_header()?.is_some_and(|header| {
+        provider.chain_spec().is_mantle_eip8430_upgrade_active_at_timestamp(header.timestamp())
+    });
+    if active { Ok(()) } else { Err(OpEthApiError::NativeAaNotActiveAtLatest) }
 }
 
 /// Optimism implementation of [`TxInfoMapper`].
