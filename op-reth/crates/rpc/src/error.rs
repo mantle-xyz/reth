@@ -43,6 +43,10 @@ pub enum OpEthApiError {
     /// Sequencer client error.
     #[error(transparent)]
     Sequencer(#[from] SequencerClientError),
+    /// [MANTLE] A send method (`eth_sendRawTransaction*`) received a native AA (EIP-8430, type
+    /// `0x79`) transaction before the fork is active at the latest block.
+    #[error("native AA transactions are not active")]
+    NativeAaNotActiveAtLatest,
 }
 
 impl AsEthApiError for OpEthApiError {
@@ -64,6 +68,10 @@ impl From<OpEthApiError> for jsonrpsee_types::error::ErrorObject<'static> {
             OpEthApiError::L1BlockGasError |
             OpEthApiError::InvalidPostExecPayload(_) => internal_rpc_err(err.to_string()),
             OpEthApiError::Sequencer(err) => err.into(),
+            // [MANTLE] Same code as Base's send-time fork gate (`TxBaseNotAccepted`).
+            OpEthApiError::NativeAaNotActiveAtLatest => {
+                rpc_err(EthRpcErrorCode::TransactionRejected.code(), err.to_string(), None)
+            }
         }
     }
 }
@@ -80,9 +88,27 @@ pub enum OpInvalidTransactionError {
     /// Native AA is not enabled at this fork.
     #[error("native AA is not active")]
     NativeAaNotActive,
-    /// Invalid EIP-8430 authorization or execution fields.
+    /// [MANTLE] The EIP-8430 input is not bound to the execution environment.
     #[error("{0}")]
-    InvalidEip8430Input(String),
+    Eip8430InvalidBinding(String),
+    /// [MANTLE] An EIP-8430 signed field breaks a protocol rule (chain ID, nonce, fee or gas).
+    #[error("{0}")]
+    Eip8430ProtocolRule(String),
+    /// [MANTLE] EIP-8430 sender or payer authentication failed.
+    #[error("{0}")]
+    Eip8430Unauthorized(String),
+    /// [MANTLE] The block time is outside the EIP-8430 validity window.
+    #[error("outside the EIP-8430 validity window")]
+    Eip8430OutsideValidityWindow,
+    /// [MANTLE] An EIP-8430 account change breaks a delegation rule.
+    #[error("{0}")]
+    Eip8430DelegationRule(String),
+    /// [MANTLE] EIP-8430 nonce-free replay protection rejects the transaction.
+    #[error("{0}")]
+    Eip8430ReplayRejected(String),
+    /// [MANTLE] An EIP-8430 execution invariant failed.
+    #[error("{0}")]
+    Eip8430Internal(String),
     /// The encoded transaction was missing during evm execution.
     #[error("missing enveloped transaction bytes")]
     MissingEnvelopedTx,
@@ -104,10 +130,21 @@ pub enum OpInvalidTransactionError {
 impl From<OpInvalidTransactionError> for jsonrpsee_types::error::ErrorObject<'static> {
     fn from(err: OpInvalidTransactionError) -> Self {
         match err {
+            // [MANTLE] An internal EIP-8430 failure is an internal error (Mantle's choice: Base has
+            // no separate internal variant). As on Base, every other EIP-8430 rejection from the
+            // executor is a rejected transaction (below). The
+            // `-32602` fork gate and pre-simulation checks of read and simulation methods run in
+            // the RPC layer before the EVM, so they never reach this mapping.
+            OpInvalidTransactionError::Eip8430Internal(_) => internal_rpc_err(err.to_string()),
             OpInvalidTransactionError::DepositSystemTxPostRegolith |
             OpInvalidTransactionError::HaltedDepositPostRegolith |
-            OpInvalidTransactionError::InvalidEip8430Input(_) |
             OpInvalidTransactionError::NativeAaNotActive |
+            OpInvalidTransactionError::Eip8430InvalidBinding(_) |
+            OpInvalidTransactionError::Eip8430ProtocolRule(_) |
+            OpInvalidTransactionError::Eip8430Unauthorized(_) |
+            OpInvalidTransactionError::Eip8430OutsideValidityWindow |
+            OpInvalidTransactionError::Eip8430DelegationRule(_) |
+            OpInvalidTransactionError::Eip8430ReplayRejected(_) |
             OpInvalidTransactionError::MissingEnvelopedTx |
             OpInvalidTransactionError::BvmEthValueTooLarge |
             OpInvalidTransactionError::BvmEthError(_) |
@@ -129,9 +166,25 @@ impl TryFrom<OpTxError> for OpInvalidTransactionError {
                 Ok(Self::DepositSystemTxPostRegolith)
             }
             OpTransactionError::HaltedDepositPostRegolith => Ok(Self::HaltedDepositPostRegolith),
-            OpTransactionError::InvalidEip8430Input(reason) => {
-                Ok(Self::InvalidEip8430Input(reason))
+            OpTransactionError::Eip8430InvalidBinding(reason) => {
+                Ok(Self::Eip8430InvalidBinding(reason))
             }
+            OpTransactionError::Eip8430ProtocolRule(reason) => {
+                Ok(Self::Eip8430ProtocolRule(reason))
+            }
+            OpTransactionError::Eip8430Unauthorized(reason) => {
+                Ok(Self::Eip8430Unauthorized(reason))
+            }
+            OpTransactionError::Eip8430OutsideValidityWindow => {
+                Ok(Self::Eip8430OutsideValidityWindow)
+            }
+            OpTransactionError::Eip8430DelegationRule(reason) => {
+                Ok(Self::Eip8430DelegationRule(reason))
+            }
+            OpTransactionError::Eip8430ReplayRejected(reason) => {
+                Ok(Self::Eip8430ReplayRejected(reason))
+            }
+            OpTransactionError::Eip8430Internal(reason) => Ok(Self::Eip8430Internal(reason)),
             OpTransactionError::NativeAaNotActive => Ok(Self::NativeAaNotActive),
             OpTransactionError::MissingEnvelopedTx => Ok(Self::MissingEnvelopedTx),
             OpTransactionError::Base(err) => Err(err),
@@ -288,5 +341,72 @@ impl From<BlockError> for OpEthApiError {
 impl From<Infallible> for OpEthApiError {
     fn from(value: Infallible) -> Self {
         match value {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jsonrpsee_types::error::ErrorObject;
+    use op_alloy_consensus::transaction::eip8430::ProtocolError;
+    use op_revm::OpTransactionError;
+    use reth_optimism_txpool::Eip8430PoolError;
+    use reth_rpc_eth_types::error::RpcPoolError;
+    use reth_transaction_pool::error::{InvalidPoolTransactionError, PoolError};
+
+    /// As on Base, every op-revm EIP-8430 rejection from the executor is a rejected transaction,
+    /// with the op-revm message; an invariant failure is an internal error.
+    #[test]
+    fn evm_eip8430_errors_are_rejected_transactions() {
+        let reason = || "reason".to_string();
+        for (revm, code) in [
+            (OpTransactionError::NativeAaNotActive, -32003),
+            (OpTransactionError::Eip8430InvalidBinding(reason()), -32003),
+            (OpTransactionError::Eip8430ProtocolRule(reason()), -32003),
+            (OpTransactionError::Eip8430Unauthorized(reason()), -32003),
+            (OpTransactionError::Eip8430OutsideValidityWindow, -32003),
+            (OpTransactionError::Eip8430DelegationRule(reason()), -32003),
+            (OpTransactionError::Eip8430ReplayRejected(reason()), -32003),
+            (OpTransactionError::Eip8430Internal(reason()), -32603),
+        ] {
+            let message = match &revm {
+                OpTransactionError::NativeAaNotActive => "native AA is not active".to_string(),
+                other => other.to_string(),
+            };
+            let err = OpInvalidTransactionError::try_from(OpTxError(revm.clone())).unwrap();
+            let object: ErrorObject<'static> = OpEthApiError::InvalidTransaction(err).into();
+            assert_eq!(object.code(), code, "{revm:?}");
+            assert_eq!(object.message(), message, "{revm:?}");
+        }
+    }
+
+    #[test]
+    fn other_evm_errors_keep_transaction_rejected() {
+        let object: ErrorObject<'static> = OpInvalidTransactionError::MissingEnvelopedTx.into();
+        assert_eq!(object.code(), -32003);
+    }
+
+    #[test]
+    fn send_gate_rejects_with_transaction_rejected() {
+        let object: ErrorObject<'static> = OpEthApiError::NativeAaNotActiveAtLatest.into();
+        assert_eq!(object.code(), -32003);
+        assert_eq!(object.message(), "native AA transactions are not active");
+    }
+
+    /// As on Base, the pool's native AA refusals keep reth's generic pool mapping on send methods.
+    #[test]
+    fn pool_eip8430_errors_keep_the_generic_mapping() {
+        for pool in [
+            Eip8430PoolError::NotActive,
+            Eip8430PoolError::OutsideValidityWindow,
+            Eip8430PoolError::Protocol(ProtocolError::ChainId),
+        ] {
+            let message = pool.to_string();
+            let err = PoolError::new(Default::default(), InvalidPoolTransactionError::other(pool));
+            let object: ErrorObject<'static> =
+                OpEthApiError::Eth(EthApiError::PoolError(RpcPoolError::from(err))).into();
+            assert_eq!(object.code(), -32000);
+            assert_eq!(object.message(), message);
+        }
     }
 }
