@@ -324,6 +324,22 @@ mod tests {
         assert!(ensure_native_aa_active_at_latest(&at, EIP8430_TX_TYPE_ID).is_ok());
     }
 
+    /// A node without a latest header treats the fork as inactive. The mock answers
+    /// `latest_header` from its blocks, so a header without a block gives `Ok(None)`.
+    #[test]
+    fn gate_rejects_native_aa_without_a_latest_header() {
+        let spec = OpChainSpecBuilder::optimism_mainnet()
+            .with_fork(MantleHardfork::MantleEIP8430Upgrade, ForkCondition::Timestamp(0))
+            .build();
+        let provider = MockEthProvider::<OpPrimitives>::new().with_chain_spec(Arc::new(spec));
+        provider.add_header(B256::with_last_byte(1), Header::default());
+        assert!(matches!(provider.latest_header(), Ok(None)));
+        assert!(matches!(
+            ensure_native_aa_active_at_latest(&provider, EIP8430_TX_TYPE_ID),
+            Err(OpEthApiError::NativeAaNotActiveAtLatest)
+        ));
+    }
+
     /// Other types pass without a header lookup: this provider has no blocks, so a lookup would
     /// fail.
     #[test]

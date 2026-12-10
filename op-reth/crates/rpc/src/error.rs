@@ -130,8 +130,9 @@ pub enum OpInvalidTransactionError {
 impl From<OpInvalidTransactionError> for jsonrpsee_types::error::ErrorObject<'static> {
     fn from(err: OpInvalidTransactionError) -> Self {
         match err {
-            // [MANTLE] As on Base, an internal EIP-8430 failure is an internal error. Every other
-            // EIP-8430 rejection from the executor is a rejected transaction (below). The
+            // [MANTLE] An internal EIP-8430 failure is an internal error (Mantle's choice: Base has
+            // no separate internal variant). As on Base, every other EIP-8430 rejection from the
+            // executor is a rejected transaction (below). The
             // `-32602` fork gate and pre-simulation checks of read and simulation methods run in
             // the RPC layer before the EVM, so they never reach this mapping.
             OpInvalidTransactionError::Eip8430Internal(_) => internal_rpc_err(err.to_string()),
