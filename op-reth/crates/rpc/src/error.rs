@@ -130,23 +130,20 @@ pub enum OpInvalidTransactionError {
 impl From<OpInvalidTransactionError> for jsonrpsee_types::error::ErrorObject<'static> {
     fn from(err: OpInvalidTransactionError) -> Self {
         match err {
-            // [MANTLE] The EIP-8430 variants are only built from EVM errors
-            // (`TryFrom<OpTxError>`), which reach RPC from simulation and read methods (`eth_call`,
-            // `eth_estimateGas`, `eth_simulateV1`, tracing): send methods never run the EVM. Those
-            // methods answer with invalid params, as decided for Mantle; Base answers its EVM
-            // rejections with `-32003` on every path. Internal failures are internal errors.
+            // [MANTLE] As on Base, an internal EIP-8430 failure is an internal error. Every other
+            // EIP-8430 rejection from the executor is a rejected transaction (below). The
+            // `-32602` fork gate and pre-simulation checks of read and simulation methods run in
+            // the RPC layer before the EVM, so they never reach this mapping.
             OpInvalidTransactionError::Eip8430Internal(_) => internal_rpc_err(err.to_string()),
+            OpInvalidTransactionError::DepositSystemTxPostRegolith |
+            OpInvalidTransactionError::HaltedDepositPostRegolith |
             OpInvalidTransactionError::NativeAaNotActive |
             OpInvalidTransactionError::Eip8430InvalidBinding(_) |
             OpInvalidTransactionError::Eip8430ProtocolRule(_) |
             OpInvalidTransactionError::Eip8430Unauthorized(_) |
             OpInvalidTransactionError::Eip8430OutsideValidityWindow |
             OpInvalidTransactionError::Eip8430DelegationRule(_) |
-            OpInvalidTransactionError::Eip8430ReplayRejected(_) => {
-                rpc_err(INVALID_PARAMS_CODE, err.to_string(), None)
-            }
-            OpInvalidTransactionError::DepositSystemTxPostRegolith |
-            OpInvalidTransactionError::HaltedDepositPostRegolith |
+            OpInvalidTransactionError::Eip8430ReplayRejected(_) |
             OpInvalidTransactionError::MissingEnvelopedTx |
             OpInvalidTransactionError::BvmEthValueTooLarge |
             OpInvalidTransactionError::BvmEthError(_) |
@@ -356,19 +353,19 @@ mod tests {
     use reth_rpc_eth_types::error::RpcPoolError;
     use reth_transaction_pool::error::{InvalidPoolTransactionError, PoolError};
 
-    /// Every op-revm EIP-8430 variant reaches simulation and read methods as its own variant,
-    /// with the op-revm message: invalid params, or internal error for an invariant failure.
+    /// As on Base, every op-revm EIP-8430 rejection from the executor is a rejected transaction,
+    /// with the op-revm message; an invariant failure is an internal error.
     #[test]
-    fn evm_eip8430_errors_use_simulation_codes() {
+    fn evm_eip8430_errors_are_rejected_transactions() {
         let reason = || "reason".to_string();
         for (revm, code) in [
-            (OpTransactionError::NativeAaNotActive, -32602),
-            (OpTransactionError::Eip8430InvalidBinding(reason()), -32602),
-            (OpTransactionError::Eip8430ProtocolRule(reason()), -32602),
-            (OpTransactionError::Eip8430Unauthorized(reason()), -32602),
-            (OpTransactionError::Eip8430OutsideValidityWindow, -32602),
-            (OpTransactionError::Eip8430DelegationRule(reason()), -32602),
-            (OpTransactionError::Eip8430ReplayRejected(reason()), -32602),
+            (OpTransactionError::NativeAaNotActive, -32003),
+            (OpTransactionError::Eip8430InvalidBinding(reason()), -32003),
+            (OpTransactionError::Eip8430ProtocolRule(reason()), -32003),
+            (OpTransactionError::Eip8430Unauthorized(reason()), -32003),
+            (OpTransactionError::Eip8430OutsideValidityWindow, -32003),
+            (OpTransactionError::Eip8430DelegationRule(reason()), -32003),
+            (OpTransactionError::Eip8430ReplayRejected(reason()), -32003),
             (OpTransactionError::Eip8430Internal(reason()), -32603),
         ] {
             let message = match &revm {
