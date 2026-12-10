@@ -2,6 +2,7 @@
 
 use crate::{
     MantlePooledTx,
+    best::MergedBestTransactions,
     lane_pool::{LaneInsert, LanePool, LanePoolConfig, LanePoolError, LaneSlot},
     payer_ledger::{LimitRejection, PayerLedger, PayerLimits, Reservation},
 };
@@ -47,11 +48,10 @@ const LANE_LISTENER_BUFFER: usize = 2048;
 /// - A [`PayerLedger`] of what pooled native AA transactions can charge their payers: sponsored
 ///   ones in either pool, and self-paid lane ones.
 ///
-/// Every query, listing and removal covers both pools. Block building still draws from the
-/// protocol pool only, and lane transactions are not yet removed when included.
+/// Every query, listing and removal covers both pools, and block building draws from both through
+/// [`MergedBestTransactions`]. Lane transactions are not yet removed when included.
 ///
-/// TODO(native-aa): merge both pools into the best-transactions iterator, and advance the lane
-/// pool and the ledger on each canonical state change.
+/// TODO(native-aa): advance the lane pool and the ledger on each canonical state change.
 ///
 /// Clones share all state.
 #[derive(Clone)]
@@ -600,14 +600,19 @@ where
     fn best_transactions(
         &self,
     ) -> Box<dyn BestTransactions<Item = Arc<ValidPoolTransaction<Self::Transaction>>>> {
-        self.inner.best_transactions()
+        let basefee = self.inner.block_info().pending_basefee;
+        let runs = self.lanes.lock().pool.runs();
+        Box::new(MergedBestTransactions::new(self.inner.best_transactions(), runs, basefee))
     }
 
     fn best_transactions_with_attributes(
         &self,
         best_transactions_attributes: BestTransactionsAttributes,
     ) -> Box<dyn BestTransactions<Item = Arc<ValidPoolTransaction<Self::Transaction>>>> {
-        self.inner.best_transactions_with_attributes(best_transactions_attributes)
+        let basefee = best_transactions_attributes.basefee;
+        let runs = self.lanes.lock().pool.runs();
+        let protocol = self.inner.best_transactions_with_attributes(best_transactions_attributes);
+        Box::new(MergedBestTransactions::new(protocol, runs, basefee))
     }
 
     fn pending_transactions(&self) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
@@ -1021,7 +1026,7 @@ mod tests {
         assert_eq!(pool.pool_size().total, 2);
         assert_eq!(pool.pending_transactions().len(), 2);
         assert_eq!(pool.get_transactions_by_sender(address(&sender)).len(), 2);
-        assert_eq!(pool.best_transactions().count(), 1, "lanes are not built from yet");
+        assert_eq!(pool.best_transactions().count(), 2);
 
         assert!(matches!(
             add(&pool, lane(1, 0), &sender, None).await.unwrap_err().kind,

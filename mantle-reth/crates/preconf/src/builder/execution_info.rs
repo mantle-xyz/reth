@@ -24,8 +24,23 @@ use crate::preconf_tx_set::PreconfTxSet;
 /// post-execution transaction is synthesised with `Address::ZERO` as its
 /// signer. They are counted rather than read — recording the `0` they report
 /// would put a sender sitting at nonce 50 down as next-at-1.
+///
+/// [MANTLE] Nor is a native AA transaction's on a parallel lane or nonce-free; see
+/// [`leaves_its_senders_nonce`].
 pub(crate) fn carries_its_senders_nonce<T: OpTransaction>(tx: &T) -> bool {
+    is_user_transaction(tx) && !leaves_its_senders_nonce(tx)
+}
+
+/// Whether this is a transaction a user signed, rather than a deposit or the post-execution
+/// transaction.
+pub(crate) fn is_user_transaction<T: OpTransaction>(tx: &T) -> bool {
     !tx.is_deposit() && tx.as_post_exec().is_none()
+}
+
+/// [MANTLE] Whether executing this transaction leaves its sender's account nonce as it was: a
+/// native AA transaction on a parallel lane or nonce-free consumes a Nonce Manager entry instead.
+pub(crate) fn leaves_its_senders_nonce<T: OpTransaction>(tx: &T) -> bool {
+    tx.as_eip8430().is_some_and(|aa| !aa.body().nonce_key.is_zero())
 }
 
 /// Record a transaction the block executor has committed: into the block's
@@ -43,7 +58,7 @@ pub(crate) fn record_executed<T: SignedTransaction + OpTransaction>(
     let signer = tx.signer();
     if carries_its_senders_nonce(tx.inner()) {
         fifo.observe_executed(signer, tx.nonce());
-    } else {
+    } else if !leaves_its_senders_nonce(tx.inner()) {
         fifo.observe_nonceless(signer);
     }
 
@@ -441,6 +456,38 @@ mod tests {
     #[test]
     fn an_ordinary_transaction_carries_its_senders_nonce() {
         assert!(super::carries_its_senders_nonce(tx(sender(0xaa), 5).inner()));
+    }
+
+    /// [MANTLE] A native AA transaction carries its sender's account nonce only on key 0. On a
+    /// lane or nonce-free it consumes a Nonce Manager entry and leaves the account nonce alone, so
+    /// recording its sequence would set the sender's account nonce to an unrelated value.
+    #[test]
+    fn a_native_aa_transaction_carries_its_senders_nonce_only_on_key_zero() {
+        use op_alloy_consensus::transaction::eip8430::{SignedEip8430, TxEip8430};
+        let aa = |nonce_key| {
+            let body = TxEip8430 { nonce_key, nonce_sequence: 7, ..Default::default() };
+            OpTxEnvelope::Eip8430(SignedEip8430::new(body, Default::default(), Default::default()))
+        };
+
+        let account = aa(U256::ZERO);
+        assert!(super::carries_its_senders_nonce(&account));
+        assert!(!super::leaves_its_senders_nonce(&account));
+        for key in [U256::from(1), U256::MAX] {
+            let lane = aa(key);
+            assert!(!super::carries_its_senders_nonce(&lane));
+            assert!(super::leaves_its_senders_nonce(&lane));
+            assert!(super::is_user_transaction(&lane));
+        }
+
+        let fifo = crate::PreconfTxSet::new(1);
+        let mut info = ExecutionInfo::default();
+        super::record_executed(
+            &mut info,
+            &fifo,
+            Recovered::new_unchecked(aa(U256::from(1)), sender(0xaa)),
+        );
+        assert!(info.executed_sender_nonces().is_empty());
+        assert_eq!(fifo.next_nonce(&sender(0xaa), 3), 3, "the account nonce is untouched");
     }
 
     /// A deposit reports `0` however far along its sender actually is, so the

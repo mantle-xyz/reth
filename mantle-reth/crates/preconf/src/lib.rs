@@ -28,6 +28,7 @@ pub mod restore;
 pub mod rpc;
 pub mod service_builder;
 pub mod types;
+pub mod upstream_builder;
 pub mod whitelist;
 
 pub use admission::{AdmittedTx, DynAdmission, PreconfAdmission};

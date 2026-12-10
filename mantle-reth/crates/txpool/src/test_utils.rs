@@ -1,12 +1,12 @@
 //! Helpers for the crate's tests: signed native AA transactions and a validator over mock state.
 
-use crate::{MantlePooledTransaction, MantleTransactionValidator};
+use crate::{Eip8430PoolInfo, MantlePooledTransaction, MantlePooledTx, MantleTransactionValidator};
 use alloy_consensus::{Header, transaction::Recovered};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_signer::k256::ecdsa::SigningKey;
 use op_alloy_consensus::transaction::eip8430::{
-    BoundedList, Call, Payer, SignedEip8430, TxEip8430,
+    BoundedList, Call, NonceMode, Payer, SignedEip8430, TxEip8430,
 };
 use reth_optimism_chainspec::{OP_MAINNET, OpChainSpec};
 use reth_optimism_evm::OpEvmConfig;
@@ -105,4 +105,55 @@ pub(crate) fn validator(accounts: &[(Address, U256)], activate: bool) -> Validat
     );
     let validator = MantleTransactionValidator::new(op, 0);
     if activate { validator.with_native_aa_activation(0) } else { validator }
+}
+
+/// A validated lane transaction; the pool reads only the body, sender and recorded info.
+pub(crate) fn lane_tx(
+    sender: Address,
+    key: u64,
+    sequence: u64,
+    tip: u128,
+) -> MantlePooledTransaction {
+    let body = TxEip8430 {
+        nonce_key: U256::from(key),
+        nonce_sequence: sequence,
+        max_fee_per_gas: 1_000,
+        max_priority_fee_per_gas: tip,
+        gas_limit: 100_000,
+        ..Default::default()
+    };
+    unsigned(body, sender, NonceMode::Lane(U256::from(key)), None)
+}
+
+pub(crate) fn nonce_free_tx(sender: Address, replay_id: u8, tip: u128) -> MantlePooledTransaction {
+    // Distinct replay IDs need distinct bodies, or the transactions share a hash.
+    let body = TxEip8430 {
+        nonce_key: U256::MAX,
+        valid_before: u64::from(replay_id),
+        max_fee_per_gas: 1_000,
+        max_priority_fee_per_gas: tip,
+        gas_limit: 100_000,
+        ..Default::default()
+    };
+    unsigned(body, sender, NonceMode::NonceFree, Some(B256::repeat_byte(replay_id)))
+}
+
+pub(crate) fn unsigned(
+    body: TxEip8430,
+    sender: Address,
+    nonce: NonceMode,
+    replay_id: Option<B256>,
+) -> MantlePooledTransaction {
+    let signed = SignedEip8430::new(body, Bytes::new(), Bytes::new());
+    let recovered = Recovered::new_unchecked(OpTransactionSigned::Eip8430(signed), sender);
+    let len = recovered.encode_2718_len();
+    let mut tx = MantlePooledTransaction::new(recovered, len);
+    tx.set_eip8430_info(Eip8430PoolInfo {
+        payer: sender,
+        payer_delegated: false,
+        max_payer_cost: U256::ZERO,
+        nonce,
+        replay_id,
+    });
+    tx
 }

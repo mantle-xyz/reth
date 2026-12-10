@@ -374,6 +374,25 @@ impl<T: MantlePooledTx> LanePool<T> {
         pending
     }
 
+    /// The executable runs of the pool, in sequence order: each lane's consecutive run from its
+    /// state, and each nonce-free transaction on its own.
+    pub fn runs(&self) -> Vec<Vec<Arc<ValidPoolTransaction<T>>>> {
+        let mut runs: Vec<_> = self.nonce_free.values().map(|tx| vec![tx.clone()]).collect();
+        for lane in self.lanes.values() {
+            let run: Vec<_> = lane
+                .txs
+                .iter()
+                .zip(lane.state..)
+                .take_while(|((sequence, _), expected)| *sequence == expected)
+                .map(|((_, tx), _)| tx.clone())
+                .collect();
+            if !run.is_empty() {
+                runs.push(run);
+            }
+        }
+        runs
+    }
+
     /// Transactions waiting for an earlier sequence of their lane.
     pub fn queued(&self) -> Vec<Arc<ValidPoolTransaction<T>>> {
         self.lanes
@@ -514,12 +533,11 @@ fn decrement(counts: &mut AddressMap<usize>, sender: Address) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Eip8430PoolInfo, MantlePooledTransaction};
-    use alloy_consensus::{Transaction, transaction::Recovered};
-    use alloy_eips::eip2718::Encodable2718;
-    use alloy_primitives::Bytes;
-    use op_alloy_consensus::transaction::eip8430::{SignedEip8430, TxEip8430};
-    use reth_optimism_primitives::OpTransactionSigned;
+    use crate::{
+        MantlePooledTransaction,
+        test_utils::{lane_tx, nonce_free_tx, unsigned},
+    };
+    use alloy_consensus::Transaction;
 
     const SENDER: Address = Address::repeat_byte(1);
 
@@ -531,52 +549,6 @@ mod tests {
             price_bumps: PriceBumpConfig::default(),
             local_transactions_config: LocalTransactionConfig::default(),
         }
-    }
-
-    /// A validated lane transaction; the pool reads only the body, sender and recorded info.
-    fn lane_tx(sender: Address, key: u64, sequence: u64, tip: u128) -> MantlePooledTransaction {
-        let body = TxEip8430 {
-            nonce_key: U256::from(key),
-            nonce_sequence: sequence,
-            max_fee_per_gas: 1_000,
-            max_priority_fee_per_gas: tip,
-            gas_limit: 100_000,
-            ..Default::default()
-        };
-        pooled(body, sender, NonceMode::Lane(U256::from(key)), None)
-    }
-
-    fn nonce_free_tx(sender: Address, replay_id: u8, tip: u128) -> MantlePooledTransaction {
-        // Distinct replay IDs need distinct bodies, or the transactions share a hash.
-        let body = TxEip8430 {
-            nonce_key: U256::MAX,
-            valid_before: u64::from(replay_id),
-            max_fee_per_gas: 1_000,
-            max_priority_fee_per_gas: tip,
-            gas_limit: 100_000,
-            ..Default::default()
-        };
-        pooled(body, sender, NonceMode::NonceFree, Some(B256::repeat_byte(replay_id)))
-    }
-
-    fn pooled(
-        body: TxEip8430,
-        sender: Address,
-        nonce: NonceMode,
-        replay_id: Option<B256>,
-    ) -> MantlePooledTransaction {
-        let signed = SignedEip8430::new(body, Bytes::new(), Bytes::new());
-        let recovered = Recovered::new_unchecked(OpTransactionSigned::Eip8430(signed), sender);
-        let len = recovered.encode_2718_len();
-        let mut tx = MantlePooledTransaction::new(recovered, len);
-        tx.set_eip8430_info(Eip8430PoolInfo {
-            payer: sender,
-            payer_delegated: false,
-            max_payer_cost: U256::ZERO,
-            nonce,
-            replay_id,
-        });
-        tx
     }
 
     fn insert(
@@ -639,7 +611,7 @@ mod tests {
         // A different transaction in the same slot, with the same fees.
         let mut body = first.as_eip8430().unwrap().body().clone();
         body.gas_limit += 1;
-        let same_fees = pooled(body, SENDER, NonceMode::Lane(U256::from(1)), None);
+        let same_fees = unsigned(body, SENDER, NonceMode::Lane(U256::from(1)), None);
         assert_eq!(
             insert(&mut pool, same_fees.clone(), 0).unwrap_err(),
             LanePoolError::ReplacementUnderpriced

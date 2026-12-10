@@ -63,6 +63,7 @@ futures.workspace = true
 
 # reth-optimism-txpool — for `OpPooledTx` trait bound on the wrapped tx type
 reth-optimism-txpool.workspace = true
+mantle-reth-txpool.workspace = true
 
 # reth-primitives-traits — for `NodePrimitives` / `HeaderTy` / `TxTy` /
 # `SignedTransaction` / `SealedBlock`

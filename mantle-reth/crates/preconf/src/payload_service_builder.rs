@@ -48,6 +48,7 @@ use crate::{
     builder::{
         payload_builder::PreconfPayloadBuilder, payload_job_generator::PreconfPayloadJobGenerator,
     },
+    upstream_builder::MantlePayloadBuilderBuilder,
 };
 
 /// [`PayloadServiceBuilder`] that wires the mantle preconf-aware
@@ -130,7 +131,7 @@ where
         + Unpin
         + 'static,
     Pool: reth_transaction_pool::TransactionPoolExt<
-            Transaction: reth_optimism_txpool::OpPooledTx<Consensus = OpTransactionSigned>,
+            Transaction: mantle_reth_txpool::MantlePooledTx<Consensus = OpTransactionSigned>,
         > + Clone
         + Send
         + Sync
@@ -168,7 +169,7 @@ where
                 .with_gas_limit_config(builder_config.gas_limit_config.clone())
                 .with_operator_sdm_opt_in(builder_config.operator_sdm_opt_in.clone())
                 .with_max_uncompressed_block_size(builder_config.max_uncompressed_block_size);
-            return BasicPayloadServiceBuilder::new(upstream)
+            return BasicPayloadServiceBuilder::new(MantlePayloadBuilderBuilder(upstream))
                 .spawn_payload_builder_service(ctx, pool, evm_config)
                 .await;
         }

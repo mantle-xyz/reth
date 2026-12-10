@@ -146,7 +146,7 @@ where
     // clause. Repeated here because the trait impl is a fresh
     // generics scope.
     Pool: reth_transaction_pool::TransactionPoolExt<
-            Transaction: reth_optimism_txpool::OpPooledTx<Consensus = OpTransactionSigned>,
+            Transaction: mantle_reth_txpool::MantlePooledTx<Consensus = OpTransactionSigned>,
         > + Clone
         + Send
         + 'static,
