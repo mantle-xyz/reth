@@ -192,6 +192,7 @@ where
             hash,
             payer: info.payer,
             sponsored,
+            payer_delegated: info.payer_delegated,
             max_cost: info.max_payer_cost,
             priority: transaction.max_priority_fee_per_gas().unwrap_or_default(),
         };
@@ -1079,12 +1080,53 @@ mod tests {
         assert!(pool.get(&dear.hash).is_some());
     }
 
+    /// Gives `account` an EIP-7702 delegation, keeping its balance.
+    fn delegate(pool: &TestPool, account: Address, balance: U256) {
+        let mut code = vec![0xef, 0x01, 0x00];
+        code.extend_from_slice(Address::repeat_byte(0x77).as_slice());
+        pool.client
+            .add_account(account, ExtendedAccount::new(0, balance).with_bytecode(code.into()));
+    }
+
+    #[tokio::test]
+    async fn a_delegated_payer_sponsors_one_transaction() {
+        // Anyone can sweep a delegated payer, so one sweep must not invalidate more than one.
+        let payer = key(9);
+        let pool = pool(&[], PayerLimits::default());
+        delegate(&pool, address(&payer), U256::MAX);
+
+        add(&pool, sponsored(lane(1, 0), &payer), &key(1), Some(&payer)).await.unwrap();
+        let err = add(&pool, sponsored(body(), &payer), &key(2), Some(&payer)).await.unwrap_err();
+        assert_eq!(other_error::<LimitRejection>(err), LimitRejection::PaymentLimit { limit: 1 });
+    }
+
+    #[tokio::test]
+    async fn a_delegated_sender_is_limited_only_in_what_it_pays_itself() {
+        let (sender, payer) = (key(1), key(9));
+        let pool = pool(&[(address(&payer), U256::MAX)], PayerLimits::default());
+        delegate(&pool, address(&sender), U256::MAX);
+
+        // Sponsored lane transactions do not depend on the sender's balance.
+        add(&pool, sponsored(lane(1, 0), &payer), &sender, Some(&payer)).await.unwrap();
+        add(&pool, sponsored(lane(2, 0), &payer), &sender, Some(&payer)).await.unwrap();
+
+        // Self-paid ones do: the sender's in-flight limit for delegated accounts applies.
+        add(&pool, lane(3, 0), &sender, None).await.unwrap();
+        let err = add(&pool, lane(4, 0), &sender, None).await.unwrap_err();
+        assert_eq!(other_error::<LanePoolError>(err), LanePoolError::SenderLimit { limit: 1 });
+    }
+
     #[tokio::test]
     async fn payers_are_held_to_their_payment_limit() {
         let (payer, whitelisted) = (key(9), key(10));
         let mut whitelist = AddressSet::default();
         whitelist.insert(address(&whitelisted));
-        let limits = PayerLimits { payment_limit: 1, whitelisted_payment_limit: 2, whitelist };
+        let limits = PayerLimits {
+            payment_limit: 1,
+            whitelisted_payment_limit: 2,
+            whitelist,
+            ..Default::default()
+        };
         let pool =
             pool(&[(address(&payer), U256::MAX), (address(&whitelisted), U256::MAX)], limits);
 

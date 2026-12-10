@@ -267,7 +267,13 @@ where
             OpPool::new(inner_pool, false),
             ctx.provider().clone(),
             LanePoolConfig::from_pool_config(&final_pool_config),
-            self.payer_limits.clone(),
+            PayerLimits {
+                delegated_payment_limit: u32::try_from(
+                    final_pool_config.max_inflight_delegated_slot_limit,
+                )
+                .unwrap_or(u32::MAX),
+                ..self.payer_limits.clone()
+            },
         );
 
         // Load the on-chain allowlists BEFORE anything can classify a

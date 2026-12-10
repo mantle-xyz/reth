@@ -170,6 +170,8 @@ impl PayerArgs {
             payment_limit: self.payer_limit,
             whitelisted_payment_limit: self.whitelisted_payer_limit,
             whitelist: self.whitelisted_payers.into_iter().collect(),
+            // The pool builder applies the pool's in-flight limit for delegated senders.
+            ..Default::default()
         }
     }
 }
@@ -923,9 +925,9 @@ mod tests {
         .unwrap()
         .payers;
         assert_eq!(limits.payment_limit, 4);
-        assert_eq!(limits.payment_limit(&first), 100);
-        assert_eq!(limits.payment_limit(&second), 100);
-        assert_eq!(limits.payment_limit(&Address::repeat_byte(3)), 4);
+        assert_eq!(limits.payment_limit(&first, false), 100);
+        assert_eq!(limits.payment_limit(&second, false), 100);
+        assert_eq!(limits.payment_limit(&Address::repeat_byte(3), false), 4);
     }
 
     #[test]

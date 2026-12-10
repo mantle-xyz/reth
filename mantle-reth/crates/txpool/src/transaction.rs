@@ -37,6 +37,8 @@ pub struct MantlePooledTransaction {
 pub struct Eip8430PoolInfo {
     /// Authenticated payer; equals the sender when the sender pays.
     pub payer: Address,
+    /// Whether the payer has delegated code.
+    pub payer_delegated: bool,
     /// The most the payer can be charged: the fee bound over the effective gas limit, plus the L1
     /// data fee and the operator fee.
     pub max_payer_cost: U256,

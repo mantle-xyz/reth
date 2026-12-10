@@ -10,7 +10,7 @@
 
 use crate::{Eip8430PoolError, Eip8430PoolInfo, MantlePooledTx};
 use alloy_op_hardforks::is_mantle_meta_tx;
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{Address, B256, KECCAK256_EMPTY as KECCAK_EMPTY, U256};
 use op_alloy_consensus::{
     EIP8430_TX_TYPE_ID,
     transaction::eip8430::{NonceMode, nonce_manager},
@@ -264,16 +264,17 @@ where
         }
         let max_cost = admission.l2_cost.saturating_add(fee_addition);
 
-        let payer_balance = if admission.payer == admission.sender {
-            sender.balance
+        let payer = if admission.payer == admission.sender {
+            sender
         } else {
             match state.basic_account(&admission.payer) {
-                Ok(account) => account.unwrap_or_default().balance,
+                Ok(account) => account.unwrap_or_default(),
                 Err(err) => {
                     return TransactionValidationOutcome::Error(*transaction.hash(), Box::new(err));
                 }
             }
         };
+        let payer_balance = payer.balance;
         if max_cost > payer_balance {
             return TransactionValidationOutcome::Invalid(
                 transaction,
@@ -291,6 +292,8 @@ where
         }
         transaction.set_eip8430_info(Eip8430PoolInfo {
             payer: admission.payer,
+            // A payer authenticates with a k1 signature, so any code it holds is a delegation.
+            payer_delegated: payer.bytecode_hash.is_some_and(|code| code != KECCAK_EMPTY),
             max_payer_cost: max_cost,
             nonce: admission.nonce,
             replay_id: admission.replay_id,

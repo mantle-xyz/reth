@@ -1,9 +1,9 @@
 //! Payer ledger: per-payer limits on pooled native AA transactions.
 //!
 //! Every payer is held to a count of pooled sponsored transactions (a higher one for payers on the
-//! node's whitelist), and to its balance: the most its pooled transactions can charge it, summed,
-//! must not exceed what it holds. A payer whose balance drops loses its least valuable
-//! reservations first.
+//! node's whitelist, a lower one for delegated payers), and to its balance: the most its pooled
+//! transactions can charge it, summed, must not exceed what it holds. A payer whose balance drops
+//! loses its least valuable reservations first.
 //!
 //! The ledger never reads state. The pool reads the payer's balance from the latest state when it
 //! admits a transaction and hands it in, so a book is never seeded from a balance older than one
@@ -19,6 +19,9 @@ use std::collections::BTreeMap;
 pub const DEFAULT_PAYMENT_LIMIT: u32 = 16;
 /// Default cap on pooled sponsored transactions per whitelisted payer.
 pub const DEFAULT_WHITELISTED_PAYMENT_LIMIT: u32 = 64;
+/// Default cap on pooled sponsored transactions per delegated payer, matching the pool's in-flight
+/// limit for delegated senders.
+pub const DEFAULT_DELEGATED_PAYMENT_LIMIT: u32 = 1;
 
 /// Per-payer limits.
 #[derive(Debug, Clone)]
@@ -29,6 +32,12 @@ pub struct PayerLimits {
     pub whitelisted_payment_limit: u32,
     /// Payers held to [`Self::whitelisted_payment_limit`].
     pub whitelist: AddressSet,
+    /// Most pooled sponsored transactions per payer with delegated code, whitelisted or not.
+    ///
+    /// Anyone can call a delegated account's code and sweep its balance, so one unrelated
+    /// transaction can invalidate everything the payer sponsors (EIP-7702, "Transaction
+    /// propagation"). Holding such a payer to few transactions bounds what one sweep invalidates.
+    pub delegated_payment_limit: u32,
 }
 
 impl Default for PayerLimits {
@@ -37,14 +46,18 @@ impl Default for PayerLimits {
             payment_limit: DEFAULT_PAYMENT_LIMIT,
             whitelisted_payment_limit: DEFAULT_WHITELISTED_PAYMENT_LIMIT,
             whitelist: AddressSet::default(),
+            delegated_payment_limit: DEFAULT_DELEGATED_PAYMENT_LIMIT,
         }
     }
 }
 
 impl PayerLimits {
-    /// The cap on pooled sponsored transactions for `payer`.
-    pub fn payment_limit(&self, payer: &Address) -> u32 {
-        if self.whitelist.contains(payer) {
+    /// The cap on pooled sponsored transactions for `payer`, which has delegated code if
+    /// `delegated`.
+    pub fn payment_limit(&self, payer: &Address, delegated: bool) -> u32 {
+        if delegated {
+            self.delegated_payment_limit
+        } else if self.whitelist.contains(payer) {
             self.whitelisted_payment_limit
         } else {
             self.payment_limit
@@ -62,6 +75,8 @@ pub struct Reservation {
     /// Whether the payer sponsors another sender; only sponsored transactions count towards the
     /// payment limit.
     pub sponsored: bool,
+    /// Whether the payer has delegated code.
+    pub payer_delegated: bool,
     /// The most the transaction can charge the payer.
     pub max_cost: U256,
     /// Eviction priority; the lowest goes first.
@@ -175,7 +190,7 @@ impl PayerLedger {
         let released = replacing.and_then(|hash| Some((hash, self.release_entry(&hash, false)?)));
 
         let payer = reservation.payer;
-        let limit = self.limits.payment_limit(&payer);
+        let limit = self.limits.payment_limit(&payer, reservation.payer_delegated);
         let book = self.books.entry(payer).or_default();
         book.balance = balance;
         let rejection = if reservation.sponsored && book.sponsored >= limit {
@@ -314,6 +329,7 @@ mod tests {
             hash: B256::repeat_byte(id),
             payer: PAYER,
             sponsored: true,
+            payer_delegated: false,
             max_cost: U256::from(max_cost),
             priority,
         }
@@ -355,6 +371,19 @@ mod tests {
             ledger.try_reserve(reservation(id, 1, 1), balance, None).unwrap();
         }
         assert_eq!(ledger.sponsored(&PAYER), 3);
+    }
+
+    #[test]
+    fn a_delegated_payer_is_held_to_the_delegated_limit_even_if_whitelisted() {
+        let mut whitelist = AddressSet::default();
+        whitelist.insert(PAYER);
+        let mut ledger = PayerLedger::new(PayerLimits { whitelist, ..Default::default() });
+        let delegated = |id| Reservation { payer_delegated: true, ..reservation(id, 1, 1) };
+        ledger.try_reserve(delegated(1), U256::MAX, None).unwrap();
+        assert_eq!(
+            ledger.try_reserve(delegated(2), U256::MAX, None).unwrap_err(),
+            LimitRejection::PaymentLimit { limit: DEFAULT_DELEGATED_PAYMENT_LIMIT }
+        );
     }
 
     #[test]

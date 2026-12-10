@@ -94,6 +94,9 @@ pub(crate) fn validator(accounts: &[(Address, U256)], activate: bool) -> Validat
     }
     let inner =
         EthTransactionValidatorBuilder::new(client, OpEvmConfig::optimism(OP_MAINNET.clone()))
+            // The head below predates OP mainnet's Prague; native AA activates after it, so a
+            // delegated sender must be admitted.
+            .set_prague(true)
             .build(InMemoryBlobStore::default());
     let op = OpTransactionValidator::with_block_info(inner, OpL1BlockInfo::default());
     op.update_l1_block_info(

@@ -137,6 +137,8 @@ pub struct LanePool<T: PoolTransaction> {
     nonce_free: B256Map<Arc<ValidPoolTransaction<T>>>,
     slots: B256Map<LaneSlot>,
     sender_counts: AddressMap<usize>,
+    /// Per sender, how many of its transactions it pays for itself.
+    self_paid_counts: AddressMap<usize>,
     sender_ids: AddressMap<SenderId>,
 }
 
@@ -149,6 +151,7 @@ impl<T: MantlePooledTx> LanePool<T> {
             nonce_free: Default::default(),
             slots: Default::default(),
             sender_counts: Default::default(),
+            self_paid_counts: Default::default(),
             sender_ids: Default::default(),
         }
     }
@@ -186,12 +189,14 @@ impl<T: MantlePooledTx> LanePool<T> {
     /// Admits `transaction`, validated with its lane at `state` (zero for nonce-free ones).
     ///
     /// A transaction in an occupied slot must outbid the incumbent by the configured fee bump,
-    /// unless `replace_without_bump` is set. A new transaction is held to its sender's limit, the
-    /// delegated one if `delegated`, unless it fills the head of a lane already in the pool: the
-    /// lane's next executable sequence, which a sender at its limit could otherwise never supply.
-    /// A new lane's first transaction counts, so opening lanes does not get round the limit. If the
-    /// pool is then over capacity, it evicts lane tails and nonce-free transactions, never opening
-    /// a gap in a lane.
+    /// unless `replace_without_bump` is set. A new transaction is held to its sender's limit and,
+    /// if the sender is `delegated` and pays for it, to the delegated limit on the transactions the
+    /// sender pays for itself: anyone can sweep a delegated account, which invalidates exactly
+    /// those. The sender's limit does not apply if the transaction fills the head of a lane already
+    /// in the pool: the lane's next executable sequence, which a sender at its limit could
+    /// otherwise never supply. A new lane's first transaction counts, so opening lanes does not get
+    /// round the limit. If the pool is then over capacity, it evicts lane tails and nonce-free
+    /// transactions, never opening a gap in a lane.
     pub fn insert(
         &mut self,
         transaction: T,
@@ -226,15 +231,17 @@ impl<T: MantlePooledTx> LanePool<T> {
             {
                 return Err(LanePoolError::ReplacementUnderpriced);
             }
-        } else if !self.fills_lane_head(&slot, lane_state) &&
-            !self.config.local_transactions_config.is_local(origin, &sender)
-        {
-            let limit = if delegated {
-                self.config.max_delegated_slots
-            } else {
-                self.config.max_account_slots
-            };
-            if self.sender_counts.get(&sender).copied().unwrap_or_default() >= limit {
+        } else if !self.config.local_transactions_config.is_local(origin, &sender) {
+            let count =
+                |counts: &AddressMap<usize>| counts.get(&sender).copied().unwrap_or_default();
+            let limit = self.config.max_account_slots;
+            if !self.fills_lane_head(&slot, lane_state) && count(&self.sender_counts) >= limit {
+                return Err(LanePoolError::SenderLimit { limit });
+            }
+            // A swept delegated sender invalidates every transaction it pays for itself, so the
+            // lane-head exemption does not apply here.
+            let limit = self.config.max_delegated_slots;
+            if delegated && self_paid(&transaction) && count(&self.self_paid_counts) >= limit {
                 return Err(LanePoolError::SenderLimit { limit });
             }
         }
@@ -416,6 +423,9 @@ impl<T: MantlePooledTx> LanePool<T> {
     fn put(&mut self, slot: LaneSlot, transaction: Arc<ValidPoolTransaction<T>>, lane_state: u64) {
         let hash = *transaction.hash();
         *self.sender_counts.entry(transaction.sender()).or_default() += 1;
+        if self_paid(&transaction.transaction) {
+            *self.self_paid_counts.entry(transaction.sender()).or_default() += 1;
+        }
         match slot {
             LaneSlot::Lane { sender, key, sequence } => {
                 let state = lane_state;
@@ -447,10 +457,9 @@ impl<T: MantlePooledTx> LanePool<T> {
         }
         .expect("slot is occupied");
         let sender = removed.sender();
-        let count = self.sender_counts.get_mut(&sender).expect("sender is counted");
-        *count -= 1;
-        if *count == 0 {
-            self.sender_counts.remove(&sender);
+        decrement(&mut self.sender_counts, sender);
+        if self_paid(&removed.transaction) {
+            decrement(&mut self.self_paid_counts, sender);
         }
         Some(removed)
     }
@@ -486,6 +495,19 @@ impl<T: MantlePooledTx> LanePool<T> {
                 )
             })
             .map(|(tx, _)| *tx.hash())
+    }
+}
+
+/// Whether the sender of `tx` pays for it.
+fn self_paid<T: MantlePooledTx>(tx: &T) -> bool {
+    tx.eip8430_info().is_some_and(|info| info.payer == tx.sender())
+}
+
+fn decrement(counts: &mut AddressMap<usize>, sender: Address) {
+    let count = counts.get_mut(&sender).expect("sender is counted");
+    *count -= 1;
+    if *count == 0 {
+        counts.remove(&sender);
     }
 }
 
@@ -549,6 +571,7 @@ mod tests {
         let mut tx = MantlePooledTransaction::new(recovered, len);
         tx.set_eip8430_info(Eip8430PoolInfo {
             payer: sender,
+            payer_delegated: false,
             max_payer_cost: U256::ZERO,
             nonce,
             replay_id,
@@ -680,6 +703,25 @@ mod tests {
             insert(&mut pool, lane_tx(SENDER, 2, 0, 1), 0).unwrap_err(),
             LanePoolError::SenderLimit { limit: 2 }
         );
+    }
+
+    #[test]
+    fn the_lane_head_exemption_does_not_lift_the_delegated_limit() {
+        let mut pool = LanePool::new(config());
+        let delegated = |pool: &mut LanePool<_>, sequence| {
+            pool.insert(
+                lane_tx(SENDER, 1, sequence, 1),
+                TransactionOrigin::External,
+                true,
+                0,
+                true,
+                false,
+            )
+        };
+        // A queued self-paid transaction uses the delegated sender's only slot.
+        delegated(&mut pool, 1).unwrap();
+        // Filling the lane's head would otherwise be exempt.
+        assert_eq!(delegated(&mut pool, 0).unwrap_err(), LanePoolError::SenderLimit { limit: 1 });
     }
 
     #[test]
