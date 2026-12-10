@@ -10,10 +10,10 @@ pub use chainspec::MantleChainSpecParser;
 pub mod args;
 pub use args::{
     FlashblocksArgs, FlashblocksConsumerArgs, MantleArgs, MantleArgsError, MantleConfigs,
-    PreconfArgs,
+    PayerArgs, PreconfArgs,
 };
 
-pub mod txpool;
+pub use mantle_reth_txpool as txpool;
 pub use txpool::{MantleTransactionValidator, MetaTxDisabled, UnprotectedTxDisabled};
 
 pub mod node;

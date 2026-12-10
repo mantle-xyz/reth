@@ -16,7 +16,6 @@ use alloy_primitives::{Address, B256, Bytes, TxHash, TxKind, U256};
 use alloy_rpc_types_eth::erc4337::TransactionConditional;
 use c_kzg::KzgSettings;
 use core::fmt::Debug;
-use op_alloy_consensus::SignedEip8430;
 use reth_optimism_primitives::OpTransactionSigned;
 use reth_primitives_traits::InMemorySize;
 use reth_transaction_pool::{
@@ -32,19 +31,6 @@ use std::{
 
 /// Marker for no-interop transactions
 pub(crate) const NO_INTEROP_TX: u64 = 0;
-
-/// [MANTLE] L2 gas the sender of a native AA transaction must hold: the full fee bound over the
-/// effective gas limit when the sender pays, zero when another account pays. Call values are not
-/// reserved: a phase whose value the sender cannot cover fails without invalidating the
-/// transaction.
-fn eip8430_sender_cost(tx: &SignedEip8430, sender: Address) -> U256 {
-    let body = tx.body();
-    if tx.resolved_payer(sender).is_ok_and(|payer| payer != sender) {
-        return U256::ZERO;
-    }
-    let gas = body.gas_limit.saturating_add(body.payer.auth_cost());
-    U256::from(body.max_fee_per_gas).saturating_mul(U256::from(gas))
-}
 
 /// Pool transaction for OP.
 ///
@@ -74,12 +60,7 @@ pub struct OpPooledTransaction {
 impl OpPooledTransaction {
     /// Create new instance of [Self].
     pub fn new(transaction: Recovered<OpTransactionSigned>, encoded_length: usize) -> Self {
-        let mut inner = EthPooledTransaction::new(transaction, encoded_length);
-        // [MANTLE] A native AA transaction's sender owes no call value up front, and owes the
-        // fees only when it is its own payer. A sponsor's fees are checked against the payer.
-        if let OpTransactionSigned::Eip8430(tx) = inner.transaction.inner() {
-            inner.cost = eip8430_sender_cost(tx, inner.transaction.signer());
-        }
+        let inner = EthPooledTransaction::new(transaction, encoded_length);
         Self {
             inner,
             estimated_tx_compressed_size: Default::default(),
@@ -315,11 +296,6 @@ pub trait OpPooledTx:
 
     /// Stashes the L1 + operator fee overlay (surfaced via `PoolTransaction::extra_balance_cost`).
     fn set_extra_balance_cost(&mut self, cost: U256);
-
-    /// [MANTLE] Returns the native AA transaction, if this is one.
-    fn as_eip8430(&self) -> Option<&SignedEip8430> {
-        None
-    }
 }
 
 impl OpPooledTx for OpPooledTransaction {
@@ -329,13 +305,6 @@ impl OpPooledTx for OpPooledTransaction {
 
     fn set_extra_balance_cost(&mut self, cost: U256) {
         self.extra_balance_cost = cost;
-    }
-
-    fn as_eip8430(&self) -> Option<&SignedEip8430> {
-        match self.inner.transaction.inner() {
-            OpTransactionSigned::Eip8430(tx) => Some(tx),
-            _ => None,
-        }
     }
 }
 

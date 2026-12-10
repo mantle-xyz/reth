@@ -1,0 +1,48 @@
+[package]
+name = "mantle-reth-txpool"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Mantle transaction pool: validation rules layered over the OP pool"
+
+[lints]
+workspace = true
+
+[dependencies]
+# reth
+reth-chainspec.workspace = true
+reth-eth-wire-types.workspace = true
+reth-evm.workspace = true
+reth-execution-types.workspace = true
+reth-optimism-evm.workspace = true
+reth-optimism-forks.workspace = true
+reth-optimism-primitives.workspace = true
+reth-optimism-txpool.workspace = true
+reth-primitives-traits.workspace = true
+reth-storage-api.workspace = true
+reth-transaction-pool.workspace = true
+
+# alloy
+alloy-consensus.workspace = true
+alloy-eips.workspace = true
+alloy-op-hardforks.workspace = true
+alloy-primitives.workspace = true
+alloy-rpc-types-eth.workspace = true
+op-alloy-consensus = { workspace = true, features = ["k256"] }
+
+c-kzg.workspace = true
+parking_lot.workspace = true
+tokio = { workspace = true, features = ["sync", "rt", "macros"] }
+
+thiserror.workspace = true
+
+[dev-dependencies]
+alloy-signer.workspace = true
+reth-optimism-chainspec = { workspace = true, features = ["superchain-configs"] }
+reth-optimism-primitives = { workspace = true, features = ["reth-codec"] }
+reth-provider = { workspace = true, features = ["test-utils"] }
+reth-transaction-pool = { workspace = true, features = ["test-utils"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }

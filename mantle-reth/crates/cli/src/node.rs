@@ -22,6 +22,10 @@ use mantle_reth_preconf::{
 use mantle_reth_rpc_ext::{
     MantleDebugTrace, MantleDebugTraceApiServer, MantleEthApiExtServer, MantleRpcExt,
 };
+use mantle_reth_txpool::{
+    MantlePool, MantlePooledTransaction, MantlePooledTx, lane_pool::LanePoolConfig,
+    payer_ledger::PayerLimits,
+};
 use op_alloy_consensus::OpTxEnvelope;
 use reth_evm::ConfigureEvm;
 use reth_node_api::{FullNodeComponents, PrimitivesTy, TxTy};
@@ -39,7 +43,7 @@ use reth_optimism_node::{
 use reth_optimism_payload_builder::config::{OpBuilderConfig, OpDAConfig, OpGasLimitConfig};
 use reth_optimism_primitives::OpPrimitives;
 use reth_optimism_storage::OpStorage;
-use reth_optimism_txpool::{OpPool, OpPooledTransaction, OpPooledTx};
+use reth_optimism_txpool::OpPool;
 use reth_provider::{BlockReaderIdExt, CanonStateSubscriptions};
 use reth_rpc_builder::RethRpcModule;
 use reth_transaction_pool::{
@@ -55,23 +59,25 @@ use std::sync::Arc;
 /// Same structure as `OpTransactionPool` but the inner validator chain is:
 ///
 /// ```text
-/// MantleTransactionValidator<OpTransactionValidator<...>>
+/// MantleTransactionValidator<Client, T, Evm>  (wraps OpTransactionValidator<Client, T, Evm>)
 /// ```
+///
+/// wrapped in a [`MantlePool`], which keeps native AA lane transactions and the payer ledger beside
+/// the OP pool.
 ///
 /// The pool knows nothing about preconf: the preconf replacement guard and
 /// per-tx gas ceiling are `PreconfAdmission`'s judgements, on a path the pool
 /// is not part of. The same chain is shared with admission rather than
 /// duplicated, so both give one answer to "is this transaction valid".
-pub type MantleTransactionPool<Client, S, Evm, T = OpPooledTransaction> = OpPool<
-    Pool<
-        TransactionValidationTaskExecutor<
-            MantleTransactionValidator<
-                reth_optimism_txpool::OpTransactionValidator<Client, T, Evm>,
-            >,
+pub type MantleTransactionPool<Client, S, Evm, T = MantlePooledTransaction> = MantlePool<
+    OpPool<
+        Pool<
+            TransactionValidationTaskExecutor<MantleTransactionValidator<Client, T, Evm>>,
+            CoinbaseTipOrdering<T>,
+            S,
         >,
-        CoinbaseTipOrdering<T>,
-        S,
     >,
+    Client,
 >;
 
 /// Mantle pool builder.
@@ -82,11 +88,13 @@ pub type MantleTransactionPool<Client, S, Evm, T = OpPooledTransaction> = OpPool
 ///
 /// Mantle does not use OP Stack interop, so supervisor/interop logic is omitted.
 #[derive(Debug, Clone)]
-pub struct MantlePoolBuilder<T = OpPooledTransaction> {
+pub struct MantlePoolBuilder<T = MantlePooledTransaction> {
     pool_config_overrides: PoolBuilderConfigOverrides,
     enable_tx_conditional: bool,
     /// The operator's gas limit, shared with the payload builder.
     gas_limit_config: OpGasLimitConfig,
+    /// Per-payer limits on pooled native AA transactions.
+    payer_limits: PayerLimits,
     /// Optional preconfirmation wiring. `None` ⇒ preconf disabled and the pool
     /// is built exactly as upstream builds it. `Some(_)` ⇒ the journal restore
     /// that runs once the pool is up is driven by the provided `cfg` / `fifo`.
@@ -122,6 +130,7 @@ impl<T> Default for MantlePoolBuilder<T> {
             pool_config_overrides: Default::default(),
             enable_tx_conditional: false,
             gas_limit_config: OpGasLimitConfig::default(),
+            payer_limits: PayerLimits::default(),
             preconf: None,
             _pd: core::marker::PhantomData,
         }
@@ -138,6 +147,12 @@ impl<T> MantlePoolBuilder<T> {
     /// Shares the operator's gas limit with the pool's validator.
     pub fn with_gas_limit_config(mut self, gas_limit_config: OpGasLimitConfig) -> Self {
         self.gas_limit_config = gas_limit_config;
+        self
+    }
+
+    /// Sets the per-payer limits on pooled native AA transactions.
+    pub fn with_payer_limits(mut self, payer_limits: PayerLimits) -> Self {
+        self.payer_limits = payer_limits;
         self
     }
 
@@ -168,7 +183,7 @@ impl<T> MantlePoolBuilder<T> {
 impl<N, T, Evm> PoolBuilder<N, Evm> for MantlePoolBuilder<T>
 where
     N: FullNodeTypes<Types: NodeTypes<ChainSpec: OpHardforks, Primitives = OpPrimitives>>,
-    T: EthPoolTransaction<Consensus = TxTy<N::Types>> + OpPooledTx,
+    T: EthPoolTransaction<Consensus = TxTy<N::Types>> + MantlePooledTx,
     Evm: ConfigureEvm<Primitives = PrimitivesTy<N::Types>> + Clone + 'static,
     // Admission converts the pool's consensus transaction into `OpTxEnvelope`
     // before it reaches the queue. This bound makes the conversion path
@@ -248,7 +263,18 @@ where
             .build(blob_store, final_pool_config.clone());
 
         // Mantle does not use OP interop — filter is always disabled
-        let transaction_pool = OpPool::new(inner_pool, false);
+        let transaction_pool = MantlePool::new(
+            OpPool::new(inner_pool, false),
+            ctx.provider().clone(),
+            LanePoolConfig::from_pool_config(&final_pool_config),
+            PayerLimits {
+                delegated_payment_limit: u32::try_from(
+                    final_pool_config.max_inflight_delegated_slot_limit,
+                )
+                .unwrap_or(u32::MAX),
+                ..self.payer_limits.clone()
+            },
+        );
 
         // Load the on-chain allowlists BEFORE anything can classify a
         // transaction, and start tracking updates.
@@ -381,12 +407,25 @@ pub struct MantleNode {
     /// Optional flashblock consumer configuration. `None` ⇒ the `pending` tag
     /// keeps its standard local-mempool semantics.
     pub flashblocks: Option<FlashblocksConfig>,
+    /// Per-payer limits on pooled native AA transactions.
+    pub payer_limits: PayerLimits,
 }
 
 impl MantleNode {
     /// Creates a new [`MantleNode`] with the given rollup arguments.
     pub fn new(args: RollupArgs) -> Self {
-        Self { op_node: reth_optimism_node::OpNode::new(args), preconf: None, flashblocks: None }
+        Self {
+            op_node: reth_optimism_node::OpNode::new(args),
+            preconf: None,
+            flashblocks: None,
+            payer_limits: PayerLimits::default(),
+        }
+    }
+
+    /// Sets the per-payer limits on pooled native AA transactions.
+    pub fn with_payer_limits(mut self, payer_limits: PayerLimits) -> Self {
+        self.payer_limits = payer_limits;
+        self
     }
 
     /// Enables the flashblock consumer with the given configuration.
@@ -429,7 +468,8 @@ impl MantleNode {
         // pass-through state.
         let mut pool_builder = MantlePoolBuilder::default()
             .with_enable_tx_conditional(args.enable_tx_conditional)
-            .with_gas_limit_config(self.op_node.gas_limit_config.clone());
+            .with_gas_limit_config(self.op_node.gas_limit_config.clone())
+            .with_payer_limits(self.payer_limits.clone());
         if let Some(p) = &self.preconf {
             pool_builder = pool_builder.with_preconf(
                 p.cfg().clone(),

@@ -41,8 +41,13 @@ fn main() {
             let mut node = MantleNode::new(args.rollup.clone());
             let rollup = args.rollup.clone();
             let sweep_interval_given = args.preconf.sweep_interval_ms.is_some();
-            let MantleConfigs { preconf: preconf_cfg, publisher: flashblocks_cfg, consumer } =
-                args.into_configs()?;
+            let MantleConfigs {
+                preconf: preconf_cfg,
+                publisher: flashblocks_cfg,
+                consumer,
+                payers,
+            } = args.into_configs()?;
+            node = node.with_payer_limits(payers);
             let preconf_enabled = preconf_cfg.is_some();
             let consumer_enabled = consumer.is_some();
             if flashblocks_cfg.is_some() && consumer.is_some() {

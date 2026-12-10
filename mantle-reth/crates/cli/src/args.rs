@@ -1,13 +1,13 @@
-//! Mantle CLI arguments — flattens upstream `RollupArgs` with three
+//! Mantle CLI arguments — flattens upstream `RollupArgs` with four
 //! mantle-specific groups: [`PreconfArgs`], [`FlashblocksArgs`] (the
-//! sequencer-side publisher) and [`FlashblocksConsumerArgs`].
+//! sequencer-side publisher), [`FlashblocksConsumerArgs`] and [`PayerArgs`].
 //!
 //! Composition strategy (see `main.rs`):
 //!
 //! ```text
 //! Cli::<MantleChainSpecParser, MantleArgs>::parse().run(|builder, args| {
 //!     let mut node = MantleNode::new(args.rollup.clone());
-//!     let MantleConfigs { preconf, publisher, consumer } = args.into_configs()?;
+//!     let MantleConfigs { preconf, publisher, consumer, payers } = args.into_configs()?;
 //!     // `publisher` is bound onto the preconf service, which `with_preconf` takes
 //!     ...
 //! })
@@ -16,7 +16,7 @@
 //! [`MantleArgs::into_configs`] is the single resolution point, and the place
 //! combinations that cannot work are rejected before the node starts.
 //!
-//! No flag in these three groups has an env-var fallback: every knob lives on
+//! No flag in these groups has an env-var fallback: every knob lives on
 //! the command line and is discoverable via `--help`.
 
 use std::{net::IpAddr, path::PathBuf, time::Duration};
@@ -40,6 +40,9 @@ use mantle_reth_preconf::{
         DEFAULT_BEST_TX_LEAD_SLICES, DEFAULT_FLASHBLOCK_ADDR, DEFAULT_FLASHBLOCK_BLOCK_TIME,
         DEFAULT_FLASHBLOCK_LEEWAY, DEFAULT_FLASHBLOCK_PORT, DEFAULT_MAX_SUBSCRIBERS,
     },
+};
+use mantle_reth_txpool::payer_ledger::{
+    DEFAULT_PAYMENT_LIMIT, DEFAULT_WHITELISTED_PAYMENT_LIMIT, PayerLimits,
 };
 use reth_optimism_node::args::RollupArgs;
 use url::Url;
@@ -68,6 +71,10 @@ pub struct MantleArgs {
     /// coexist under the one `--flashblocks.` prefix.
     #[command(flatten)]
     pub flashblocks_consumer: FlashblocksConsumerArgs,
+
+    /// Limits on what pooled native AA transactions may charge one payer (`--txpool.*payer*`).
+    #[command(flatten)]
+    pub payers: PayerArgs,
 }
 
 impl MantleArgs {
@@ -105,7 +112,7 @@ impl MantleArgs {
             return Err(MantleArgsError::LocalRetentionWithConsumer);
         }
 
-        Ok(MantleConfigs { preconf, publisher, consumer })
+        Ok(MantleConfigs { preconf, publisher, consumer, payers: self.payers.into_limits() })
     }
 }
 
@@ -120,6 +127,53 @@ pub struct MantleConfigs {
     pub publisher: Option<FlashblockProducerConfig>,
     /// Flashblock consumer; `None` when `--flashblocks.websocket-url` was absent.
     pub consumer: Option<FlashblocksConfig>,
+    /// Per-payer limits of the transaction pool.
+    pub payers: PayerLimits,
+}
+
+/// Per-payer limits on pooled native AA transactions.
+///
+/// Every payer is held to the sum of what its pooled transactions can charge it not exceeding its
+/// balance, and to a count of the transactions it sponsors.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct PayerArgs {
+    /// Most pooled native AA transactions one payer may sponsor.
+    #[arg(long = "txpool.payer-limit", default_value_t = DEFAULT_PAYMENT_LIMIT)]
+    pub payer_limit: u32,
+
+    /// Most pooled native AA transactions a payer in `--txpool.whitelisted-payers` may sponsor.
+    #[arg(
+        long = "txpool.whitelisted-payer-limit",
+        default_value_t = DEFAULT_WHITELISTED_PAYMENT_LIMIT
+    )]
+    pub whitelisted_payer_limit: u32,
+
+    /// Payers held to `--txpool.whitelisted-payer-limit`, comma-separated.
+    #[arg(long = "txpool.whitelisted-payers", value_name = "ADDRESSES", value_delimiter = ',')]
+    pub whitelisted_payers: Vec<Address>,
+}
+
+impl Default for PayerArgs {
+    fn default() -> Self {
+        Self {
+            payer_limit: DEFAULT_PAYMENT_LIMIT,
+            whitelisted_payer_limit: DEFAULT_WHITELISTED_PAYMENT_LIMIT,
+            whitelisted_payers: Vec::new(),
+        }
+    }
+}
+
+impl PayerArgs {
+    /// The pool's per-payer limits.
+    pub fn into_limits(self) -> PayerLimits {
+        PayerLimits {
+            payment_limit: self.payer_limit,
+            whitelisted_payment_limit: self.whitelisted_payer_limit,
+            whitelist: self.whitelisted_payers.into_iter().collect(),
+            // The pool builder applies the pool's in-flight limit for delegated senders.
+            ..Default::default()
+        }
+    }
 }
 
 /// Errors produced while resolving [`MantleArgs`].
@@ -848,6 +902,32 @@ mod tests {
 
     fn parse_mantle(argv: &[&str]) -> MantleArgs {
         TestMantleCli::parse_from(std::iter::once(&"reth").chain(argv.iter())).args
+    }
+
+    #[test]
+    fn payer_limits_default_to_base_and_take_a_whitelist() {
+        let limits = parse_mantle(&[]).into_configs().unwrap().payers;
+        assert_eq!(limits.payment_limit, 16);
+        assert_eq!(limits.whitelisted_payment_limit, 64);
+        assert!(limits.whitelist.is_empty());
+
+        let (first, second) = (Address::repeat_byte(1), Address::repeat_byte(2));
+        let whitelist = format!("{first},{second}");
+        let limits = parse_mantle(&[
+            "--txpool.payer-limit",
+            "4",
+            "--txpool.whitelisted-payer-limit",
+            "100",
+            "--txpool.whitelisted-payers",
+            &whitelist,
+        ])
+        .into_configs()
+        .unwrap()
+        .payers;
+        assert_eq!(limits.payment_limit, 4);
+        assert_eq!(limits.payment_limit(&first, false), 100);
+        assert_eq!(limits.payment_limit(&second, false), 100);
+        assert_eq!(limits.payment_limit(&Address::repeat_byte(3), false), 4);
     }
 
     #[test]
