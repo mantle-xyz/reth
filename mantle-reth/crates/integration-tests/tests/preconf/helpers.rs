@@ -62,7 +62,7 @@ fn patched_genesis_value(chain_id: u64) -> serde_json::Value {
 pub fn mantle_chain_spec_for(chain_id: u64) -> Arc<OpChainSpec> {
     let genesis: Genesis =
         serde_json::from_value(patched_genesis_value(chain_id)).expect("genesis deserialises");
-    Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis))
+    Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis).unwrap())
 }
 
 /// Build a Mantle-flavoured `OpChainSpec` whose alloc includes the full
@@ -108,7 +108,7 @@ pub fn mantle_chain_spec_with_predeploys_for(chain_id: u64) -> Arc<OpChainSpec> 
     }
 
     let genesis: Genesis = serde_json::from_value(base).expect("merged genesis deserialises");
-    Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis))
+    Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis).unwrap())
 }
 
 /// Builds a chainspec whose genesis allocates `address` with `code` and
@@ -142,7 +142,7 @@ pub fn mantle_chain_spec_with_account(
     );
 
     let genesis: Genesis = serde_json::from_value(base).expect("patched genesis deserialises");
-    Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis))
+    Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis).unwrap())
 }
 
 /// Storage words laying out `entries` as a Solidity `address[]` declared at
@@ -251,7 +251,7 @@ pub fn mantle_chain_spec_with_reverting_contract(chain_id: u64, addr: Address) -
         serde_json::json!({ "code": "0x60006000fd", "balance": "0x0" }),
     );
     let genesis: Genesis = serde_json::from_value(value).expect("patched genesis deserialises");
-    Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis))
+    Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis).unwrap())
 }
 
 /// The EIP-7702 delegation designator prefix. An account whose code is
@@ -307,7 +307,7 @@ pub fn mantle_chain_spec_with_delegated_account(
     alloc.insert(format!("{delegate:#x}"), serde_json::json!({ "balance": "0x0", "code": "0x00" }));
 
     let genesis: Genesis = serde_json::from_value(value).expect("patched genesis deserialises");
-    Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis))
+    Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis).unwrap())
 }
 
 /// Payload attributes generator for Mantle test chains — matches the
@@ -383,7 +383,7 @@ pub fn with_sentinel_whitelist(
             .with_code(Some(Bytes::from_static(&SENTINEL_CODE)))
             .with_storage(Some(storage.into_iter().collect())),
     );
-    Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis))
+    Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis).unwrap())
 }
 
 /// Fluent builder for the [`PreconfSetup`] a test launches with. Every knob has

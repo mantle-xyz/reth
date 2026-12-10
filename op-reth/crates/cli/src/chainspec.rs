@@ -38,13 +38,54 @@ pub fn chain_value_parser(s: &str) -> eyre::Result<Arc<OpChainSpec>, eyre::Error
     if let Some(op_chain_spec) = generated_chain_value_parser(s) {
         Ok(op_chain_spec)
     } else {
-        Ok(Arc::new(from_mantle_genesis(parse_genesis(s)?)))
+        Ok(Arc::new(from_mantle_genesis(parse_genesis(s)?)?))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_genesis_fork_schedule() {
+        use alloy_op_hardforks::OpHardforks;
+        use serde_json::{Value, json};
+
+        let genesis = |arsia: Option<u64>, upgrade: Option<Value>| {
+            let mut genesis = serde_json::to_value(alloy_genesis::Genesis::default()).unwrap();
+            let cfg = &mut genesis["config"];
+            cfg["mantleSkadiTime"] = json!(0);
+            cfg["mantleLimbTime"] = json!(1);
+            if let Some(time) = arsia {
+                cfg["mantleArsiaTime"] = json!(time);
+            }
+            if let Some(value) = upgrade {
+                cfg["mantleEip8430UpgradeTime"] = value;
+            }
+            OpChainSpecParser::parse(&genesis.to_string())
+        };
+        for (arsia, upgrade, reason) in [
+            (None, json!(25), "requires mantleArsiaTime"),
+            (Some(20), json!(19), "must follow mantleArsiaTime"),
+            (Some(20), json!(20), "must follow mantleArsiaTime"),
+            (Some(20), json!("25"), "invalid mantleEip8430UpgradeTime"),
+        ] {
+            assert!(genesis(arsia, Some(upgrade)).unwrap_err().to_string().contains(reason));
+        }
+        for upgrade in [None, Some(Value::Null), Some(json!(25))] {
+            let scheduled = upgrade == Some(json!(25));
+            let spec = genesis(Some(20), upgrade).unwrap();
+            assert!(spec.is_mantle_limb_active_at_timestamp(1));
+            assert!(spec.is_mantle_arsia_active_at_timestamp(20));
+            assert!(!spec.is_mantle_eip8430_upgrade_active_at_timestamp(24));
+            assert_eq!(spec.is_mantle_eip8430_upgrade_active_at_timestamp(25), scheduled);
+        }
+        assert!(
+            genesis(Some(0), Some(json!(0)))
+                .unwrap()
+                .is_mantle_eip8430_upgrade_active_at_timestamp(0)
+        );
+    }
 
     #[test]
     fn parse_known_chain_spec() {

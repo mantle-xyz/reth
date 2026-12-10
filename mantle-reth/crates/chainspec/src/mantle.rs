@@ -9,24 +9,30 @@ use reth_chainspec::{BaseFeeParams, BaseFeeParamsKind};
 pub(crate) const MANTLE_BASE_FEE_DENOMINATOR: u64 = 8;
 pub(crate) const MANTLE_BASE_FEE_ELASTICITY: u64 = 2;
 
-#[derive(Debug, Default, Clone)]
-pub(crate) struct MantleChainInfo {
-    pub genesis_info: Option<MantleGenesisInfo>,
-}
-
-impl MantleChainInfo {
-    pub(crate) fn extract_from(others: &OtherFields) -> Option<Self> {
-        Self::try_from(others).ok()
-    }
-}
-
-impl TryFrom<&OtherFields> for MantleChainInfo {
-    type Error = serde_json::Error;
-
-    fn try_from(others: &OtherFields) -> Result<Self, Self::Error> {
-        let genesis_info = MantleGenesisInfo::try_from(others).ok();
-        Ok(Self { genesis_info })
-    }
+/// Failure to parse the Mantle hardfork schedule from a genesis configuration.
+#[derive(Debug, thiserror::Error)]
+pub enum MantleGenesisError {
+    /// A supplied timestamp must be an unsigned JSON integer or null.
+    #[error("invalid {field}: {source}")]
+    InvalidTimestamp {
+        /// Genesis configuration key.
+        field: &'static str,
+        /// Underlying JSON decoding error.
+        source: serde_json::Error,
+    },
+    /// The native transaction fee model requires Arsia.
+    #[error("mantleEip8430UpgradeTime requires mantleArsiaTime")]
+    MissingArsia,
+    /// The configured timestamps violate Mantle's hardfork order.
+    #[error(
+        "mantleEip8430UpgradeTime ({upgrade}) must follow mantleArsiaTime ({arsia}), except at genesis"
+    )]
+    InvalidForkOrder {
+        /// Configured EIP-8430 activation time.
+        upgrade: u64,
+        /// Configured Arsia activation time.
+        arsia: u64,
+    },
 }
 
 #[derive(Default, Debug, Clone, Copy, Eq, PartialEq)]
@@ -36,37 +42,38 @@ pub(crate) struct MantleGenesisInfo {
     pub mantle_skadi_time: Option<u64>,
     pub mantle_limb_time: Option<u64>,
     pub mantle_arsia_time: Option<u64>,
+    /// [MANTLE] Optional native AA activation timestamp.
+    pub mantle_eip8430_upgrade_time: Option<u64>,
     /// Mantle Hoodi only: activation time of the `HoodiBvmUpgrade` irregular state transition.
     pub mantle_hoodi_bvm_upgrade_time: Option<u64>,
 }
 
-#[cfg(feature = "serde")]
 impl TryFrom<&OtherFields> for MantleGenesisInfo {
-    type Error = serde_json::Error;
+    type Error = MantleGenesisError;
 
     fn try_from(others: &OtherFields) -> Result<Self, Self::Error> {
-        others.deserialize_as()
-    }
-}
-
-#[cfg(not(feature = "serde"))]
-impl TryFrom<&OtherFields> for MantleGenesisInfo {
-    type Error = serde_json::Error;
-
-    fn try_from(others: &OtherFields) -> Result<Self, Self::Error> {
-        // A `null` time reads as unset, as with the `serde` feature and op-geth's `*uint64`.
-        let time =
-            |key| others.get_deserialized::<Option<u64>>(key).transpose().map(Option::flatten);
-        let mantle_skadi_time = time("mantleSkadiTime")?;
-        let mantle_limb_time = time("mantleLimbTime")?;
-        let mantle_arsia_time = time("mantleArsiaTime")?;
-        let mantle_hoodi_bvm_upgrade_time = time("mantleHoodiBvmUpgradeTime")?;
-        Ok(Self {
-            mantle_skadi_time,
-            mantle_limb_time,
-            mantle_arsia_time,
-            mantle_hoodi_bvm_upgrade_time,
-        })
+        let time = |field| {
+            others
+                .get_deserialized::<Option<u64>>(field)
+                .transpose()
+                .map(Option::flatten)
+                .map_err(|source| MantleGenesisError::InvalidTimestamp { field, source })
+        };
+        let info = Self {
+            mantle_skadi_time: time("mantleSkadiTime")?,
+            mantle_limb_time: time("mantleLimbTime")?,
+            mantle_arsia_time: time("mantleArsiaTime")?,
+            mantle_hoodi_bvm_upgrade_time: time("mantleHoodiBvmUpgradeTime")?,
+            mantle_eip8430_upgrade_time: time("mantleEip8430UpgradeTime")?,
+        };
+        // [MANTLE] Native AA uses the Arsia fee model from its first block.
+        if let Some(upgrade) = info.mantle_eip8430_upgrade_time {
+            let arsia = info.mantle_arsia_time.ok_or(MantleGenesisError::MissingArsia)?;
+            if upgrade < arsia || (upgrade == arsia && upgrade != 0) {
+                return Err(MantleGenesisError::InvalidForkOrder { upgrade, arsia });
+            }
+        }
+        Ok(info)
     }
 }
 
@@ -130,6 +137,9 @@ pub(crate) fn configure_mantle_genesis(
     if let Some(arsia_time) = mantle_genesis_info.mantle_arsia_time {
         extra_fields.insert("mantleArsiaTime".to_owned(), serde_json::json!(arsia_time));
     }
+    if let Some(aa_time) = mantle_genesis_info.mantle_eip8430_upgrade_time {
+        extra_fields.insert("mantleEip8430UpgradeTime".to_owned(), serde_json::json!(aa_time));
+    }
     if let Some(upgrade_time) = mantle_genesis_info.mantle_hoodi_bvm_upgrade_time {
         extra_fields
             .insert("mantleHoodiBvmUpgradeTime".to_owned(), serde_json::json!(upgrade_time));
@@ -150,6 +160,7 @@ mod tests {
             mantle_skadi_time: Some(10),
             mantle_limb_time: Some(20),
             mantle_arsia_time: None,
+            mantle_eip8430_upgrade_time: None,
             mantle_hoodi_bvm_upgrade_time: None,
         };
 
@@ -164,6 +175,30 @@ mod tests {
         assert_eq!(genesis.config.extra_fields.get("mantleArsiaTime"), None);
     }
 
+    #[test]
+    fn native_aa_genesis_activation_boundary() {
+        use alloy_op_hardforks::OpHardforks;
+        for time in [None, Some(0), Some(20)] {
+            let mut genesis = Genesis::default();
+            configure_mantle_genesis(
+                &mut genesis,
+                MantleGenesisInfo {
+                    mantle_skadi_time: Some(0),
+                    mantle_arsia_time: Some(0),
+                    mantle_eip8430_upgrade_time: time,
+                    ..Default::default()
+                },
+            );
+            let spec = crate::from_mantle_genesis(genesis).unwrap();
+            for t in [0, 19, 20, 21] {
+                assert_eq!(
+                    spec.is_mantle_eip8430_upgrade_active_at_timestamp(t),
+                    time.is_some_and(|activation| t >= activation)
+                );
+            }
+        }
+    }
+
     /// A `null` fork time reads as unset and does not drop the other fork times, with and
     /// without the `serde` feature.
     #[test]
@@ -172,6 +207,7 @@ mod tests {
             "mantleSkadiTime": 10,
             "mantleLimbTime": 20,
             "mantleArsiaTime": 30,
+            "mantleEip8430UpgradeTime": null,
             "mantleHoodiBvmUpgradeTime": null,
         }))
         .unwrap();
@@ -182,6 +218,7 @@ mod tests {
                 mantle_skadi_time: Some(10),
                 mantle_limb_time: Some(20),
                 mantle_arsia_time: Some(30),
+                mantle_eip8430_upgrade_time: None,
                 mantle_hoodi_bvm_upgrade_time: None,
             }
         );

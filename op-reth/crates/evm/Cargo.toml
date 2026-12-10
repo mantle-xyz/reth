@@ -50,6 +50,9 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# [MANTLE] Reuse the signed block and roots from the pinned execution implementation.
+alloy-op-evm = { workspace = true, features = ["test-utils"] }
+alloy-op-hardforks.workspace = true
 reth-evm = { workspace = true, features = ["test-utils"] }
 reth-revm = { workspace = true, features = ["test-utils"] }
 reth-storage-api.workspace = true

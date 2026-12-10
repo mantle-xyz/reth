@@ -150,7 +150,7 @@ fn chain_spec_with_oracle() -> Arc<reth_optimism_chainspec::OpChainSpec> {
         },
     );
 
-    Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis))
+    Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis).unwrap())
 }
 
 #[tokio::test]

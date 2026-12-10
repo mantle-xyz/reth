@@ -80,6 +80,9 @@ pub enum OpInvalidTransactionError {
     /// Native AA is not enabled at this fork.
     #[error("native AA is not active")]
     NativeAaNotActive,
+    /// Invalid EIP-8430 authorization or execution fields.
+    #[error("{0}")]
+    InvalidEip8430Input(String),
     /// The encoded transaction was missing during evm execution.
     #[error("missing enveloped transaction bytes")]
     MissingEnvelopedTx,
@@ -103,6 +106,7 @@ impl From<OpInvalidTransactionError> for jsonrpsee_types::error::ErrorObject<'st
         match err {
             OpInvalidTransactionError::DepositSystemTxPostRegolith |
             OpInvalidTransactionError::HaltedDepositPostRegolith |
+            OpInvalidTransactionError::InvalidEip8430Input(_) |
             OpInvalidTransactionError::NativeAaNotActive |
             OpInvalidTransactionError::MissingEnvelopedTx |
             OpInvalidTransactionError::BvmEthValueTooLarge |
@@ -125,6 +129,9 @@ impl TryFrom<OpTxError> for OpInvalidTransactionError {
                 Ok(Self::DepositSystemTxPostRegolith)
             }
             OpTransactionError::HaltedDepositPostRegolith => Ok(Self::HaltedDepositPostRegolith),
+            OpTransactionError::InvalidEip8430Input(reason) => {
+                Ok(Self::InvalidEip8430Input(reason))
+            }
             OpTransactionError::NativeAaNotActive => Ok(Self::NativeAaNotActive),
             OpTransactionError::MissingEnvelopedTx => Ok(Self::MissingEnvelopedTx),
             OpTransactionError::Base(err) => Err(err),

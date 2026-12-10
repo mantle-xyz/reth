@@ -104,7 +104,7 @@ async fn pending_receipt_fees_follow_token_ratio_changes_across_slices() {
             ..Default::default()
         },
     );
-    let spec = std::sync::Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis));
+    let spec = std::sync::Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis).unwrap());
     let (harness, mut node) = launch_flashblocks_consumer!(3, 3, spec);
     let api = eth_api!(node, harness);
     let first = signed_call(0, LOGGER, U256::ZERO).await;
@@ -240,7 +240,7 @@ async fn pending_total_fee_falls_back_without_a_preview() {
             ..Default::default()
         },
     );
-    let spec = std::sync::Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis));
+    let spec = std::sync::Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis).unwrap());
     let (harness, mut node) = launch_flashblocks_consumer!(3, 3, spec);
     let api = MantleRpcExt::new(
         node.inner.provider.clone(),
@@ -473,7 +473,7 @@ async fn pending_total_fee_tracks_ratio_and_fee_parameters_across_slices() {
         poor_sender,
         alloy_genesis::GenesisAccount { balance: U256::from(1_000_000), ..Default::default() },
     );
-    let spec = std::sync::Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis));
+    let spec = std::sync::Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis).unwrap());
     let (harness, node) = launch_flashblocks_consumer!(3, 3, spec);
     let api = MantleRpcExt::new(
         node.inner.provider.clone(),

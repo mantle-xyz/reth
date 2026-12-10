@@ -1,7 +1,7 @@
 use alloy_consensus::{Eip658Value, Receipt};
 use alloy_evm::eth::receipt_builder::ReceiptBuilderCtx;
 use alloy_op_evm::block::receipt_builder::OpReceiptBuilder;
-use op_alloy_consensus::{OpDepositReceipt, OpTxType};
+use op_alloy_consensus::{Eip8430Receipt, OpDepositReceipt, OpTxType};
 use reth_evm::Evm;
 use reth_optimism_primitives::{OpReceipt, OpTransactionSigned};
 
@@ -43,6 +43,11 @@ impl OpReceiptBuilder for OpRethReceiptBuilder {
                 })
             }
         }
+    }
+
+    // [MANTLE] Keep the phase count in the typed receipt and its trie encoding.
+    fn build_eip8430_receipt(&self, inner: Eip8430Receipt) -> Self::Receipt {
+        OpReceipt::Eip8430(inner)
     }
 
     fn build_deposit_receipt(&self, inner: OpDepositReceipt) -> Self::Receipt {

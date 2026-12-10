@@ -21,6 +21,7 @@ mod mantle_mainnet;
 mod mantle_sepolia;
 
 pub use alloy_op_hardforks::MantleHardfork;
+pub use mantle::MantleGenesisError;
 pub use mantle_hoodi::MANTLE_HOODI;
 pub use mantle_mainnet::MANTLE_MAINNET;
 pub use mantle_sepolia::MANTLE_SEPOLIA;
@@ -163,9 +164,10 @@ static MANTLE_SEPOLIA_HARDFORKS: LazyLock<ChainHardforks> = LazyLock::new(|| {
 /// For Mantle mainnet/Sepolia the genesis JSON is pre-configured by
 /// `configure_mantle_genesis`, and Mantle Hoodi's by `MANTLE_HOODI`. For unknown Mantle-compatible
 /// chains, hardfork timestamps are read from the genesis `extra_fields`.
-pub fn from_mantle_genesis(genesis: Genesis) -> OpChainSpec {
-    use mantle::MantleChainInfo;
-
+///
+/// # Errors
+/// Returns an error for invalid Mantle activation times or an inconsistent upgrade schedule.
+pub fn from_mantle_genesis(genesis: Genesis) -> Result<OpChainSpec, MantleGenesisError> {
     // Extract OP genesis info (for base_fee_params from the `optimism` field)
     let optimism_chain_info =
         op_alloy_rpc_types::OpChainInfo::extract_from(&genesis.config.extra_fields)
@@ -173,9 +175,7 @@ pub fn from_mantle_genesis(genesis: Genesis) -> OpChainSpec {
     let op_genesis_info = optimism_chain_info.genesis_info.unwrap_or_default();
 
     // Extract Mantle-specific genesis info
-    let mantle_chain_info = MantleChainInfo::extract_from(&genesis.config.extra_fields);
-    let mantle_genesis_info =
-        mantle_chain_info.as_ref().and_then(|c| c.genesis_info).unwrap_or_default();
+    let mantle_genesis_info = mantle::MantleGenesisInfo::try_from(&genesis.config.extra_fields)?;
 
     let skadi_ts = mantle_genesis_info.mantle_skadi_time;
     let limb_ts = mantle_genesis_info.mantle_limb_time;
@@ -260,6 +260,10 @@ pub fn from_mantle_genesis(genesis: Genesis) -> OpChainSpec {
         // the forks in list order while op-geth sorts them by time, so the two agree only while
         // this activation time is not earlier than any other fork time, as on Hoodi.
         (MantleHardfork::HoodiBvmUpgrade.boxed(), hoodi_bvm_upgrade_ts),
+        (
+            MantleHardfork::MantleEIP8430Upgrade.boxed(),
+            mantle_genesis_info.mantle_eip8430_upgrade_time,
+        ),
     ];
 
     let mut time_hardforks = time_hardfork_opts
@@ -287,7 +291,7 @@ pub fn from_mantle_genesis(genesis: Genesis) -> OpChainSpec {
 
     let base_fee_params = mantle::extract_mantle_base_fee_params(&optimism_chain_info);
 
-    OpChainSpec {
+    Ok(OpChainSpec {
         inner: ChainSpec {
             chain: genesis.config.chain_id.into(),
             genesis_header,
@@ -297,5 +301,5 @@ pub fn from_mantle_genesis(genesis: Genesis) -> OpChainSpec {
             base_fee_params,
             ..Default::default()
         },
-    }
+    })
 }

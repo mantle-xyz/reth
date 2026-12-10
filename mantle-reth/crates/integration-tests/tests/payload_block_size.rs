@@ -107,7 +107,7 @@ fn chain_spec(reverting: bool) -> Arc<OpChainSpec> {
             serde_json::json!({"balance": "0x0", "code": "0x60006000fd"});
     }
     let genesis: Genesis = serde_json::from_value(value).unwrap();
-    Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis))
+    Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis).unwrap())
 }
 
 /// [`chain_spec`] with Lagoon active at genesis — the protocol half of the SDM

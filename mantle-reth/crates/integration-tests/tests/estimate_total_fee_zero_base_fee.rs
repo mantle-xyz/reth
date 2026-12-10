@@ -89,7 +89,7 @@ fn zero_base_fee_chain_spec() -> Arc<reth_optimism_chainspec::OpChainSpec> {
             ..Default::default()
         },
     );
-    Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis))
+    Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis).unwrap())
 }
 
 #[tokio::test]

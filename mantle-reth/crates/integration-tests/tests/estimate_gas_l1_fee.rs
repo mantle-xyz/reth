@@ -108,7 +108,7 @@ fn chain_spec_with_token_ratio() -> Arc<reth_optimism_chainspec::OpChainSpec> {
             ..Default::default()
         },
     );
-    Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis))
+    Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis).unwrap())
 }
 
 async fn estimate_gas(

@@ -22,6 +22,7 @@ alloy-primitives.workspace = true
 alloy-hardforks.workspace = true
 alloy-serde.workspace = true
 op-alloy-rpc-types.workspace = true
+thiserror.workspace = true
 serde_json.workspace = true
 serde = { workspace = true, optional = true }
 

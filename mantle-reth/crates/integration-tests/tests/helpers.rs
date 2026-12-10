@@ -26,7 +26,7 @@ use std::{path::PathBuf, sync::Arc};
 pub(crate) fn mantle_test_chain_spec() -> Arc<OpChainSpec> {
     let genesis: Genesis =
         serde_json::from_str(include_str!("assets/genesis.json")).expect("valid genesis JSON");
-    Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis))
+    Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis).unwrap())
 }
 
 /// Payload attributes generator for Mantle (Arsia/Jovian-activated) test chains.

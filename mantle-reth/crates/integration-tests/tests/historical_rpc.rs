@@ -72,7 +72,7 @@ fn mainnet_from_cutoff() -> Arc<OpChainSpec> {
     genesis["number"] = json!(LOCAL_BLOCK);
     genesis["extraData"] = json!("0x0100000008000000020000000000000000");
     let genesis: Genesis = serde_json::from_value(genesis).unwrap();
-    Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis))
+    Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis).unwrap())
 }
 
 /// HTTP and WS with the debug namespace, so raw block reads have a local handler.

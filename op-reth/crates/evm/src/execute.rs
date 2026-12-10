@@ -20,6 +20,9 @@ mod tests {
     use reth_storage_api::StateProvider;
     use std::{collections::HashMap, str::FromStr};
 
+    // [MANTLE] Exercise the native block through the production receipt builder.
+    mod eip8430;
+
     fn create_op_state_provider() -> StateProviderTest {
         let mut db = StateProviderTest::default();
 
