@@ -13,7 +13,7 @@ use eyre::ErrReport;
 use futures_util::FutureExt;
 use op_alloy_consensus::{OpPooledTransaction, interop::SafetyLevel};
 use reth_chainspec::{
-    BaseFeeParams, ChainSpecProvider, EthChainSpec, EthereumHardforks, ForkCondition, Hardforks,
+    BaseFeeParams, ChainSpecProvider, EthChainSpec, EthereumHardforks, Hardforks,
 };
 use reth_db::DatabaseEnv;
 use reth_db_api::database_metrics::DatabaseMetrics;
@@ -69,7 +69,7 @@ use reth_optimism_txpool::{
     OpPool, OpPooledTx, interop::InteropFailsafe, interop_filter::InteropFilterClient,
 };
 use reth_provider::{
-    BlockReaderIdExt, CanonStateSubscriptions, DatabaseProviderFactory, StorageSettingsCache,
+    CanonStateSubscriptions, DatabaseProviderFactory, StorageSettingsCache,
     providers::ProviderFactoryBuilder,
 };
 use reth_rpc_api::{
@@ -87,23 +87,6 @@ use tokio::time::sleep;
 use url::Url;
 
 use reth_optimism_payload_builder::OpPayloadAttrs;
-
-/// [MANTLE] Mantle mainnet's first complete block after imported anchor 87,370,342.
-const MANTLE_MAINNET_HISTORY_START: u64 = 87_370_343;
-
-/// [MANTLE] Returns the first block served locally when historical forwarding is on: the
-/// configured cutoff, else Mantle mainnet's first complete block after its state-import anchor,
-/// else the Bedrock block. Forwarding stays off when this is `None`.
-fn resolve_historical_rpc_cutoff(
-    configured: Option<u64>,
-    chain_id: u64,
-    bedrock_block: Option<u64>,
-) -> Option<u64> {
-    configured
-        .or_else(|| (chain_id == 5000).then_some(MANTLE_MAINNET_HISTORY_START))
-        .or(bedrock_block)
-        .filter(|cutoff| *cutoff > 0)
-}
 
 /// Builds [`OpPayloadAttrs`] for local/dev-mode payload generation.
 struct OpLocalPayloadAttributesBuilder {
@@ -341,7 +324,6 @@ impl OpNode {
             .with_enable_tx_conditional(self.args.enable_tx_conditional)
             .with_min_suggested_priority_fee(self.args.min_suggested_priority_fee)
             .with_historical_rpc(self.args.historical_rpc.clone())
-            .with_historical_rpc_cutoff(self.args.historical_rpc_cutoff)
             .with_flashblocks(self.args.flashblocks_url.clone())
             .with_flashblock_consensus(self.args.flashblock_consensus)
             .with_retain_forwarded_txs(self.args.retain_forwarded_txs)
@@ -573,9 +555,6 @@ where
     ///
     /// This can be used to forward pre-bedrock rpc requests (op-mainnet).
     pub historical_rpc: Option<String>,
-    /// [MANTLE] First block served locally when historical forwarding is on; see
-    /// [`RollupArgs::historical_rpc_cutoff`].
-    pub historical_rpc_cutoff: Option<u64>,
     /// Enable transaction conditionals.
     enable_tx_conditional: bool,
 }
@@ -595,7 +574,6 @@ where
         sequencer_url: Option<String>,
         sequencer_headers: Vec<String>,
         historical_rpc: Option<String>,
-        historical_rpc_cutoff: Option<u64>,
         enable_tx_conditional: bool,
     ) -> Self {
         Self {
@@ -606,7 +584,6 @@ where
             sequencer_url,
             sequencer_headers,
             historical_rpc,
-            historical_rpc_cutoff,
             enable_tx_conditional,
         }
     }
@@ -656,11 +633,11 @@ where
 
 /// RPC methods an OP node does not serve, on any transport.
 ///
-/// UPSTREAM-MIRROR(set): reth@op-v2.8.1-0 `reth_rpc_eth_api::EthApi`
+/// UPSTREAM-MIRROR(set): reth@rev:28a437c `reth_rpc_eth_api::EthApi`
 ///
-/// UPSTREAM-MIRROR(set): reth@op-v2.8.1-0 `reth_rpc_api::DebugApi`
+/// UPSTREAM-MIRROR(set): reth@rev:28a437c `reth_rpc_api::DebugApi`
 ///
-/// UPSTREAM-MIRROR(set): reth@op-v2.8.1-0 `reth_rpc_api::EngineEthApi`
+/// UPSTREAM-MIRROR(set): reth@rev:28a437c `reth_rpc_api::EngineEthApi`
 ///
 /// Upstream installs these methods as part of the full `eth` and `debug` APIs, and the auth-port
 /// `eth` namespace.
@@ -680,7 +657,7 @@ const UNSERVED_RPC_METHODS: &[&str] = &[
 
 /// Rejects the RPC cache options that compute EIP-7928 block access lists by re-executing blocks.
 ///
-/// UPSTREAM-MIRROR(set): reth@op-v2.8.1-0 `reth_node_core::args::RpcStateCacheArgs`
+/// UPSTREAM-MIRROR(set): reth@rev:28a437c `reth_node_core::args::RpcStateCacheArgs`
 ///
 /// Upstream replays every new canonical block to compute its BAL with `--rpc-cache.prewarm-bals`
 /// until a block carries a `block_access_list_hash`, which OP blocks never do, and transaction
@@ -743,7 +720,6 @@ where
             sequencer_headers,
             enable_tx_conditional,
             historical_rpc,
-            historical_rpc_cutoff,
         } = self;
 
         // Publish gas and fee metrics for the canonical head.
@@ -763,15 +739,8 @@ where
             .block_number()
             .unwrap_or_default();
 
-        // [MANTLE] The cutoff may be configured or Mantle's, not only Bedrock.
-        let historical_rpc_cutoff = resolve_historical_rpc_cutoff(
-            historical_rpc_cutoff,
-            ctx.node.provider().chain_spec().chain().id(),
-            Some(bedrock_block),
-        );
-
-        let maybe_pre_bedrock_historical_rpc = match (historical_rpc, historical_rpc_cutoff) {
-            (Some(historical_rpc), Some(bedrock_block)) => {
+        let maybe_pre_bedrock_historical_rpc = match historical_rpc {
+            Some(historical_rpc) if bedrock_block > 0 => {
                 info!(target: "reth::cli", %bedrock_block, ?historical_rpc, "Using historical RPC endpoint pre bedrock");
                 let provider = ctx.node.provider().clone();
                 let client = HistoricalRpcClient::new(&historical_rpc)?;
@@ -926,8 +895,6 @@ pub struct OpAddOnsBuilder {
     sequencer_headers: Vec<String>,
     /// RPC endpoint for historical data.
     historical_rpc: Option<String>,
-    /// [MANTLE] First block served locally when historical forwarding is on.
-    historical_rpc_cutoff: Option<u64>,
     /// Data availability configuration for the OP builder.
     da_config: Option<OpDAConfig>,
     /// Gas limit configuration for the OP builder.
@@ -957,7 +924,6 @@ impl Default for OpAddOnsBuilder {
             sequencer_url: None,
             sequencer_headers: Vec::new(),
             historical_rpc: None,
-            historical_rpc_cutoff: None,
             da_config: None,
             gas_limit_config: None,
             operator_sdm_opt_in: None,
@@ -1035,13 +1001,6 @@ impl OpAddOnsBuilder {
         self
     }
 
-    /// [MANTLE] Configures the first block served locally when historical forwarding is on.
-    /// `None` keeps the chain default.
-    pub const fn with_historical_rpc_cutoff(mut self, historical_rpc_cutoff: Option<u64>) -> Self {
-        self.historical_rpc_cutoff = historical_rpc_cutoff;
-        self
-    }
-
     /// Configures a custom tokio runtime for the RPC server.
     ///
     /// Caution: This runtime must not be created from within asynchronous context.
@@ -1078,7 +1037,6 @@ impl OpAddOnsBuilder {
             retain_forwarded_txs,
             min_suggested_priority_fee,
             historical_rpc,
-            historical_rpc_cutoff,
             tokio_runtime,
             flashblocks_url,
             flashblock_consensus,
@@ -1108,7 +1066,6 @@ impl OpAddOnsBuilder {
             sequencer_url,
             sequencer_headers,
             historical_rpc,
-            historical_rpc_cutoff,
             enable_tx_conditional,
         )
     }
@@ -1182,8 +1139,8 @@ pub struct OpPoolBuilder<
     pub pool_config_overrides: PoolBuilderConfigOverrides,
     /// Enable transaction conditionals.
     pub enable_tx_conditional: bool,
-    /// Interop filter endpoints for txpool-level interop validation. When empty, interop
-    /// transaction validation in the txpool is disabled.
+    /// Interop filter endpoints for txpool-level interop validation. When empty on a chain that
+    /// schedules interop, the txpool rejects interop transactions.
     pub interop_endpoints: Vec<String>,
     /// Minimum number of definitive verdicts required to decide an interop check. When None,
     /// defaults to the number of endpoints (unanimity).
@@ -1252,9 +1209,9 @@ impl<T, O, W> OpPoolBuilder<T, O, W> {
         self
     }
 
-    /// Sets the interop filter endpoints and quorum. Pass an empty vec to disable interop
-    /// transaction validation. `interop_min_responses` defaults to the number of endpoints
-    /// (unanimity) when None.
+    /// Sets the interop filter endpoints and quorum. With an empty vec on a chain that schedules
+    /// interop, the txpool rejects interop transactions. `interop_min_responses` defaults to the
+    /// number of endpoints (unanimity) when None.
     pub fn with_interop(
         mut self,
         interop_endpoints: Vec<String>,
@@ -1336,43 +1293,21 @@ where
     ) -> eyre::Result<Self::Pool> {
         let Self { pool_config_overrides, ordering, validator_wrapper, .. } = self;
 
-        // Interop filter used for txpool validation.
-        let interop_client = if self.interop_endpoints.is_empty() {
-            if ctx.chain_spec().is_interop_active_at_timestamp(ctx.head().timestamp) {
-                info!(target: "reth::cli",
-                    "No interop filter URL configured (--rollup.interop-http), interop transaction validation disabled."
-                );
-            }
-            None
-        } else {
-            let endpoint_count = self.interop_endpoints.len();
-            let effective_min_responses = self.interop_min_responses.unwrap_or(endpoint_count);
-            info!(target: "reth::cli",
-                endpoints = endpoint_count,
-                min_responses = effective_min_responses,
-                "Interop filter configured: a tx is accepted only when {effective_min_responses} of {endpoint_count} endpoints return a definitive verdict and all agree it is valid"
-            );
-            let mut builder = InteropFilterClient::builder(
-                self.interop_endpoints.clone(),
-                ctx.chain_spec().chain_id(),
-            )
-            .minimum_safety(self.interop_safety_level)
-            .failsafe(self.interop_failsafe.clone());
-            if let Some(min) = self.interop_min_responses {
-                builder = builder.min_responses(min);
-            }
-            Some(builder.build().await)
-        };
-
-        // Reth's validator assumes a 30M block gas limit until it sees its first canonical update.
-        // Start it with the chain's limit.
-        let latest_header =
-            ctx.provider().latest_header()?.ok_or_else(|| eyre::eyre!("no latest header"))?;
+        // [MANTLE] Mantle schedules no interop fork, and its hardforks crate has no interop query.
+        let interop_scheduled = false;
+        let interop_client = interop_filter_client(
+            self.interop_endpoints.clone(),
+            self.interop_min_responses,
+            self.interop_safety_level,
+            self.interop_failsafe.clone(),
+            ctx.chain_spec().chain_id(),
+            interop_scheduled,
+        )
+        .await;
 
         let blob_store = reth_node_builder::components::create_blob_store(ctx)?;
         let validator =
             TransactionValidationTaskExecutor::eth_builder(ctx.provider().clone(), evm_config)
-                .set_block_gas_limit(latest_header.gas_limit())
                 .no_eip4844()
                 .with_max_tx_input_bytes(ctx.config().txpool.max_tx_input_bytes)
                 .kzg_settings(ctx.kzg_settings()?)
@@ -1426,9 +1361,7 @@ where
         );
 
         // Enable the interop filter on reorg whenever interop is scheduled or already active
-        let interop_filter_enabled =
-            ctx.chain_spec().op_fork_activation(OpHardfork::Lagoon) != ForkCondition::Never;
-        let transaction_pool = OpPool::new(inner_pool, interop_filter_enabled);
+        let transaction_pool = OpPool::new(inner_pool, interop_scheduled);
 
         reth_node_builder::components::spawn_maintenance_tasks(
             ctx,
@@ -1436,14 +1369,11 @@ where
             &final_pool_config,
         )?;
 
-        info!(target: "reth::cli", "Transaction pool initialized (interop filter enabled = {interop_filter_enabled})");
         debug!(target: "reth::cli", "Spawned txpool maintenance task");
 
-        // The Op txpool maintenance task is only spawned when interop is scheduled/active and an
-        // interop filter is configured.
-        if ctx.chain_spec().op_fork_activation(OpHardfork::Lagoon) != ForkCondition::Never &&
-            let Some(ref interop) = interop_client
-        {
+        // The Op txpool maintenance task is only spawned when interop is scheduled/active; without
+        // a configured filter it runs against the client that rejects every interop tx.
+        if interop_scheduled && let Some(ref interop) = interop_client {
             // Spawn failsafe polling task (shares interop filter client via clone).
             ctx.task_executor().spawn_critical_task(
                 "Op txpool failsafe polling task",
@@ -1482,6 +1412,50 @@ where
 
         Ok(transaction_pool)
     }
+}
+
+/// The interop filter client the txpool checks interop transactions with.
+///
+/// On a chain that schedules interop, a node with no endpoints gets a client that behaves like a
+/// filter rejecting every interop tx: without a filter it can't check their executing messages,
+/// and a block builder would otherwise include invalid ones. Forwarding to the sequencer
+/// (`--rollup.sequencer`) happens before, and regardless of, the pool.
+async fn interop_filter_client(
+    endpoints: Vec<String>,
+    min_responses: Option<usize>,
+    safety_level: SafetyLevel,
+    failsafe: InteropFailsafe,
+    chain_id: u64,
+    interop_scheduled: bool,
+) -> Option<InteropFilterClient> {
+    if endpoints.is_empty() {
+        if !interop_scheduled {
+            return None;
+        }
+        warn!(target: "reth::cli",
+            "Interop is scheduled and no interop filter is configured (--rollup.interop-http): the \
+             txpool rejects interop transactions, so this node neither includes them in blocks \
+             nor relays them to peers. Forwarding to the sequencer (--rollup.sequencer) is \
+             unaffected. Set --rollup.interop-http on block builders and on every node on the \
+             ingress path to one."
+        );
+    } else {
+        let endpoint_count = endpoints.len();
+        let effective_min_responses = min_responses.unwrap_or(endpoint_count);
+        info!(target: "reth::cli",
+            endpoints = endpoint_count,
+            min_responses = effective_min_responses,
+            "Interop filter configured: a tx is accepted only when {effective_min_responses} of {endpoint_count} endpoints return a definitive verdict and all agree it is valid"
+        );
+    }
+    let has_endpoints = !endpoints.is_empty();
+    let mut builder = InteropFilterClient::builder(endpoints, chain_id)
+        .minimum_safety(safety_level)
+        .failsafe(failsafe);
+    if has_endpoints && let Some(min) = min_responses {
+        builder = builder.min_responses(min);
+    }
+    Some(builder.build().await)
 }
 
 /// A basic optimism payload service builder
@@ -1719,7 +1693,9 @@ pub type OpNetworkPrimitives = BasicNetworkPrimitives<OpPrimitives, OpPooledTran
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_primitives::B256;
     use jsonrpsee::{RpcModule, types::ErrorObjectOwned};
+    use reth_optimism_txpool::interop_filter::{ExecutingDescriptor, InteropTxValidatorError};
     use reth_rpc_api::IntoEngineApiRpcModule;
 
     /// Lets a plain [`RpcModule`] stand in for the engine API when building an [`AuthRpcModule`].
@@ -1805,6 +1781,35 @@ mod tests {
                 "{method} is still served over the auth server"
             );
         }
+    }
+
+    /// On a chain that schedules interop, a node with no filter gets a client that rejects every
+    /// interop tx. Elsewhere it gets none: there, a tx naming `CrossL2Inbox` is an ordinary tx.
+    #[tokio::test]
+    async fn interop_filter_client_without_endpoints_fails_closed_once_interop_is_scheduled() {
+        let client = |endpoints: Vec<String>, interop_scheduled| {
+            interop_filter_client(
+                endpoints,
+                Some(2),
+                SafetyLevel::CrossUnsafe,
+                InteropFailsafe::default(),
+                10,
+                interop_scheduled,
+            )
+        };
+
+        assert!(client(Vec::new(), false).await.is_none());
+
+        let unconfigured = client(Vec::new(), true).await.expect("interop is scheduled");
+        let verdict = unconfigured
+            .check_access_list(&[B256::ZERO], ExecutingDescriptor::new(10, 0, None))
+            .await;
+        assert!(matches!(verdict, Err(InteropTxValidatorError::NoFilterConfigured)), "{verdict:?}");
+
+        let endpoints =
+            vec!["http://interop.local".to_string(), "http://interop2.local".to_string()];
+        assert!(client(endpoints.clone(), false).await.is_some());
+        assert!(client(endpoints, true).await.is_some());
     }
 
     #[test]
@@ -1925,39 +1930,5 @@ mod tests {
             cfg.operator_sdm_opt_in.enabled(),
             "builder_config must carry the node's live SDM opt-in handle, not a detached copy"
         );
-    }
-
-    /// [MANTLE] A configured cutoff wins over the Mantle mainnet default, which wins over
-    /// Bedrock. A zero cutoff leaves forwarding off.
-    #[test]
-    fn historical_rpc_cutoff_precedence() {
-        for (configured, chain_id, bedrock_block, expected) in [
-            (None, 5000, Some(0), Some(MANTLE_MAINNET_HISTORY_START)),
-            (Some(90_000_001), 5000, Some(0), Some(90_000_001)),
-            (Some(0), 5000, Some(0), None),
-            (None, 10, Some(105_235_063), Some(105_235_063)),
-            (Some(42), 10, Some(105_235_063), Some(42)),
-            (None, 5003, Some(0), None),
-            (None, 5003, None, None),
-            (Some(42), 5003, Some(0), Some(42)),
-        ] {
-            assert_eq!(
-                resolve_historical_rpc_cutoff(configured, chain_id, bedrock_block),
-                expected,
-                "configured={configured:?} chain={chain_id} bedrock={bedrock_block:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn add_ons_builder_forwards_historical_rpc_cutoff() {
-        let node = OpNode::new(RollupArgs {
-            historical_rpc: Some("http://history:8545".to_string()),
-            historical_rpc_cutoff: Some(90_000_001),
-            ..Default::default()
-        });
-        let builder = node.add_ons_builder();
-        assert_eq!(builder.historical_rpc.as_deref(), Some("http://history:8545"));
-        assert_eq!(builder.historical_rpc_cutoff, Some(90_000_001));
     }
 }

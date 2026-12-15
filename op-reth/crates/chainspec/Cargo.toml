@@ -22,9 +22,6 @@ reth-network-peers.workspace = true
 reth-optimism-forks.workspace = true
 reth-optimism-primitives = { workspace = true, features = ["serde"] }
 
-# mantle-reth
-alloy-op-hardforks.workspace = true
-
 # ethereum
 alloy-chains.workspace = true
 alloy-genesis.workspace = true

@@ -1,7 +1,9 @@
 //! Access to reth's canonical in-memory state for providers the engine is generic over.
 
-use reth_chain_state::CanonicalInMemoryState;
-use reth_primitives_traits::NodePrimitives;
+use reth_chain_state::{
+    CanonicalInMemoryState, CanonicalInMemoryStateWriter, ChainInfoHeaders, InMemoryState,
+};
+use reth_primitives_traits::{NodePrimitives, SealedHeader};
 use reth_provider::{
     NodePrimitivesProvider,
     noop::NoopProvider,
@@ -26,6 +28,14 @@ impl<N: ProviderNodeTypes> CanonicalInMemoryStateProvider for BlockchainProvider
 
 impl<C: Send + Sync, N: NodePrimitives> CanonicalInMemoryStateProvider for NoopProvider<C, N> {
     fn canonical_in_memory_state(&self) -> CanonicalInMemoryState<N> {
-        CanonicalInMemoryState::empty()
+        // reth v2.12 dropped `CanonicalInMemoryState::empty`; build an empty state over a fresh
+        // in-memory store whose only writer is discarded.
+        let (_, writer) = InMemoryState::new();
+        CanonicalInMemoryStateWriter::new(
+            ChainInfoHeaders { canonical_head: SealedHeader::default(), safe: None, finalized: None },
+            writer,
+        )
+        .canonical_in_memory_state()
+        .clone()
     }
 }

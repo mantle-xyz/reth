@@ -38,7 +38,6 @@ alloy-eips.workspace = true
 alloy-primitives.workspace = true
 alloy-consensus.workspace = true
 alloy-trie.workspace = true
-revm.workspace = true
 
 # misc
 tracing.workspace = true
@@ -48,20 +47,14 @@ reth-optimism-chainspec.workspace = true
 [dev-dependencies]
 reth-optimism-chainspec = { workspace = true, features = ["superchain-configs"] }
 reth-provider = { workspace = true, features = ["test-utils"] }
-reth-chainspec.workspace = true
 reth-chain-state = { workspace = true, features = ["test-utils"] }
 reth-stages-types.workspace = true
 reth-storage-overlay.workspace = true
 reth-db-common.workspace = true
-reth-revm.workspace = true
 reth-trie.workspace = true
 reth-optimism-node.workspace = true
 
 alloy-chains.workspace = true
-alloy-hardforks.workspace = true
-alloy-op-hardforks.workspace = true
-
-mantle-reth-chainspec.workspace = true
 metrics-exporter-prometheus.workspace = true
 metrics-util.workspace = true
 rstest.workspace = true
@@ -86,8 +79,6 @@ std = [
     "alloy-primitives/std",
     "alloy-consensus/std",
     "alloy-trie/std",
-    "reth-revm/std",
-    "revm/std",
     "tracing/std",
     "thiserror/std",
     "reth-execution-types/std",

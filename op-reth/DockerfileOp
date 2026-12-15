@@ -1,7 +1,7 @@
 FROM lukemathwalker/cargo-chef:latest-rust-1.99.1 AS chef
 WORKDIR /app
 
-LABEL org.opencontainers.image.source=https://github.com/mantle-xyz/reth
+LABEL org.opencontainers.image.source=https://github.com/paradigmxyz/reth
 LABEL org.opencontainers.image.licenses="MIT OR Apache-2.0"
 
 RUN apt-get -o Acquire::Retries=8 update && apt-get -o Acquire::Retries=8 -y upgrade && apt-get -o Acquire::Retries=8 install -y libclang-dev pkg-config

@@ -23,7 +23,6 @@ reth-rpc-eth-types.workspace = true
 reth-rpc-server-types.workspace = true
 reth-tasks = { workspace = true, features = ["rayon"] }
 reth-transaction-pool.workspace = true
-reth-revm.workspace = true
 reth-rpc.workspace = true
 reth-rpc-api.workspace = true
 reth-node-api.workspace = true
@@ -36,7 +35,7 @@ reth-provider.workspace = true
 reth-trie.workspace = true
 
 # op-reth
-reth-optimism-evm.workspace = true
+reth-optimism-evm = { workspace = true, features = ["rpc"] }
 reth-optimism-flashblocks.workspace = true
 reth-optimism-payload-builder.workspace = true
 reth-optimism-post-exec-replay.workspace = true
@@ -46,9 +45,6 @@ reth-optimism-primitives = { workspace = true, features = ["reth-codec", "serde-
 reth-optimism-chainspec.workspace = true
 reth-optimism-forks.workspace = true
 reth-optimism-trie.workspace = true
-
-# mantle-reth
-mantle-reth-eth-api.workspace = true
 
 # ethereum
 alloy-eips.workspace = true
@@ -68,10 +64,8 @@ op-alloy-rpc-types = { workspace = true, features = ["reth"] }
 op-alloy-rpc-types-engine.workspace = true
 op-alloy-rpc-jsonrpsee.workspace = true
 op-alloy-consensus.workspace = true
-alloy-op-evm.workspace = true
-alloy-network.workspace = true
-revm.workspace = true
-op-revm.workspace = true
+evm2.workspace = true
+op-evm2.workspace = true
 
 # async
 serde.workspace = true
@@ -93,8 +87,6 @@ eyre.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 derive_more = { workspace = true, features = ["constructor"] }
-parking_lot.workspace = true
-schnellru.workspace = true
 
 # metrics
 reth-metrics.workspace = true
@@ -116,7 +108,4 @@ rstest.workspace = true
 
 [features]
 client = [
-    "jsonrpsee/client",
-    "jsonrpsee/async-client",
-    "reth-rpc-eth-api/client",
 ]

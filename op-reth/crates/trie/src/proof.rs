@@ -1,5 +1,6 @@
 //! Provides proof operation implementations for [`crate::OpProofsStorage`].
 
+use crate::trie_input::TrieInput;
 use crate::{
     OpProofsHashedAccountCursorFactory, OpProofsTrieCursorFactory, api::OpProofsProviderRO,
 };
@@ -19,8 +20,7 @@ use reth_trie::{
 };
 use reth_trie_common::{
     AccountProof, DecodedMultiProofV2, HashedPostState, HashedPostStateSorted, HashedStorage,
-    MultiProof, MultiProofTargets, MultiProofTargetsV2, StorageMultiProof, StorageProof, TrieInput,
-    updates::TrieUpdates,
+    MultiProof, MultiProofTargets, MultiProofTargetsV2, StorageMultiProof, StorageProof, updates::TrieUpdates,
 };
 
 /// Extends [`Proof`] with operations specific for working with [`crate::OpProofsStorage`].

@@ -104,7 +104,6 @@ where
     }
 }
 
-#[async_trait::async_trait]
 impl<Pool, Provider> L2EthApiExtServer for OpEthExtApi<Pool, Provider>
 where
     Provider: BlockReaderIdExt + StateProviderFactory + Clone + 'static,

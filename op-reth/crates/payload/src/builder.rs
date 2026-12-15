@@ -1,32 +1,28 @@
 //! Optimism payload builder implementation.
 use crate::{
-    OpPayloadAttributes, OpPayloadBuilderAttributes,
-    block_size::{BlockSizeBudget, RawSizeAdmission},
-    config::OpBuilderConfig,
-    error::OpPayloadBuilderError,
-    payload::OpBuiltPayload,
-    sdm_metrics,
+    OpPayloadAttributes, OpPayloadBuilderAttributes, config::OpBuilderConfig,
+    error::OpPayloadBuilderError, payload::OpBuiltPayload, sdm_metrics,
 };
 use alloy_consensus::{BlockHeader, Sealable, Transaction, Typed2718, transaction::Recovered};
 use alloy_eips::eip2718::Encodable2718;
-use alloy_evm::Evm as AlloyEvm;
-use alloy_op_evm::block::is_invalid_payload_error;
 use alloy_primitives::{Address, Sealed, U256};
-use alloy_rlp::Encodable;
 use alloy_rpc_types_debug::ExecutionWitness;
 use alloy_rpc_types_engine::PayloadId;
+use evm2::evm::{CacheDB, Db, DynDatabase};
 use op_alloy_consensus::{
     ParsedPostExecPayload, PostExecPayloadValidationError, SDMGasEntry, TxPostExec,
     build_post_exec_tx, parse_post_exec_payload_from_transactions, total_gas_refund,
 };
-use op_revm::{L1BlockInfo, constants::L1_BLOCK_CONTRACT};
+use op_evm2::{L1BlockInfo, constants::L1_BLOCK_CONTRACT};
 use reth_basic_payload_builder::*;
-use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
+use reth_chainspec::ChainSpecProvider;
 use reth_evm::{
-    Database,
+    Database, Evm as _, EvmEnv as _,
+    database::StateProviderDatabase,
     execute::{
         BlockBuilder, BlockBuilderOutcome, BlockExecutionError, BlockExecutor, BlockValidationError,
     },
+    witness::ExecutionWitnessRecord,
 };
 use reth_execution_types::BlockExecutionOutput;
 use reth_metrics::{
@@ -35,8 +31,8 @@ use reth_metrics::{
 };
 use reth_optimism_chainspec::OpChainSpec;
 use reth_optimism_evm::{
-    ConfigurePostExecEvm, OpNextBlockEnvAttributes, PostExecExecutorExt, PostExecMode,
-    PreRefundGasUsed, RevertToCheckpointError,
+    ConfigurePostExecEvm, OpBlockExecutor, OpEvmEnv, OpNextBlockEnvAttributes, PostExecMode,
+    RevertToCheckpointError, is_invalid_payload_error,
 };
 use reth_optimism_forks::OpHardforks;
 use reth_optimism_primitives::{
@@ -51,13 +47,11 @@ use reth_payload_builder_primitives::PayloadBuilderError;
 use reth_payload_primitives::{BuildNextEnv, BuiltPayloadExecutedBlock};
 use reth_payload_util::{BestPayloadTransactions, NoopPayloadTransactions, PayloadTransactions};
 use reth_primitives_traits::{SealedHeader, SignedTransaction};
-use reth_revm::{database::StateProviderDatabase, db::State, witness::ExecutionWitnessRecord};
 use reth_storage_api::{
     HeaderProvider, StateProvider, StateProviderFactory, errors::ProviderError,
 };
 use reth_tasks::CancelOnDrop;
 use reth_transaction_pool::{BestTransactionsAttributes, PoolTransaction, TransactionPool};
-use revm::context::Block;
 use std::sync::Arc;
 use tracing::{debug, error, trace, warn};
 
@@ -332,7 +326,7 @@ fn convert_build_args(
     let payload_id = config.payload_id;
     let builder_attrs =
         OpPayloadBuilderAttributes::from_rpc_attrs(parent_hash, payload_id, config.attributes.0)
-            .map_err(PayloadBuilderError::invalid_attributes)?;
+            .map_err(PayloadBuilderError::other)?;
     Ok(BuildArguments {
         config: PayloadConfig {
             parent_header: config.parent_header,
@@ -397,13 +391,6 @@ impl<Txs> OpBuilder<'_, Txs> {
         let Self { best } = self;
         debug!(target: "payload_builder", id=%ctx.payload_id(), parent_header = ?ctx.parent().hash(), parent_number = ctx.parent().number(), "building new payload");
 
-        let mut db = State::builder().with_database(db).with_bundle_update().build();
-
-        // Load the L1 block contract into the database cache. If the L1 block contract is not
-        // pre-loaded the database will panic when trying to fetch the DA footprint gas
-        // scalar.
-        db.load_cache_account(L1_BLOCK_CONTRACT).map_err(BlockExecutionError::other)?;
-
         // Snapshot the post-exec mode once for the whole build. The opt-in flag behind
         // `sdm_production_enabled` is mutable at runtime (admin RPC); reading it again when
         // deciding whether to append the `0x7D` below could disagree with the mode the EVM
@@ -412,7 +399,7 @@ impl<Txs> OpBuilder<'_, Txs> {
         let post_exec_mode = ctx.post_exec_mode()?;
         let produce_post_exec = matches!(post_exec_mode, PostExecMode::Produce);
 
-        let mut builder = ctx.block_builder_with_mode(&mut db, post_exec_mode)?;
+        let mut builder = ctx.block_builder_with_mode(db, post_exec_mode)?;
 
         // 1. apply pre-execution changes
         // Propagated as an execution error, so that `is_invalid_derived_payload_error` classifies
@@ -426,7 +413,7 @@ impl<Txs> OpBuilder<'_, Txs> {
 
         // 3. if mem pool transactions are requested we execute them
         if !ctx.attributes().no_tx_pool {
-            let best_txs = best(ctx.best_transaction_attributes(builder.evm_mut().block()));
+            let best_txs = best(ctx.best_transaction_attributes(builder.evm_env()));
             if ctx
                 .execute_best_transactions(
                     &mut info,
@@ -451,19 +438,19 @@ impl<Txs> OpBuilder<'_, Txs> {
         // derived block (force_empty) is `Verify`/`Disabled` and already carries its own `0x7D`, so
         // appending would duplicate it. See `post_exec_mode`.
         let sdm_refund_gas = if produce_post_exec {
-            let block_number = builder.evm_mut().block().number().saturating_to();
+            let block_number = builder.evm_env().block_env().number.saturating_to();
             let entries = builder.executor_mut().take_post_exec_entries();
             let refund_gas = total_gas_refund(&entries);
-            try_include_post_exec_tx::<OpTransactionSigned, _>(block_number, entries, |tx| {
-                let tx_rlp_length = tx.length();
-                builder
-                    .execute_transaction(tx)
-                    .inspect_err(|err| ctx.disable_sdm_on_refund_policy_failure(err))
-                    .map(|g| {
-                        info.block_size.record_post_exec(tx_rlp_length);
-                        g.tx_gas_used()
-                    })
-            })?;
+            try_include_post_exec_tx(
+                block_number,
+                entries,
+                |tx: Recovered<OpTransactionSigned>| {
+                    builder
+                        .execute_transaction(tx)
+                        .inspect_err(|err| ctx.disable_sdm_on_refund_policy_failure(err))
+                        .map(|g| g.tx_gas_used())
+                },
+            )?;
             refund_gas
         } else {
             0
@@ -471,6 +458,7 @@ impl<Txs> OpBuilder<'_, Txs> {
 
         let BlockBuilderOutcome {
             execution_result,
+            execution_state,
             hashed_state,
             trie_updates,
             block,
@@ -479,15 +467,11 @@ impl<Txs> OpBuilder<'_, Txs> {
 
         OpPayloadBuilderMetrics::default().record_sdm_refund_gas(sdm_refund_gas);
 
-        info.block_size
-            .validate_final_rlp_length(block.rlp_length())
-            .map_err(PayloadBuilderError::other)?;
-
         let sealed_block = Arc::new(block.sealed_block().clone());
         debug!(target: "payload_builder", id=%ctx.payload_id(), sealed_block_header = ?sealed_block.header(), "sealed built block");
 
         let execution_outcome =
-            BlockExecutionOutput { state: db.take_bundle(), result: execution_result };
+            BlockExecutionOutput { state: execution_state, result: execution_result };
 
         // create the executed block data
         let executed = BuiltPayloadExecutedBlock {
@@ -530,17 +514,18 @@ impl<Txs> OpBuilder<'_, Txs> {
             >,
         Txs: PayloadTransactions<Transaction: PoolTransaction<Consensus = OpTransactionSigned>>,
     {
-        let mut db = State::builder()
-            .with_database(StateProviderDatabase::new((&state_provider).into_evm_state_provider()))
-            .with_bundle_update()
-            .build();
+        let mut db = CacheDB::new(Db::new(StateProviderDatabase::new(
+            (&state_provider).into_evm_state_provider(),
+        )));
+        let mut builder = ctx.block_builder(&mut db)?;
         let executed = (|| {
-            let mut builder = ctx.block_builder(&mut db)?;
             builder.apply_pre_execution_changes()?;
             ctx.execute_sequencer_transactions(&mut builder, None)?;
-            builder.into_executor().apply_post_execution_changes()?;
             Ok::<_, PayloadBuilderError>(())
         })();
+        // The checks of `BlockExecutor::finish` only find invalid payloads, which the witness
+        // covers like a payload whose transactions all executed.
+        let state = builder.into_executor().into_state();
         match executed {
             Ok(()) => {}
             // The fault proof program stops executing a derived block at its first invalid
@@ -554,10 +539,12 @@ impl<Txs> OpBuilder<'_, Txs> {
         if ctx.chain_spec.is_isthmus_active_at_timestamp(ctx.attributes().timestamp) {
             // force load `L2ToL1MessagePasser.sol` so l2 withdrawals root can be computed even if
             // no l2 withdrawals in block
-            _ = db.load_cache_account(L2_TO_L1_MESSAGE_PASSER_ADDRESS)?;
+            DynDatabase::get_account(&mut db, &L2_TO_L1_MESSAGE_PASSER_ADDRESS)
+                .map_err(PayloadBuilderError::other)?;
         }
 
-        Ok(ExecutionWitnessRecord::new(&db).into_execution_witness(
+        let codes = ExecutionWitnessRecord::commit_execution(&mut db, &state);
+        Ok(ExecutionWitnessRecord::new(&db).with_canonical_codes(codes).into_execution_witness(
             &state_provider,
             headers_provider,
             ctx.parent().number() + 1,
@@ -687,8 +674,6 @@ pub struct ExecutionInfo {
     pub cumulative_uncompressed_bytes: u64,
     /// Tracks fees from executed mempool transactions
     pub total_fees: U256,
-    /// Shared Mantle Osaka raw RLP budget, including a possible SDM post-exec transaction.
-    pub block_size: BlockSizeBudget,
 }
 
 impl ExecutionInfo {
@@ -700,7 +685,6 @@ impl ExecutionInfo {
             cumulative_da_bytes_used: 0,
             cumulative_uncompressed_bytes: 0,
             total_fees: U256::ZERO,
-            block_size: BlockSizeBudget::disabled(),
         }
     }
 
@@ -803,11 +787,12 @@ where
     }
 
     /// Returns the current fee settings for transactions from the mempool
-    pub fn best_transaction_attributes(&self, block_env: impl Block) -> BestTransactionsAttributes {
-        BestTransactionsAttributes::new(
-            block_env.basefee(),
-            block_env.blob_gasprice().map(|p| p as u64),
-        )
+    pub fn best_transaction_attributes(&self, evm_env: &OpEvmEnv) -> BestTransactionsAttributes {
+        let blob_fee = self
+            .chain_spec
+            .is_ecotone_active_at_timestamp(self.attributes().timestamp)
+            .then(|| evm_env.block_blob_base_fee());
+        BestTransactionsAttributes::new(evm_env.block_base_fee(), blob_fee)
     }
 
     /// Returns whether SDM production should run for this payload.
@@ -888,7 +873,12 @@ where
     ///   holds regardless of the local opt-in, since the chain has already committed to it.
     pub fn post_exec_mode(&self) -> Result<PostExecMode, PayloadBuilderError> {
         if !self.force_empty() {
-            return Ok(self.sdm_production_enabled().into());
+            let mode = if self.sdm_production_enabled() {
+                PostExecMode::Produce
+            } else {
+                PostExecMode::Disabled
+            };
+            return Ok(mode);
         }
 
         let parsed = self.parse_embedded_post_exec()?;
@@ -911,14 +901,12 @@ where
     /// Callers that also decide whether to append the trailing `0x7D` must instead resolve
     /// [`Self::post_exec_mode`] once and pass it to [`Self::block_builder_with_mode`], so a
     /// concurrent opt-in toggle cannot change the mode between EVM construction and the append.
-    pub fn block_builder<'a, DB: Database>(
+    pub fn block_builder<'a, DB: Database + 'a>(
         &'a self,
-        db: &'a mut State<DB>,
+        db: DB,
     ) -> Result<
-        impl BlockBuilder<
-            Primitives = OpPrimitives,
-            Executor: PostExecExecutorExt + BlockExecutor<Result: PreRefundGasUsed>,
-        > + 'a,
+        impl BlockBuilder<Primitives = OpPrimitives, Executor = OpBlockExecutor<'a>, EvmEnv = OpEvmEnv>
+        + 'a,
         PayloadBuilderError,
     > {
         self.block_builder_with_mode(db, self.post_exec_mode()?)
@@ -926,15 +914,13 @@ where
 
     /// Like [`Self::block_builder`] but builds against a caller-supplied [`PostExecMode`], so a
     /// single snapshot drives both EVM construction and any later post-exec decision.
-    pub fn block_builder_with_mode<'a, DB: Database>(
+    pub fn block_builder_with_mode<'a, DB: Database + 'a>(
         &'a self,
-        db: &'a mut State<DB>,
+        db: DB,
         post_exec_mode: PostExecMode,
     ) -> Result<
-        impl BlockBuilder<
-            Primitives = OpPrimitives,
-            Executor: PostExecExecutorExt + BlockExecutor<Result: PreRefundGasUsed>,
-        > + 'a,
+        impl BlockBuilder<Primitives = OpPrimitives, Executor = OpBlockExecutor<'a>, EvmEnv = OpEvmEnv>
+        + 'a,
         PayloadBuilderError,
     > {
         self.evm_config
@@ -963,15 +949,7 @@ where
         builder: &mut impl BlockBuilder<Primitives = OpPrimitives>,
         mut committed_txs: Option<&mut Vec<Recovered<OpTransactionSigned>>>,
     ) -> Result<ExecutionInfo, PayloadBuilderError> {
-        let mut info = ExecutionInfo {
-            block_size: BlockSizeBudget::new(
-                self.chain_spec.is_mantle(),
-                self.chain_spec.is_osaka_active_at_timestamp(self.attributes().timestamp()),
-                self.parent().number().saturating_add(1),
-                self.sdm_production_enabled(),
-            ),
-            ..ExecutionInfo::new()
-        };
+        let mut info = ExecutionInfo::new();
 
         for sequencer_tx in &self.attributes().transactions {
             // A sequencer's block should never contain blob transactions.
@@ -1014,10 +992,6 @@ where
             // Count the sequencer tx towards the block's uncompressed size so the pool-tx
             // uncompressed-size check starts from the right total.
             info.cumulative_uncompressed_bytes += sequencer_tx.encode_2718_len() as u64;
-            info.block_size.record_transaction(
-                sequencer_tx.length(),
-                !sequencer_tx.inner().is_deposit() && sequencer_tx.inner().as_post_exec().is_none(),
-            );
 
             // Record the successfully committed transaction for callers that want per-call
             // visibility.
@@ -1047,7 +1021,7 @@ where
     /// transaction, in commit order, with the gas it used, so a custom iterator can
     /// maintain its own per-inclusion state. A plain [`PayloadTransactions`] satisfies
     /// the trait via [`RethPayloadTransactions`], where `on_commit` is a no-op.
-    pub fn execute_best_transactions<Builder>(
+    pub fn execute_best_transactions<'a, Builder>(
         &self,
         info: &mut ExecutionInfo,
         builder: &mut Builder,
@@ -1058,14 +1032,18 @@ where
         mut committed_txs: Option<&mut Vec<Recovered<OpTransactionSigned>>>,
     ) -> Result<Option<()>, PayloadBuilderError>
     where
-        Builder: BlockBuilder<Primitives = OpPrimitives>,
-        <<Builder::Executor as BlockExecutor>::Evm as AlloyEvm>::DB: Database,
-        <Builder::Executor as BlockExecutor>::Result: PreRefundGasUsed,
+        Builder: BlockBuilder<
+                Primitives = OpPrimitives,
+                Executor = OpBlockExecutor<'a>,
+                EvmEnv = OpEvmEnv,
+            >,
     {
         // If a gas limit is configured, use that limit as target if it's smaller, otherwise use the
         // block's actual gas limit.
-        let mut block_gas_limit =
-            self.builder_config.gas_limit_config.cap(builder.evm_mut().block().gas_limit());
+        let mut block_gas_limit = self
+            .builder_config
+            .gas_limit_config
+            .cap(builder.evm_env().block_env().gas_limit.saturating_to());
         if let Some(gas_limit_cap) = gas_limit_cap {
             // If a gas limit cap is provided, use that limit as target if it's smaller, otherwise
             // use the block's actual gas limit.
@@ -1074,7 +1052,7 @@ where
         let block_da_limit = self.builder_config.da_config.max_da_block_size();
         let tx_da_limit = self.builder_config.da_config.max_da_tx_size();
         let max_uncompressed_block_size = self.builder_config.max_uncompressed_block_size;
-        let base_fee = builder.evm_mut().block().basefee();
+        let base_fee = builder.evm_env().block_base_fee();
         // Snapshot the interop failsafe once for this build. Gating here, rather than relying on
         // async pool eviction, excludes interop txs that bypassed the filter (e.g. private or
         // local txs) and avoids racing eviction to drain the pool.
@@ -1096,25 +1074,24 @@ where
                 .chain_spec
                 .is_jovian_active_at_timestamp(self.attributes().timestamp)
                 .then_some(
-                    L1BlockInfo::fetch_da_footprint_gas_scalar(builder.evm_mut().db_mut()).expect(
+                    L1BlockInfo::fetch_da_footprint_gas_scalar(|slot| {
+                        builder.evm_mut().state_db_mut().get_storage(&L1_BLOCK_CONTRACT, &slot)
+                    })
+                    .expect(
                         "DA footprint should always be available from the database post jovian",
                     ),
                 );
 
-            let sdm_refund_possible =
-                !tx.inner().is_deposit() && tx.inner().as_post_exec().is_none();
-            if info.block_size.admission(tx.length(), sdm_refund_possible) != RawSizeAdmission::Fits ||
-                info.is_tx_over_limits(
-                    tx_da_size,
-                    block_gas_limit,
-                    tx_da_limit,
-                    block_da_limit,
-                    tx.gas_limit(),
-                    da_footprint_gas_scalar,
-                    tx_uncompressed_size,
-                    max_uncompressed_block_size,
-                )
-            {
+            if info.is_tx_over_limits(
+                tx_da_size,
+                block_gas_limit,
+                tx_da_limit,
+                block_da_limit,
+                tx.gas_limit(),
+                da_footprint_gas_scalar,
+                tx_uncompressed_size,
+                max_uncompressed_block_size,
+            ) {
                 // we can't fit this transaction into the block, so we need to mark it as
                 // invalid which also removes all dependent transaction from
                 // the iterator before we can continue
@@ -1181,7 +1158,6 @@ where
             info.accumulate_gas(tx_gas_used, evm_gas_used);
             info.cumulative_da_bytes_used += tx_da_size;
             info.cumulative_uncompressed_bytes += tx_uncompressed_size;
-            info.block_size.record_transaction(tx.length(), sdm_refund_possible);
 
             // update and add to total fees
             info.total_fees += U256::from(miner_fee) * U256::from(tx_gas_used);

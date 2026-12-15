@@ -57,6 +57,9 @@ pub mod proof;
 
 pub mod provider;
 
+pub mod trie_input;
+pub use trie_input::TrieInput;
+
 pub mod engine;
 pub use engine::{CanonicalInMemoryStateProvider, EngineHandle};
 

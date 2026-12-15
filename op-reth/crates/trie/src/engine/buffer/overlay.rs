@@ -1,5 +1,7 @@
 //! Overlay Provider for external proofs storage
 
+use crate::trie_input::TrieInput;
+use reth_trie_common::TrieInputSorted;
 use crate::{BlockStateDiff, api::OpProofsProviderRO, provider::OpProofsStateProviderRef};
 use alloy_eips::eip1898::BlockWithParent;
 use alloy_primitives::{Address, B256, BlockNumber, Bytes, StorageValue, U256, keccak256};
@@ -8,12 +10,11 @@ use reth_provider::{
     AccountReader, BlockHashReader, BytecodeReader, HashedPostStateProvider, ProviderResult,
     StateProofProvider, StateProvider, StateRootProvider, StorageRootProvider,
 };
-use reth_revm::db::BundleState;
 use reth_trie::{
     AccountProof, DecodedMultiProofV2, ExecutionWitnessMode, HashedPostState, HashedStorage,
-    MultiProof, MultiProofTargets, MultiProofTargetsV2, StorageMultiProof, TrieInput,
-    updates::TrieUpdates,
+    MultiProof, MultiProofTargets, MultiProofTargetsV2, StorageMultiProof, updates::TrieUpdates,
 };
+use reth_trie_common::bundle_state::BundleState;
 use std::{
     fmt::Debug,
     sync::{Arc, OnceLock},
@@ -127,6 +128,56 @@ where
     }
 }
 
+impl<'a, P> MemoryOverlayOpProofsStateProviderRef<'a, P>
+where
+    P: OpProofsProviderRO + Clone,
+{
+    fn state_root_from_nodes(&self, mut input: TrieInput) -> ProviderResult<B256> {
+        // Combine updates from the buffer (overlay) with the current input
+        input.prepend_self(self.trie_input().clone());
+        // Delegate to inner to calculate root against disk + overlay
+        self.inner.state_root_from_nodes(input)
+    }
+
+    fn state_root_from_trie_input_with_updates(
+        &self,
+        mut input: TrieInput,
+    ) -> ProviderResult<(B256, TrieUpdates)> {
+        input.prepend_self(self.trie_input().clone());
+        self.inner.state_root_from_trie_input_with_updates(input)
+    }
+
+    fn proof_with_input(
+        &self,
+        mut input: TrieInput,
+        address: Address,
+        slots: &[B256],
+    ) -> ProviderResult<AccountProof> {
+        input.prepend_self(self.trie_input().clone());
+        self.inner.proof_with_input(input, address, slots)
+    }
+
+    #[allow(dead_code)]
+    fn multiproof(
+        &self,
+        mut input: TrieInput,
+        targets: MultiProofTargets,
+    ) -> ProviderResult<MultiProof> {
+        input.prepend_self(self.trie_input().clone());
+        self.inner.multiproof(input, targets)
+    }
+
+    fn witness_with_input(
+        &self,
+        mut input: TrieInput,
+        target: HashedPostState,
+        mode: ExecutionWitnessMode,
+    ) -> ProviderResult<Vec<Bytes>> {
+        input.prepend_self(self.trie_input().clone());
+        self.inner.witness_with_input(input, target, mode)
+    }
+}
+
 impl<'a, P> StateRootProvider for MemoryOverlayOpProofsStateProviderRef<'a, P>
 where
     P: OpProofsProviderRO + Clone,
@@ -135,27 +186,18 @@ where
         self.state_root_from_nodes(TrieInput::from_state(state))
     }
 
-    fn state_root_from_nodes(&self, mut input: TrieInput) -> ProviderResult<B256> {
-        // Combine updates from the buffer (overlay) with the current input
-        input.prepend_self(self.trie_input().clone());
-
-        // Delegate to inner to calculate root against disk + overlay
-        self.inner.state_root_from_nodes(input)
-    }
-
     fn state_root_with_updates(
         &self,
         state: HashedPostState,
     ) -> ProviderResult<(B256, TrieUpdates)> {
-        self.state_root_from_nodes_with_updates(TrieInput::from_state(state))
+        self.state_root_from_trie_input_with_updates(TrieInput::from_state(state))
     }
 
     fn state_root_from_nodes_with_updates(
         &self,
-        mut input: TrieInput,
+        input: TrieInputSorted,
     ) -> ProviderResult<(B256, TrieUpdates)> {
-        input.prepend_self(self.trie_input().clone());
-        self.inner.state_root_from_nodes_with_updates(input)
+        self.state_root_from_trie_input_with_updates(TrieInput::from_sorted(input))
     }
 }
 
@@ -197,23 +239,8 @@ impl<'a, P> StateProofProvider for MemoryOverlayOpProofsStateProviderRef<'a, P>
 where
     P: OpProofsProviderRO + Clone,
 {
-    fn proof(
-        &self,
-        mut input: TrieInput,
-        address: Address,
-        slots: &[B256],
-    ) -> ProviderResult<AccountProof> {
-        input.prepend_self(self.trie_input().clone());
-        self.inner.proof(input, address, slots)
-    }
-
-    fn multiproof(
-        &self,
-        mut input: TrieInput,
-        targets: MultiProofTargets,
-    ) -> ProviderResult<MultiProof> {
-        input.prepend_self(self.trie_input().clone());
-        self.inner.multiproof(input, targets)
+    fn proof(&self, address: Address, slots: &[B256]) -> ProviderResult<AccountProof> {
+        self.proof_with_input(TrieInput::default(), address, slots)
     }
 
     fn multiproof_v2(
@@ -228,12 +255,10 @@ where
 
     fn witness(
         &self,
-        mut input: TrieInput,
         target: HashedPostState,
         mode: ExecutionWitnessMode,
     ) -> ProviderResult<Vec<Bytes>> {
-        input.prepend_self(self.trie_input().clone());
-        self.inner.witness(input, target, mode)
+        self.witness_with_input(TrieInput::default(), target, mode)
     }
 }
 

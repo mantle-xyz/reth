@@ -32,7 +32,7 @@ use reth_trie_common::updates::TrieUpdates;
 use reth_trie_db::{
     DatabaseHashedCursorFactory, DatabaseStorageRoot, DatabaseTrieCursorFactory, LegacyKeyAdapter,
 };
-use revm::database::BundleState;
+use reth_trie_common::bundle_state::BundleState;
 use std::{
     collections::BTreeMap,
     fs::File,

@@ -1,13 +1,15 @@
 use crate::{
-    DaFootprintExceedsGasLimit, InvalidCrossTx, OpPooledTx, interop_filter::InteropFilterClient,
+    DaFootprintExceedsGasLimit, OpPooledTx,
+    interop::earliest_inclusion_timestamp,
+    interop_filter::{InteropFilterClient, parse_access_list_items_to_inbox_entries},
 };
 use alloy_consensus::{BlockHeader, Transaction};
 use alloy_primitives::U256;
-use op_revm::{L1BlockInfo, OpSpecId};
+use op_evm2::{L1BlockInfo, OpSpecId};
 use parking_lot::RwLock;
 use reth_chainspec::ChainSpecProvider;
 use reth_evm::ConfigureEvm;
-use reth_optimism_evm::{RethL1BlockInfo, revm_spec_by_timestamp_after_bedrock};
+use reth_optimism_evm::{RethL1BlockInfo, spec_by_timestamp_after_bedrock};
 use reth_optimism_forks::OpHardforks;
 use reth_primitives_traits::{
     Block, BlockBody, BlockTy, GotExpected, SealedBlock,
@@ -26,55 +28,13 @@ use std::sync::{
 /// The timeout for cross-chain transaction validation against the interop filter.
 pub(crate) const CHECK_ACCESS_LIST_TIMEOUT_SECS: u64 = 7200;
 
-/// Gas reserved on every L2 block for the always-present L1-info deposit transaction.
+/// Gas reserved on every L2 block for the L1-info deposit transaction.
 ///
-/// Mirrors op-geth `l1InfoGasOverhead` (`core/txpool/validation.go`): the L1-info deposit is
-/// injected into every L2 block, so a non-deposit transaction can never consume the full block
-/// gas limit. Upstream reth caps the tx-pool gas limit at the full block limit, so without this
-/// reservation a transaction with gas in `(block_gas_limit - overhead, block_gas_limit]` would be
-/// admitted to the pool yet could never be included — it would sit there until it expires. We
-/// reserve the overhead so such transactions are rejected up front, as geth does.
-///
-/// Named to match upstream op-reth (#21548); the Mantle-specific part is only the value
-/// (op-geth's Mantle `l1InfoGasOverhead` is `1_000_000`, vs `70_000` upstream).
-pub(crate) const L1_INFO_GAS_OVERHEAD: u64 = 1_000_000;
-
-/// Effective per-transaction gas limit for the tx-pool: the block gas limit minus the
-/// L1-info deposit reservation. Port of the Optimism branch of op-geth's `EffectiveGasLimit`
-/// (`core/txpool/validation.go`). Saturates to `0` when the block limit is below the reservation.
-pub(crate) fn effective_gas_limit(block_gas_limit: u64) -> u64 {
-    block_gas_limit.saturating_sub(L1_INFO_GAS_OVERHEAD)
-}
-
-/// Operator fee to reserve for a non-deposit transaction in the tx-pool balance check.
-///
-/// Mirrors op-geth's operator cost function (`core/types/rollup_cost.go`). Upstream op-reth
-/// reserves only the L1 data fee, so without this a sender covering L2 gas + value + L1 data fee —
-/// but not the operator fee — would be admitted to the pool and then fail at execution.
-///
-/// Structurally matches upstream op-reth's `operator_fee_addition` (#21609); the Mantle difference
-/// is only the activation fork — op-geth gates the Mantle operator fee on `IsMantleArsia`, so this
-/// guards on [`OpSpecId::ARSIA`] rather than `ISTHMUS`.
-///
-/// Returns `0` before Arsia or when the operator fee params are unset:
-/// [`L1BlockInfo::operator_fee_charge`] panics on a missing scalar/constant, so both must be
-/// present before the charge is computed. Uses the transaction's `gas_limit` (worst-case spend),
-/// matching op-geth's use of `tx.Gas()`.
-pub(crate) fn operator_fee_addition(
-    l1_block_info: &L1BlockInfo,
-    spec_id: OpSpecId,
-    encoded: &[u8],
-    gas_limit: u64,
-) -> U256 {
-    if spec_id.is_enabled_in(OpSpecId::ARSIA) &&
-        l1_block_info.operator_fee_scalar.is_some() &&
-        l1_block_info.operator_fee_constant.is_some()
-    {
-        l1_block_info.operator_fee_charge(encoded, U256::from(gas_limit))
-    } else {
-        U256::ZERO
-    }
-}
+/// The L1-info deposit is injected as the first transaction of every OP block and always
+/// consumes some gas, so a non-deposit transaction can never use the full block gas limit.
+/// Mirrors op-geth's `l1InfoGasOverhead` (`core/txpool/validation.go`) so the tx-pool does not
+/// admit transactions that could never be included.
+pub(crate) const L1_INFO_GAS_OVERHEAD: u64 = 70_000;
 
 /// Contains the Gas Limit configuration for the OP builder (`miner_setGasLimit`).
 ///
@@ -252,17 +212,6 @@ where
             *self.block_info.l1_block_info.write() = l1_block_info;
         }
 
-        // [MANTLE] token_ratio is not in L1 info calldata; read from GAS_ORACLE_CONTRACT state.
-        if self.chain_spec().is_mantle() &&
-            let Ok(state) = self.client().latest() &&
-            let Ok(Some(ratio)) = state.storage(
-                op_revm::constants::GAS_ORACLE_CONTRACT,
-                op_revm::constants::TOKEN_RATIO_SLOT.into(),
-            )
-        {
-            self.block_info.l1_block_info.write().token_ratio = ratio;
-        }
-
         if self.chain_spec().is_interop_active_at_timestamp(header.timestamp()) {
             self.fork_tracker.interop.store(true, Ordering::Relaxed);
         }
@@ -299,6 +248,66 @@ where
         transaction: Tx,
         state: &mut Option<Box<dyn AccountInfoReader + Send>>,
     ) -> TransactionValidationOutcome<Tx> {
+        // The remote interop check holds this validation worker, and a transaction it rejects pays
+        // nothing, so it runs only for transactions that pass the local checks.
+        let outcome = self.validate_local(origin, transaction, state);
+        let TransactionValidationOutcome::Valid { transaction, .. } = &outcome else {
+            return outcome;
+        };
+        if !has_inbox_entries(transaction.transaction()) {
+            return outcome;
+        }
+        let Some(interop_client) = self.interop_client.as_ref() else {
+            return outcome;
+        };
+
+        // Don't hold the state provider's database read transaction across the remote call.
+        state.take();
+        let inclusion_timestamp = earliest_inclusion_timestamp(self.block_timestamp());
+
+        let TransactionValidationOutcome::Valid { transaction, .. } = outcome else {
+            unreachable!("matched as valid above")
+        };
+        let transaction = transaction.into_transaction();
+
+        // We don't need to check for deposit transaction in here, because they won't come from
+        // txpool
+        if let Some(Err(err)) = interop_client
+            .is_valid_cross_tx(
+                transaction.access_list(),
+                transaction.hash(),
+                inclusion_timestamp,
+                Some(CHECK_ACCESS_LIST_TIMEOUT_SECS),
+                self.fork_tracker.is_interop_activated(),
+            )
+            .await
+        {
+            return TransactionValidationOutcome::Invalid(
+                transaction,
+                InvalidPoolTransactionError::Other(Box::new(err)),
+            );
+        }
+
+        // The pool records the outcome's nonce and balance as the sender's state, and a block can
+        // land during the remote call, so read them again.
+        let outcome = self.validate_local(origin, transaction, state);
+        if let TransactionValidationOutcome::Valid { transaction, .. } = &outcome {
+            // The filter vouched for the tx until `inclusion_timestamp` plus the timeout.
+            transaction
+                .transaction()
+                .set_interop_deadline(inclusion_timestamp + CHECK_ACCESS_LIST_TIMEOUT_SECS);
+        }
+        outcome
+    }
+
+    /// The checks that need only this node: transaction type, gas limits, and the state, DA and
+    /// fee checks against the latest state.
+    fn validate_local(
+        &self,
+        origin: TransactionOrigin,
+        transaction: Tx,
+        state: &mut Option<Box<dyn AccountInfoReader + Send>>,
+    ) -> TransactionValidationOutcome<Tx> {
         if transaction.is_eip4844() {
             return TransactionValidationOutcome::Invalid(
                 transaction,
@@ -313,17 +322,12 @@ where
         // caps at the full block gas limit, which would admit a transaction in
         // `(block_gas_limit - L1_INFO_GAS_OVERHEAD, block_gas_limit]` that can never be included
         // (it would sit in the pool until it expires). Reject it up front, as op-geth does.
-        //
-        // This is done before the interop `is_valid_cross_tx` check below: the gas check is cheap,
-        // stateless and deterministic, whereas cross-tx validation is `async` and potentially
-        // network-bound (access-list filtering, up to `CHECK_ACCESS_LIST_TIMEOUT_SECS`). Rejecting
-        // an over-gas-limit transaction here avoids that work and is better admission-DoS hygiene.
         let gas_limit = transaction.gas_limit();
-        let effective_limit = effective_gas_limit(self.inner.block_gas_limit());
-        if gas_limit > effective_limit {
+        let effective_gas_limit = self.inner.block_gas_limit().saturating_sub(L1_INFO_GAS_OVERHEAD);
+        if gas_limit > effective_gas_limit {
             return TransactionValidationOutcome::Invalid(
                 transaction,
-                InvalidPoolTransactionError::ExceedsGasLimit(gas_limit, effective_limit),
+                InvalidPoolTransactionError::ExceedsGasLimit(gas_limit, effective_gas_limit),
             );
         }
 
@@ -337,28 +341,8 @@ where
             );
         }
 
-        // Interop cross tx validation
-        match self.is_valid_cross_tx(&transaction).await {
-            Some(Err(err)) => {
-                let err = match err {
-                    InvalidCrossTx::CrossChainTxPreInterop => {
-                        InvalidTransactionError::TxTypeNotSupported.into()
-                    }
-                    err => InvalidPoolTransactionError::Other(Box::new(err)),
-                };
-                return TransactionValidationOutcome::Invalid(transaction, err);
-            }
-            Some(Ok(_)) => {
-                // valid interop tx
-                transaction
-                    .set_interop_deadline(self.block_timestamp() + CHECK_ACCESS_LIST_TIMEOUT_SECS);
-            }
-            _ => {}
-        }
-
         let outcome = self.inner.validate_one_with_state(origin, transaction, state);
         let outcome = self.apply_da_footprint_check(outcome);
-
         self.apply_op_checks(outcome)
     }
 
@@ -419,7 +403,7 @@ where
         if let TransactionValidationOutcome::Valid {
             balance,
             state_nonce,
-            transaction: valid_tx,
+            transaction: mut valid_tx,
             propagate,
             bytecode_hash,
             authorities,
@@ -441,13 +425,16 @@ where
                 }
             };
 
-            // [MANTLE] Also reserve the Isthmus/Arsia operator fee in the pool balance check,
-            // matching op-geth's operator cost function (guarded by `IsMantleArsia`,
-            // `core/types/rollup_cost.go`). Upstream op-reth reserves only the L1 data fee above,
-            // so a sender covering L2 gas + value + L1 data fee — but not the operator fee — would
-            // be admitted here and then fail at execution.
+            // Also reserve the operator fee (introduced in Isthmus). The Isthmus exec-engine spec
+            // mandates this pool behavior: "the transaction pool must reject transactions that do
+            // not have enough balance to cover the worst-case cost of the transaction fee. This
+            // worst-case cost of a transaction now includes the worst-case operator fee."
+            // <https://specs.optimism.io/protocol/isthmus/exec-engine.html#operator-fee>
+            // (Jovian changes the formula: <https://specs.optimism.io/protocol/jovian/exec-engine.html#operator-fee>.)
+            // Reserving only the L1 data fee above lets a sender covering L2 gas + value + L1 data
+            // fee — but not the operator fee — be admitted to the pool and then fail at execution.
             let spec_id =
-                revm_spec_by_timestamp_after_bedrock(self.chain_spec(), self.block_timestamp());
+                spec_by_timestamp_after_bedrock(self.chain_spec(), self.block_timestamp());
             cost_addition = cost_addition.saturating_add(operator_fee_addition(
                 &l1_block_info,
                 spec_id,
@@ -455,7 +442,18 @@ where
                 valid_tx.transaction().gas_limit(),
             ));
 
-            let cost = valid_tx.transaction().cost().saturating_add(cost_addition);
+            // Fold the OP fees into `cost()` so the pool's cumulative per-sender balance check
+            // accounts for them too. This check only sees one transaction against the on-chain
+            // balance; a sender's later nonces must also cover the OP fees of the earlier ones, or
+            // the pool marks them pending although execution rejects them for insufficient funds.
+            // The fees are priced at admission.
+            match &mut valid_tx {
+                ValidTransaction::Valid(tx) |
+                ValidTransaction::ValidWithSidecar { transaction: tx, .. } => {
+                    tx.set_op_fee_reservation(cost_addition)
+                }
+            }
+            let cost = *valid_tx.transaction().cost();
 
             // Checks for max cost
             if cost > balance {
@@ -468,15 +466,10 @@ where
                 );
             }
 
-            // [MANTLE] Stash the overlay so the pool's cumulative accounting reserves it too. OP
-            // txs are never EIP-4844, so the sidecar-less `Valid` variant is correct.
-            let mut tx = valid_tx.into_transaction();
-            tx.set_extra_balance_cost(cost_addition);
-
             return TransactionValidationOutcome::Valid {
                 balance,
                 state_nonce,
-                transaction: ValidTransaction::Valid(tx),
+                transaction: valid_tx,
                 propagate,
                 bytecode_hash,
                 authorities,
@@ -484,25 +477,9 @@ where
         }
         outcome
     }
-
-    /// Wrapper for is valid cross tx
-    pub async fn is_valid_cross_tx(&self, tx: &Tx) -> Option<Result<(), InvalidCrossTx>> {
-        // We don't need to check for deposit transaction in here, because they won't come from
-        // txpool
-        self.interop_client
-            .as_ref()?
-            .is_valid_cross_tx(
-                tx.access_list(),
-                tx.hash(),
-                self.block_info.timestamp.load(Ordering::Relaxed),
-                Some(CHECK_ACCESS_LIST_TIMEOUT_SECS),
-                self.fork_tracker.is_interop_activated(),
-            )
-            .await
-    }
 }
 
-/// UPSTREAM-MIRROR(delegate): reth@op-v2.8.1-0
+/// UPSTREAM-MIRROR(delegate): reth@rev:28a437c
 /// `reth_transaction_pool::validate::EthTransactionValidator`
 ///
 /// Wraps the Ethereum validator. Re-check newly defaulted batch methods and upstream overrides;
@@ -534,6 +511,13 @@ where
     }
 }
 
+/// Whether the transaction names any `CrossL2Inbox` entry, i.e. would be sent to the interop
+/// filter.
+fn has_inbox_entries<Tx: Transaction>(tx: &Tx) -> bool {
+    tx.access_list()
+        .is_some_and(|list| parse_access_list_items_to_inbox_entries(list.iter()).next().is_some())
+}
+
 /// Keeps track of whether certain forks are activated
 #[derive(Debug)]
 pub(crate) struct OpForkTracker {
@@ -548,14 +532,43 @@ impl OpForkTracker {
     }
 }
 
+/// Operator fee to reserve for a non-deposit transaction in the tx-pool balance check.
+///
+/// Implements the pool-admission rule from the Isthmus exec-engine spec (the pool must reserve the
+/// worst-case operator fee): <https://specs.optimism.io/protocol/isthmus/exec-engine.html#operator-fee>.
+/// The charge delegates to [`L1BlockInfo::operator_fee_charge`], so the fork-dependent formula
+/// (Isthmus vs the Jovian 100× multiplier,
+/// <https://specs.optimism.io/protocol/jovian/exec-engine.html#operator-fee>) stays in one place.
+/// `apply_op_checks` otherwise reserves only the L1 data fee, so a sender covering L2 gas + value +
+/// L1 data fee — but not the operator fee — would be admitted to the pool and then fail at
+/// execution.
+///
+/// Returns zero before Isthmus or when either operator fee param is unset. Uses the transaction's
+/// `gas_limit` (worst-case spend), matching the spec's worst-case reservation.
+fn operator_fee_addition(
+    l1_block_info: &L1BlockInfo,
+    spec_id: OpSpecId,
+    encoded: &[u8],
+    gas_limit: u64,
+) -> U256 {
+    if spec_id.is_enabled_in(OpSpecId::ISTHMUS) &&
+        l1_block_info.operator_fee_scalar.is_some() &&
+        l1_block_info.operator_fee_constant.is_some()
+    {
+        l1_block_info.operator_fee_charge(encoded, U256::from(gas_limit), spec_id)
+    } else {
+        U256::ZERO
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{L1_INFO_GAS_OVERHEAD, effective_gas_limit, operator_fee_addition};
+    use super::operator_fee_addition;
     use alloy_primitives::U256;
-    use op_revm::{L1BlockInfo, OpSpecId};
+    use op_evm2::{L1BlockInfo, OpSpecId};
 
-    /// A non-deposit EIP-2718 encoding: first byte is a tx-type (0x02 = EIP-1559), not the
-    /// `0x7E` deposit marker, and non-empty — so `operator_fee_charge` does not short-circuit.
+    /// A non-deposit EIP-2718 encoding: first byte is a tx-type (0x02 = EIP-1559), not the `0x7E`
+    /// deposit marker, and non-empty — so `operator_fee_charge` does not short-circuit.
     const NON_DEPOSIT_ENCODED: &[u8] = &[0x02, 0xAB, 0xCD];
 
     fn l1_info_with_operator_fee(scalar: u64, constant: u64) -> L1BlockInfo {
@@ -567,37 +580,47 @@ mod tests {
     }
 
     #[test]
-    fn effective_gas_limit_subtracts_l1_info_overhead() {
-        // 30M block → 29M effective; 60M block → 59M (matches op-geth EffectiveGasLimit).
-        assert_eq!(effective_gas_limit(30_000_000), 30_000_000 - L1_INFO_GAS_OVERHEAD);
-        assert_eq!(effective_gas_limit(60_000_000), 59_000_000);
-    }
-
-    #[test]
-    fn effective_gas_limit_saturates_below_overhead() {
-        // A block limit at or below the reservation leaves no room for user txs.
-        assert_eq!(effective_gas_limit(L1_INFO_GAS_OVERHEAD), 0);
-        assert_eq!(effective_gas_limit(500_000), 0);
-        assert_eq!(effective_gas_limit(0), 0);
-    }
-
-    #[test]
-    fn operator_fee_added_when_arsia_active_and_params_present() {
+    fn operator_fee_added_when_isthmus_and_params_present() {
         let l1 = l1_info_with_operator_fee(1, 2);
         let gas_limit = 21_000u64;
-        // Delegates to L1BlockInfo::operator_fee_charge (gas*scalar*100 + constant), which is
-        // non-zero here.
-        let expected = l1.operator_fee_charge(NON_DEPOSIT_ENCODED, U256::from(gas_limit));
+        let expected =
+            l1.operator_fee_charge(NON_DEPOSIT_ENCODED, U256::from(gas_limit), OpSpecId::ISTHMUS);
         assert!(expected > U256::ZERO);
         assert_eq!(
-            operator_fee_addition(&l1, OpSpecId::ARSIA, NON_DEPOSIT_ENCODED, gas_limit),
+            operator_fee_addition(&l1, OpSpecId::ISTHMUS, NON_DEPOSIT_ENCODED, gas_limit),
             expected
         );
     }
 
     #[test]
-    fn operator_fee_zero_before_arsia() {
-        // Params present but the spec is pre-Arsia → op-geth charges no operator fee.
+    fn operator_fee_uses_jovian_formula_in_jovian() {
+        // Jovian changes the operator fee formula (`gas × scalar × 100 + constant`) from the
+        // Isthmus one (`gas × scalar ÷ 1e6 + constant`) — a ~100× difference for the same params.
+        // The reservation passes `spec_id` straight through to `operator_fee_charge`, so this pins
+        // it to the fork: if the delegation ever drifts, the Jovian path here breaks.
+        // <https://specs.optimism.io/protocol/jovian/exec-engine.html#operator-fee>
+        let l1 = l1_info_with_operator_fee(1, 2);
+        let gas_limit = 21_000u64;
+
+        let expected =
+            l1.operator_fee_charge(NON_DEPOSIT_ENCODED, U256::from(gas_limit), OpSpecId::JOVIAN);
+        assert_eq!(
+            operator_fee_addition(&l1, OpSpecId::JOVIAN, NON_DEPOSIT_ENCODED, gas_limit),
+            expected
+        );
+
+        // Same params, higher fork: Jovian's multiplier makes the reservation strictly larger than
+        // Isthmus — so a fork mix-up can't go unnoticed.
+        let isthmus = operator_fee_addition(&l1, OpSpecId::ISTHMUS, NON_DEPOSIT_ENCODED, gas_limit);
+        assert!(
+            expected > isthmus,
+            "Jovian reservation ({expected}) must exceed Isthmus ({isthmus}) for the same params"
+        );
+    }
+
+    #[test]
+    fn operator_fee_zero_before_isthmus() {
+        // Params present but spec pre-Isthmus → op-geth charges no operator fee.
         let l1 = l1_info_with_operator_fee(1, 2);
         assert_eq!(
             operator_fee_addition(&l1, OpSpecId::BEDROCK, NON_DEPOSIT_ENCODED, 21_000),
@@ -606,13 +629,12 @@ mod tests {
     }
 
     #[test]
-    fn operator_fee_zero_and_no_panic_when_params_unset() {
-        // Pre-Isthmus L1 info has no operator fee params; `operator_fee_charge` would panic on the
-        // missing scalar/constant, so the guard must return zero without calling it.
+    fn operator_fee_zero_when_params_unset() {
+        // Pre-Isthmus L1 info has no operator fee params, so the reservation is zero.
         let l1 = L1BlockInfo::default();
         assert!(l1.operator_fee_scalar.is_none() && l1.operator_fee_constant.is_none());
         assert_eq!(
-            operator_fee_addition(&l1, OpSpecId::ARSIA, NON_DEPOSIT_ENCODED, 21_000),
+            operator_fee_addition(&l1, OpSpecId::ISTHMUS, NON_DEPOSIT_ENCODED, 21_000),
             U256::ZERO
         );
     }
@@ -621,7 +643,10 @@ mod tests {
     fn operator_fee_zero_for_deposit_input() {
         // A deposit-typed (0x7E) encoding is exempt from the operator fee.
         let l1 = l1_info_with_operator_fee(1, 2);
-        assert_eq!(operator_fee_addition(&l1, OpSpecId::ARSIA, &[0x7E, 0x00], 21_000), U256::ZERO);
+        assert_eq!(
+            operator_fee_addition(&l1, OpSpecId::ISTHMUS, &[0x7E, 0x00], 21_000),
+            U256::ZERO
+        );
     }
 
     /// The pool must classify a sender's consecutive nonces against the full OP cost, not just the
@@ -668,8 +693,6 @@ mod tests {
         let mut l1_block_info = L1BlockInfo {
             l1_base_fee: U256::from(1_000_000_000_000u64),
             l1_base_fee_scalar: U256::from(1_000_000),
-            // [MANTLE] The L1 fee is scaled by the MNT/ETH token ratio; 0 would zero it out.
-            token_ratio: U256::from(1),
             ..Default::default()
         };
         let l1_fee =
@@ -722,7 +745,7 @@ mod tests {
         };
         use alloy_eips::eip2718::Encodable2718;
         use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256};
-        use op_revm::L1BlockInfo;
+        use op_evm2::L1BlockInfo;
         use parking_lot::RwLock;
         use reth_optimism_chainspec::{OP_MAINNET, OpChainSpec};
         use reth_optimism_evm::OpEvmConfig;
@@ -1012,6 +1035,481 @@ mod tests {
             };
             assert!(err.is_other::<DaFootprintExceedsGasLimit>(), "got {err:?}");
             assert!(!penalizes_peer(err));
+        }
+    }
+
+    /// The interop filter is a remote call that holds a validation worker, so it must run only
+    /// for transactions that pass the cheap stateful checks.
+    mod interop_ordering {
+        use crate::{
+            InvalidCrossTx, OpL1BlockInfo, OpPooledTransaction, OpTransactionValidator,
+            interop::MaybeInteropTransaction,
+            interop_filter::{
+                CROSS_L2_INBOX_ADDRESS, InteropFilterClient, InteropTxValidatorError,
+            },
+        };
+        use alloy_consensus::{SignableTransaction, TxEip1559, transaction::Recovered};
+        use alloy_eips::{
+            eip2718::Encodable2718,
+            eip2930::{AccessList, AccessListItem},
+        };
+        use alloy_primitives::{Address, B256, Signature, TxKind, U256};
+        use jsonrpsee_server::{RpcModule, ServerBuilder, ServerHandle};
+        use op_evm2::L1BlockInfo;
+        use parking_lot::RwLock;
+        use reth_optimism_chainspec::{OP_MAINNET, OpChainSpec};
+        use reth_optimism_evm::OpEvmConfig;
+        use reth_optimism_primitives::{OpPrimitives, OpTransactionSigned};
+        use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
+        use reth_transaction_pool::{
+            PoolTransaction, TransactionOrigin, TransactionValidationOutcome, TransactionValidator,
+            blobstore::InMemoryBlobStore,
+            error::{InvalidPoolTransactionError, PoolError, PoolErrorKind},
+            validate::EthTransactionValidatorBuilder,
+        };
+        use std::{
+            net::SocketAddr,
+            sync::{
+                Arc,
+                atomic::{AtomicU64, AtomicUsize, Ordering},
+            },
+        };
+
+        const SIGNER: Address = Address::with_last_byte(1);
+
+        /// A mock filter that answers every request with `accept` and counts them.
+        async fn counting_filter(calls: Arc<AtomicUsize>, accept: bool) -> (String, ServerHandle) {
+            filter_with_hook(calls, accept, || {}).await
+        }
+
+        /// Like [`counting_filter`], and runs `on_check` while answering each request.
+        async fn filter_with_hook(
+            calls: Arc<AtomicUsize>,
+            accept: bool,
+            on_check: impl Fn() + Send + Sync + 'static,
+        ) -> (String, ServerHandle) {
+            let server = ServerBuilder::default()
+                .build("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+                .await
+                .unwrap();
+            let addr = server.local_addr().unwrap();
+            let mut module = RpcModule::new(calls);
+            module
+                .register_method("interop_checkAccessList", move |_params, calls, _| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    on_check();
+                    if accept {
+                        Ok(())
+                    } else {
+                        Err(jsonrpsee::types::ErrorObjectOwned::owned(
+                            -32602,
+                            "invalid executing message",
+                            None::<()>,
+                        ))
+                    }
+                })
+                .unwrap();
+            module
+                .register_method("admin_getFailsafeEnabled", |_params, _, _| {
+                    Ok::<bool, jsonrpsee::types::ErrorObjectOwned>(false)
+                })
+                .unwrap();
+            (format!("http://{addr}"), server.start(module))
+        }
+
+        fn interop_tx() -> OpPooledTransaction {
+            interop_tx_with_nonce(0)
+        }
+
+        fn interop_tx_with_nonce(nonce: u64) -> OpPooledTransaction {
+            let tx: OpTransactionSigned = TxEip1559 {
+                chain_id: 10,
+                nonce,
+                gas_limit: 50_000,
+                max_fee_per_gas: 1_000_000_000,
+                to: TxKind::Call(Address::with_last_byte(0x42)),
+                access_list: AccessList(vec![AccessListItem {
+                    address: CROSS_L2_INBOX_ADDRESS,
+                    storage_keys: vec![B256::with_last_byte(1)],
+                }]),
+                ..Default::default()
+            }
+            .into_signed(Signature::test_signature())
+            .into();
+            let recovered = Recovered::new_unchecked(tx, SIGNER);
+            let len = recovered.encode_2718_len();
+            OpPooledTransaction::new(recovered, len)
+        }
+
+        type TestValidator = OpTransactionValidator<
+            MockEthProvider<OpPrimitives, Arc<OpChainSpec>>,
+            OpPooledTransaction,
+            OpEvmConfig,
+        >;
+
+        fn provider(balance: U256) -> MockEthProvider<OpPrimitives, Arc<OpChainSpec>> {
+            let client = MockEthProvider::<OpPrimitives>::new()
+                .with_chain_spec(OP_MAINNET.clone())
+                .with_genesis_block();
+            client.add_account(SIGNER, ExtendedAccount::new(0, balance));
+            client
+        }
+
+        async fn validator(
+            balance: U256,
+            filter_url: String,
+            interop_active: bool,
+        ) -> TestValidator {
+            validator_for(provider(balance), vec![filter_url], interop_active).await
+        }
+
+        /// A validator checking interop txs with the filters at `filter_urls`, or, with none, with
+        /// the client that stands in for an unconfigured filter.
+        async fn validator_for(
+            client: MockEthProvider<OpPrimitives, Arc<OpChainSpec>>,
+            filter_urls: Vec<String>,
+            interop_active: bool,
+        ) -> TestValidator {
+            let inner = EthTransactionValidatorBuilder::new(
+                client,
+                OpEvmConfig::optimism(OP_MAINNET.clone()),
+            )
+            .build(InMemoryBlobStore::default());
+            let interop = InteropFilterClient::builder(filter_urls, 10).build().await;
+            let validator = OpTransactionValidator::with_block_info(
+                inner,
+                OpL1BlockInfo {
+                    l1_block_info: RwLock::new(L1BlockInfo::default()),
+                    timestamp: AtomicU64::new(0),
+                },
+            )
+            .with_interop(interop);
+            validator.fork_tracker.interop.store(interop_active, Ordering::Relaxed);
+            validator
+        }
+
+        const FUNDED: U256 = U256::from_limbs([1_000_000_000_000_000_000, 0, 0, 0]);
+
+        /// A tx from [`SIGNER`] with `access_list`.
+        fn tx_with_access_list(access_list: AccessList) -> OpPooledTransaction {
+            let tx: OpTransactionSigned = TxEip1559 {
+                chain_id: 10,
+                gas_limit: 50_000,
+                max_fee_per_gas: 1_000_000_000,
+                to: TxKind::Call(Address::with_last_byte(0x42)),
+                access_list,
+                ..Default::default()
+            }
+            .into_signed(Signature::test_signature())
+            .into();
+            let recovered = Recovered::new_unchecked(tx, SIGNER);
+            let len = recovered.encode_2718_len();
+            OpPooledTransaction::new(recovered, len)
+        }
+
+        /// Without a filter, a node rejects interop txs on the batch path the pool takes too, and
+        /// doesn't penalize the peer that relayed them: one with a filter may accept them.
+        #[tokio::test]
+        async fn no_filter_rejects_interop_txs_in_a_batch() {
+            let validator = validator_for(provider(FUNDED), Vec::new(), true).await;
+            // Naming `CrossL2Inbox` without a storage key doesn't make a tx an interop tx.
+            let not_interop = tx_with_access_list(AccessList(vec![AccessListItem {
+                address: CROSS_L2_INBOX_ADDRESS,
+                storage_keys: Vec::new(),
+            }]));
+
+            let outcomes = TransactionValidator::validate_transactions(
+                &validator,
+                [
+                    (TransactionOrigin::External, interop_tx()),
+                    (TransactionOrigin::External, not_interop),
+                ],
+            )
+            .await;
+
+            let [rejected, admitted]: [_; 2] = outcomes.try_into().expect("two outcomes");
+            assert!(admitted.is_valid(), "got {admitted:?}");
+            let TransactionValidationOutcome::Invalid(_, err) = rejected else {
+                panic!("expected the interop tx to be rejected, got {rejected:?}");
+            };
+            assert!(
+                matches!(
+                    err.downcast_other_ref::<InvalidCrossTx>(),
+                    Some(InvalidCrossTx::ValidationError(
+                        InteropTxValidatorError::NoFilterConfigured
+                    ))
+                ),
+                "got {err:?}"
+            );
+            let penalizes_peer = PoolError::new(B256::ZERO, PoolErrorKind::InvalidTransaction(err))
+                .is_bad_transaction();
+            assert!(!penalizes_peer, "must not penalize the relaying peer");
+        }
+
+        #[tokio::test]
+        async fn unfunded_interop_tx_is_rejected_without_calling_the_filter() {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (url, _server) = counting_filter(calls.clone(), true).await;
+            let validator = validator(U256::ZERO, url, true).await;
+
+            let outcome = validator.validate_one(TransactionOrigin::External, interop_tx()).await;
+
+            let TransactionValidationOutcome::Invalid(_, err) = outcome else {
+                panic!("expected an invalid outcome, got {outcome:?}");
+            };
+            assert!(
+                matches!(err, InvalidPoolTransactionError::Consensus(_)),
+                "expected a balance rejection, got {err:?}"
+            );
+            assert!(!err.is_other::<InvalidCrossTx>());
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "filter must not be called");
+        }
+
+        #[tokio::test]
+        async fn funded_interop_tx_is_checked_and_gets_a_deadline() {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (url, _server) = counting_filter(calls.clone(), true).await;
+            let validator = validator(FUNDED, url, true).await;
+
+            let outcome = validator.validate_one(TransactionOrigin::External, interop_tx()).await;
+
+            let TransactionValidationOutcome::Valid { transaction, .. } = outcome else {
+                panic!("expected a valid outcome, got {outcome:?}");
+            };
+            assert!(transaction.transaction().interop_deadline().is_some());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test]
+        async fn funded_interop_tx_rejected_by_the_filter_is_invalid() {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (url, _server) = counting_filter(calls.clone(), false).await;
+            let validator = validator(FUNDED, url, true).await;
+            let tx = interop_tx();
+            let hash = *tx.hash();
+
+            let outcome = validator.validate_one(TransactionOrigin::External, tx).await;
+
+            let TransactionValidationOutcome::Invalid(tx, err) = outcome else {
+                panic!("expected an invalid outcome, got {outcome:?}");
+            };
+            assert_eq!(*tx.hash(), hash);
+            assert!(err.is_other::<InvalidCrossTx>(), "got {err:?}");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test]
+        async fn funded_cross_chain_tx_before_interop_is_rejected_without_penalty() {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (url, _server) = counting_filter(calls.clone(), true).await;
+            let validator = validator(FUNDED, url, false).await;
+
+            let outcome = validator.validate_one(TransactionOrigin::External, interop_tx()).await;
+
+            let TransactionValidationOutcome::Invalid(_, err) = outcome else {
+                panic!("expected an invalid outcome, got {outcome:?}");
+            };
+            assert!(
+                matches!(
+                    err.downcast_other_ref::<InvalidCrossTx>(),
+                    Some(InvalidCrossTx::CrossChainTxPreInterop)
+                ),
+                "got {err:?}"
+            );
+            let penalizes_peer = PoolError::new(B256::ZERO, PoolErrorKind::InvalidTransaction(err))
+                .is_bad_transaction();
+            assert!(!penalizes_peer, "an older or filterless peer may relay it");
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+
+        /// The pool records the outcome's nonce and balance as the sender's state, so they must be
+        /// read after the remote check, not before it: a block can land while it runs.
+        #[tokio::test]
+        async fn state_is_reread_after_the_filter_check() {
+            let client = provider(FUNDED);
+            let during_check = client.clone();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (url, _server) = filter_with_hook(calls.clone(), true, move || {
+                during_check.add_account(SIGNER, ExtendedAccount::new(1, FUNDED));
+            })
+            .await;
+            let validator = validator_for(client, vec![url], true).await;
+
+            let outcome =
+                validator.validate_one(TransactionOrigin::External, interop_tx_with_nonce(1)).await;
+
+            let TransactionValidationOutcome::Valid { state_nonce, transaction, .. } = outcome
+            else {
+                panic!("expected a valid outcome, got {outcome:?}");
+            };
+            assert_eq!(state_nonce, 1, "nonce must come from after the filter check");
+            assert!(transaction.transaction().interop_deadline().is_some());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+
+        /// A sender who spends their balance while the filter check runs is rejected, not admitted
+        /// on the balance read before the call.
+        #[tokio::test]
+        async fn tx_unaffordable_after_the_filter_check_is_rejected() {
+            let client = provider(FUNDED);
+            let during_check = client.clone();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (url, _server) = filter_with_hook(calls.clone(), true, move || {
+                during_check.add_account(SIGNER, ExtendedAccount::new(0, U256::ZERO));
+            })
+            .await;
+            let validator = validator_for(client, vec![url], true).await;
+
+            let outcome = validator.validate_one(TransactionOrigin::External, interop_tx()).await;
+
+            let TransactionValidationOutcome::Invalid(tx, err) = outcome else {
+                panic!("expected an invalid outcome, got {outcome:?}");
+            };
+            assert!(matches!(err, InvalidPoolTransactionError::Consensus(_)), "got {err:?}");
+            assert!(tx.interop_deadline().is_none(), "a rejected tx must not get a deadline");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    /// The pool asks the interop filter whether a relay is valid in the next block, the earliest
+    /// block that can include it.
+    mod interop_admission {
+        use crate::{
+            OpL1BlockInfo, OpPooledTransaction, OpTransactionValidator,
+            interop::MaybeInteropTransaction,
+            interop_filter::{CROSS_L2_INBOX_ADDRESS, InteropFilterClient},
+            validator::CHECK_ACCESS_LIST_TIMEOUT_SECS,
+        };
+        use alloy_consensus::{Header, SignableTransaction, TxEip1559, transaction::Recovered};
+        use alloy_eips::{
+            eip2718::Encodable2718,
+            eip2930::{AccessList, AccessListItem},
+        };
+        use alloy_primitives::{Address, B256, Signature, TxKind, U256};
+        use jsonrpsee::types::ErrorObjectOwned;
+        use jsonrpsee_server::{RpcModule, ServerBuilder, ServerHandle};
+        use op_alloy_rpc_types::SuperchainDAError;
+        use reth_optimism_chainspec::OpChainSpecBuilder;
+        use reth_optimism_evm::OpEvmConfig;
+        use reth_optimism_primitives::{OpPrimitives, OpTransactionSigned};
+        use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
+        use reth_transaction_pool::{
+            TransactionOrigin, TransactionValidationOutcome, blobstore::InMemoryBlobStore,
+            validate::EthTransactionValidatorBuilder,
+        };
+        use std::{net::SocketAddr, sync::Arc};
+
+        /// Timestamp of the newest block the pool has seen.
+        const HEAD: u64 = 1_000;
+
+        /// Starts an interop filter that applies the "initiated before included" rule to a message
+        /// initiated at `init_timestamp`, and returns its URL.
+        async fn start_filter(init_timestamp: u64) -> (String, ServerHandle) {
+            let server = ServerBuilder::default()
+                .build("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+                .await
+                .unwrap();
+            let url = format!("http://{}", server.local_addr().unwrap());
+            let mut module = RpcModule::new(());
+            module
+                .register_method("interop_checkAccessList", move |params, _, _| {
+                    let (_, _, descriptor): (
+                        serde_json::Value,
+                        serde_json::Value,
+                        serde_json::Value,
+                    ) = params.parse()?;
+                    let inclusion_timestamp = descriptor["timestamp"]
+                        .as_str()
+                        .and_then(|t| u64::from_str_radix(t.trim_start_matches("0x"), 16).ok())
+                        .expect("descriptor carries a hex timestamp");
+                    if init_timestamp < inclusion_timestamp {
+                        return Ok(());
+                    }
+                    Err(ErrorObjectOwned::owned(
+                        SuperchainDAError::ConflictingData as i32,
+                        "initiating message not before inclusion timestamp",
+                        None::<()>,
+                    ))
+                })
+                .unwrap();
+            module
+                .register_method("admin_getFailsafeEnabled", |_, _, _| {
+                    Ok::<_, ErrorObjectOwned>(false)
+                })
+                .unwrap();
+            (url, server.start(module))
+        }
+
+        /// A relay: a tx whose access list declares one executing message.
+        fn relay_tx() -> OpPooledTransaction {
+            let tx: OpTransactionSigned = TxEip1559 {
+                chain_id: 10,
+                gas_limit: 100_000,
+                max_fee_per_gas: 1_000_000_000,
+                to: TxKind::Call(Address::with_last_byte(0x42)),
+                access_list: AccessList(vec![AccessListItem {
+                    address: CROSS_L2_INBOX_ADDRESS,
+                    storage_keys: vec![B256::ZERO],
+                }]),
+                ..Default::default()
+            }
+            .into_signed(Signature::test_signature())
+            .into();
+            let recovered = Recovered::new_unchecked(tx, Address::with_last_byte(1));
+            let len = recovered.encode_2718_len();
+            OpPooledTransaction::new(recovered, len)
+        }
+
+        /// Validates a relay whose message was initiated at `init_timestamp`, on a pool whose
+        /// newest block is at [`HEAD`].
+        async fn validate(
+            init_timestamp: u64,
+        ) -> TransactionValidationOutcome<OpPooledTransaction> {
+            let (url, _filter) = start_filter(init_timestamp).await;
+            let chain_spec =
+                Arc::new(OpChainSpecBuilder::optimism_mainnet().lagoon_activated().build());
+            let tx = relay_tx();
+            let client = MockEthProvider::<OpPrimitives>::new()
+                .with_chain_spec(chain_spec.clone())
+                .with_genesis_block();
+            client.add_account(tx.transaction().signer(), ExtendedAccount::new(0, U256::MAX));
+            let inner =
+                EthTransactionValidatorBuilder::new(client, OpEvmConfig::optimism(chain_spec))
+                    .build(InMemoryBlobStore::default());
+            let validator =
+                OpTransactionValidator::with_block_info(inner, OpL1BlockInfo::default())
+                    .with_interop(InteropFilterClient::builder(vec![url], 10).build().await);
+            validator.update_l1_block_info(
+                &Header { timestamp: HEAD, ..Default::default() },
+                None::<&OpTransactionSigned>,
+            );
+            validator.validate_one(TransactionOrigin::External, tx).await
+        }
+
+        /// A message initiated in the newest block's slot can be included in the next block, so
+        /// the relay is admitted, and its deadline counts from the next block's earliest timestamp.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn admits_message_initiated_at_head_timestamp() {
+            let outcome = validate(HEAD).await;
+
+            let TransactionValidationOutcome::Valid { transaction, .. } = outcome else {
+                panic!("got {outcome:?}");
+            };
+            assert_eq!(
+                transaction.transaction().interop_deadline(),
+                Some(HEAD + 1 + CHECK_ACCESS_LIST_TIMEOUT_SECS)
+            );
+        }
+
+        /// The next block can be as early as `HEAD + 1`, so a message initiated then is rejected.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn rejects_message_initiated_after_head_timestamp() {
+            let outcome = validate(HEAD + 1).await;
+
+            assert!(
+                matches!(outcome, TransactionValidationOutcome::Invalid(..)),
+                "got {outcome:?}"
+            );
         }
     }
 }

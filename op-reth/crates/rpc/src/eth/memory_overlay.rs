@@ -20,16 +20,17 @@ use alloy_primitives::{
 };
 use reth_chain_state::ExecutedBlock;
 use reth_errors::{ProviderError, ProviderResult};
+use reth_evm::BundleState;
 use reth_primitives_traits::{Account, Bytecode, NodePrimitives};
 use reth_storage_api::{
     AccountReader, BlockHashReader, BytecodeReader, HashedPostStateProvider, StateProofProvider,
     StateProvider, StateProviderBox, StateRootProvider, StorageRootProvider,
 };
 use reth_trie::{
-    AccountProof, DecodedMultiProofV2, HashedPostState, HashedStorage, MultiProof,
-    MultiProofTargets, MultiProofTargetsV2, StorageMultiProof, TrieInput, updates::TrieUpdates,
+    AccountProof, DecodedMultiProofV2, HashedPostState, HashedStorage,
+    MultiProofTargetsV2, StorageMultiProof, TrieInputSorted, updates::TrieUpdates,
 };
-use revm::database::BundleState;
+use reth_optimism_trie::TrieInput;
 use std::{borrow::Cow, sync::OnceLock};
 
 /// A state provider that stores references to in-memory blocks along with their state as well as a
@@ -136,29 +137,31 @@ impl<N: NodePrimitives> AccountReader for MemoryOverlayStateProviderRef<'_, N> {
     }
 }
 
+impl<N: NodePrimitives> MemoryOverlayStateProviderRef<'_, N> {
+    /// Layers the in-memory blocks under `input` and computes the root on the historical state.
+    fn root_with_overlay(&self, mut input: TrieInput) -> ProviderResult<(B256, TrieUpdates)> {
+        input.prepend_self(self.trie_input().clone());
+        self.historical.state_root_from_nodes_with_updates(input.into_sorted())
+    }
+}
+
 impl<N: NodePrimitives> StateRootProvider for MemoryOverlayStateProviderRef<'_, N> {
     fn state_root(&self, state: HashedPostState) -> ProviderResult<B256> {
-        self.state_root_from_nodes(TrieInput::from_state(state))
-    }
-
-    fn state_root_from_nodes(&self, mut input: TrieInput) -> ProviderResult<B256> {
-        input.prepend_self(self.trie_input().clone());
-        self.historical.state_root_from_nodes(input)
+        self.root_with_overlay(TrieInput::from_state(state)).map(|(root, _)| root)
     }
 
     fn state_root_with_updates(
         &self,
         state: HashedPostState,
     ) -> ProviderResult<(B256, TrieUpdates)> {
-        self.state_root_from_nodes_with_updates(TrieInput::from_state(state))
+        self.root_with_overlay(TrieInput::from_state(state))
     }
 
     fn state_root_from_nodes_with_updates(
         &self,
-        mut input: TrieInput,
+        input: TrieInputSorted,
     ) -> ProviderResult<(B256, TrieUpdates)> {
-        input.prepend_self(self.trie_input().clone());
-        self.historical.state_root_from_nodes_with_updates(input)
+        self.root_with_overlay(TrieInput::from_sorted(input))
     }
 }
 
@@ -193,26 +196,16 @@ impl<N: NodePrimitives> StorageRootProvider for MemoryOverlayStateProviderRef<'_
 }
 
 impl<N: NodePrimitives> StateProofProvider for MemoryOverlayStateProviderRef<'_, N> {
-    fn proof(
-        &self,
-        mut input: TrieInput,
-        address: Address,
-        slots: &[B256],
-    ) -> ProviderResult<AccountProof> {
-        input.prepend_self(self.trie_input().clone());
-        self.historical.proof(input, address, slots)
+    /// EVM2-TODO: reth v2.12 dropped the trie input from `proof`, so the in-memory blocks cannot be
+    /// layered onto the historical proof. Refuse instead of returning a proof that misses them.
+    fn proof(&self, address: Address, slots: &[B256]) -> ProviderResult<AccountProof> {
+        if !self.in_memory.is_empty() {
+            return Err(ProviderError::UnsupportedProvider);
+        }
+        self.historical.proof(address, slots)
     }
 
-    fn multiproof(
-        &self,
-        mut input: TrieInput,
-        targets: MultiProofTargets,
-    ) -> ProviderResult<MultiProof> {
-        input.prepend_self(self.trie_input().clone());
-        self.historical.multiproof(input, targets)
-    }
-
-    /// Unsupported: since paradigmxyz/reth#27945 `multiproof_v2` takes no [`TrieInput`], so the
+    /// Unsupported: since paradigmxyz/reth#27945 `multiproof_v2` takes no trie input, so the
     /// in-memory blocks cannot be layered onto the historical provider's proof. Its only RPC
     /// caller, `eth_getMultiProof`, is not served on OP.
     fn multiproof_v2(
@@ -223,14 +216,16 @@ impl<N: NodePrimitives> StateProofProvider for MemoryOverlayStateProviderRef<'_,
         Err(ProviderError::UnsupportedProvider)
     }
 
+    /// EVM2-TODO: same limitation as [`Self::proof`].
     fn witness(
         &self,
-        mut input: TrieInput,
         target: HashedPostState,
         mode: reth_trie::ExecutionWitnessMode,
     ) -> ProviderResult<Vec<Bytes>> {
-        input.prepend_self(self.trie_input().clone());
-        self.historical.witness(input, target, mode)
+        if !self.in_memory.is_empty() {
+            return Err(ProviderError::UnsupportedProvider);
+        }
+        self.historical.witness(target, mode)
     }
 }
 
@@ -331,9 +326,9 @@ reth_storage_api::macros::delegate_provider_impls!(MemoryOverlayStateProvider<N>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use evm2::block::bundle_state::{AccountStatus, BundleAccount};
     use reth_ethereum_primitives::EthPrimitives;
     use reth_storage_api::noop::NoopProvider;
-    use revm::database::{AccountStatus, BundleAccount};
 
     #[test]
     fn created_and_destroyed_account_skips_in_memory_trie_aggregation() {

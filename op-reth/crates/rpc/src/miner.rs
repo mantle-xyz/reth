@@ -1,7 +1,7 @@
 //! Miner API extension for OP.
 
 use alloy_primitives::U64;
-use jsonrpsee_core::{RpcResult, async_trait};
+use jsonrpsee_core::RpcResult;
 pub use op_alloy_rpc_jsonrpsee::traits::MinerApiExtServer;
 use reth_metrics::{Metrics, metrics::Gauge};
 use reth_optimism_payload_builder::config::{OpDAConfig, OpGasLimitConfig};
@@ -24,7 +24,6 @@ impl OpMinerExtApi {
     }
 }
 
-#[async_trait]
 impl MinerApiExtServer for OpMinerExtApi {
     /// Handler for `miner_setMaxDASize` RPC method.
     async fn set_max_da_size(&self, max_tx_size: U64, max_block_size: U64) -> RpcResult<bool> {

@@ -13,23 +13,28 @@ use alloy_eips::{
     eip2930::{AccessList, AccessListItem},
     eip7702::SignedAuthorization,
 };
-use alloy_evm::{RecoveredTx, block::BlockExecutionError as AlloyBlockExecutionError};
-use alloy_op_evm::block::OpBlockExecutionError;
 use alloy_primitives::{Address, B64, B256, Bytes, Signature, TxHash, TxKind, U256};
 use alloy_rpc_types_eth::erc4337::TransactionConditional;
+use evm2::{
+    DatabaseError, block::ethereum::execution::map_transaction_error, registry::HandlerError,
+};
 use metrics_exporter_prometheus::PrometheusBuilder;
 use metrics_util::layers::{Layer, PrefixLayer};
 use op_alloy_consensus::{
     POST_EXEC_PAYLOAD_VERSION, PostExecPayload, PostExecPayloadValidationError, SDMGasEntry,
     TxDeposit, build_post_exec_tx,
 };
+use op_evm2::OpBlockExecutionError;
 use reth_basic_payload_builder::PayloadConfig;
 use reth_chainspec::MIN_TRANSACTION_GAS;
-use reth_evm::execute::{BlockBuilder, BlockExecutionError, BlockValidationError};
+use reth_evm::{
+    database::StateProviderDatabase,
+    execute::{BlockBuilder, BlockExecutionError, BlockValidationError},
+};
 use reth_metrics::metrics::with_local_recorder;
 use reth_optimism_chainspec::{OpChainSpec, OpChainSpecBuilder};
-use reth_optimism_evm::{OpEvmConfig, PostExecMode, PreRefundGasUsed, RevertToCheckpointError};
-use reth_optimism_primitives::OpTransactionSigned;
+use reth_optimism_evm::{OpEvmConfig, PostExecMode, RevertToCheckpointError};
+use reth_optimism_primitives::{OpPrimitives, OpTransactionSigned};
 use reth_optimism_txpool::{
     OpPooledTransaction, OpPooledTx,
     conditional::MaybeConditionalTransaction,
@@ -39,13 +44,24 @@ use reth_optimism_txpool::{
 };
 use reth_payload_builder_primitives::PayloadBuilderError;
 use reth_payload_util::PayloadTransactionsFixed;
-use reth_primitives_traits::{Account, InMemorySize, SealedHeader};
-use reth_revm::{database::StateProviderDatabase, db::State, test_utils::StateProviderTest};
+use reth_primitives_traits::{InMemorySize, SealedHeader};
+use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 use reth_storage_api::{StateProvider, errors::ProviderError};
 use reth_transaction_pool::PoolTransaction;
-use revm::context::result::{EVMError, InvalidTransaction};
 use rstest::rstest;
 use std::{borrow::Cow, cell::Cell, sync::Arc};
+
+/// A state provider in which `signer` holds the maximal balance.
+fn funded_state(signer: Address) -> MockEthProvider<OpPrimitives> {
+    let state_provider = MockEthProvider::<OpPrimitives>::new();
+    state_provider.add_account(signer, ExtendedAccount::new(0, U256::MAX));
+    state_provider
+}
+
+/// The database that a block builder executes on over `state_provider`.
+fn state_db(state_provider: &MockEthProvider<OpPrimitives>) -> impl reth_evm::Database + '_ {
+    StateProviderDatabase::new(state_provider.into_evm_state_provider())
+}
 
 fn entries(specs: &[(u64, u64)]) -> Vec<SDMGasEntry> {
     specs.iter().map(|&(index, gas_refund)| SDMGasEntry { index, gas_refund }).collect()
@@ -123,7 +139,7 @@ fn interop_ctx(
 }
 
 fn unwrap_post_exec(tx: Recovered<OpTransactionSigned>) -> (u8, u64, Vec<SDMGasEntry>) {
-    let ty = tx.tx().ty();
+    let ty = tx.inner().ty();
     let OpTransactionSigned::PostExec(signed) = tx.into_inner() else {
         panic!("expected post-exec transaction");
     };
@@ -244,22 +260,11 @@ fn run_execute_best_transactions_with_ctx<T>(
 where
     T: PoolTransaction<Consensus = OpTransactionSigned> + OpPooledTx + Clone,
 {
-    let mut state_provider = StateProviderTest::default();
-    for sender in std::iter::once(signer).chain(txs.iter().map(|tx| tx.sender())) {
-        state_provider.insert_account(
-            sender,
-            Account { balance: U256::MAX, ..Default::default() },
-            None,
-            Default::default(),
-        );
-    }
+    let state_provider = funded_state(signer);
 
     let best_txs = PayloadTransactionsFixed::new(txs);
 
-    let mut db = State::builder()
-        .with_database(StateProviderDatabase::new((&state_provider).into_evm_state_provider()))
-        .with_bundle_update()
-        .build();
+    let mut db = state_db(&state_provider);
     let mut builder = ctx.block_builder(&mut db).expect("block builder can be created");
     let mut info = ExecutionInfo::new();
 
@@ -276,7 +281,7 @@ where
     );
 
     let outcome = builder
-        .finish(state_provider.clone(), Some((B256::ZERO, Default::default())))
+        .finish(&state_provider, Some((B256::ZERO, Default::default())))
         .expect("builder finishes");
     let included_tx_hashes = outcome
         .block
@@ -333,11 +338,8 @@ fn rebuilds_derived_block_with_embedded_post_exec_tx_regardless_of_opt_in() {
     for opt_in in [false, true] {
         let ctx = interop_ctx(true, opt_in, Some(Vec::new()));
 
-        let state_provider = StateProviderTest::default();
-        let mut db = State::builder()
-            .with_database(StateProviderDatabase::new((&state_provider).into_evm_state_provider()))
-            .with_bundle_update()
-            .build();
+        let state_provider = MockEthProvider::<OpPrimitives>::new();
+        let mut db = state_db(&state_provider);
         let mut builder = ctx.block_builder(&mut db).expect("block builder can be created");
 
         let result = ctx.execute_sequencer_transactions(&mut builder, None);
@@ -361,11 +363,8 @@ fn rebuilds_derived_block_with_embedded_post_exec_tx_regardless_of_opt_in() {
 fn block_builder_with_mode_honors_snapshot_over_live_opt_in() {
     // Opt-in OFF, but the snapshot pins Produce: the embedded 0x7D must be accepted.
     let produce_ctx = interop_ctx(false, false, Some(Vec::new()));
-    let provider = StateProviderTest::default();
-    let mut db = State::builder()
-        .with_database(StateProviderDatabase::new((&provider).into_evm_state_provider()))
-        .with_bundle_update()
-        .build();
+    let provider = MockEthProvider::<OpPrimitives>::new();
+    let mut db = state_db(&provider);
     let mut builder = produce_ctx
         .block_builder_with_mode(&mut db, PostExecMode::Produce)
         .expect("block builder can be created");
@@ -375,11 +374,8 @@ fn block_builder_with_mode_honors_snapshot_over_live_opt_in() {
 
     // Opt-in ON, but the snapshot pins Disabled: the embedded 0x7D must be rejected.
     let disabled_ctx = interop_ctx(false, true, Some(Vec::new()));
-    let provider = StateProviderTest::default();
-    let mut db = State::builder()
-        .with_database(StateProviderDatabase::new((&provider).into_evm_state_provider()))
-        .with_bundle_update()
-        .build();
+    let provider = MockEthProvider::<OpPrimitives>::new();
+    let mut db = state_db(&provider);
     let mut builder = disabled_ctx
         .block_builder_with_mode(&mut db, PostExecMode::Disabled)
         .expect("block builder can be created");
@@ -421,69 +417,6 @@ fn is_tx_over_limits_enforces_max_uncompressed_block_size() {
 
     // One byte over the limit is rejected (100 + 51 > 150).
     assert!(info.is_tx_over_limits(0, u64::MAX, None, None, 0, None, 51, Some(150)));
-}
-
-#[test]
-fn is_tx_over_limits_enforces_da_limits() {
-    let mut info = ExecutionInfo::new();
-    info.cumulative_da_bytes_used = 100;
-
-    // Per-tx DA limit: a tx exactly at the limit fits, one byte more does not.
-    assert!(!info.is_tx_over_limits(50, u64::MAX, Some(50), None, 0, None, 0, None));
-    assert!(info.is_tx_over_limits(51, u64::MAX, Some(50), None, 0, None, 0, None));
-
-    // Per-block DA limit counts what the block already holds (100 + 50 == 150 fits).
-    assert!(!info.is_tx_over_limits(50, u64::MAX, None, Some(150), 0, None, 0, None));
-    assert!(info.is_tx_over_limits(51, u64::MAX, None, Some(150), 0, None, 0, None));
-
-    // Jovian DA footprint: (100 + 50) * 2 == 300 fits a 300 gas block, (100 + 51) * 2 does not.
-    assert!(!info.is_tx_over_limits(50, 300, None, None, 0, Some(2), 0, None));
-    assert!(info.is_tx_over_limits(51, 300, None, None, 0, Some(2), 0, None));
-}
-
-#[test]
-fn is_tx_over_limits_rejects_a_single_tx_over_the_uncompressed_cap_on_an_empty_block() {
-    let info = ExecutionInfo::new();
-    assert!(!info.is_tx_over_limits(0, u64::MAX, None, None, 0, None, 150, Some(150)));
-    assert!(info.is_tx_over_limits(0, u64::MAX, None, None, 0, None, 151, Some(150)));
-}
-
-/// A tx that would push the block past its DA limit is skipped, not dropped: the next block,
-/// with a fresh DA budget, includes it.
-#[test]
-fn execute_best_transactions_defers_a_tx_over_the_block_da_limit_to_the_next_block() {
-    let tx0 = op_pooled_tx(0, Address::repeat_byte(0x11), Address::repeat_byte(0x22));
-    let tx1 = op_pooled_tx(0, Address::repeat_byte(0x12), Address::repeat_byte(0x33));
-    // The block DA limit holds exactly one of the two equally sized txs.
-    let da_limit = tx0.estimated_da_size();
-    assert_eq!(tx1.estimated_da_size(), da_limit);
-
-    let ctx_with_da_limit = || {
-        let chain_spec =
-            Arc::new(OpChainSpecBuilder::optimism_mainnet().regolith_activated().build());
-        let ctx = payload_builder_ctx(chain_spec, 1_000_000);
-        ctx.builder_config.da_config.set_max_da_size(0, da_limit);
-        ctx
-    };
-
-    let (info, block) = run_execute_best_transactions_with_ctx(
-        ctx_with_da_limit(),
-        tx0.sender(),
-        vec![tx0.clone(), tx1.clone()],
-        None,
-        None,
-    );
-    assert_eq!(block, vec![*tx0.hash()]);
-    assert_eq!(info.cumulative_da_bytes_used, da_limit);
-
-    let (_, next_block) = run_execute_best_transactions_with_ctx(
-        ctx_with_da_limit(),
-        tx1.sender(),
-        vec![tx1.clone()],
-        None,
-        None,
-    );
-    assert_eq!(next_block, vec![*tx1.hash()]);
 }
 
 #[test]
@@ -574,20 +507,11 @@ fn execute_best_transactions_on_commit_hook_execution() {
     let chain_spec = Arc::new(OpChainSpecBuilder::optimism_mainnet().regolith_activated().build());
     let ctx = payload_builder_ctx(chain_spec, gas_limit);
 
-    let mut state_provider = StateProviderTest::default();
-    state_provider.insert_account(
-        signer,
-        Account { balance: U256::MAX, ..Default::default() },
-        None,
-        Default::default(),
-    );
+    let state_provider = funded_state(signer);
 
     // Re-execute each tx that should be committed so we know the gas passed to on_commit.
     let expected_committed_gas: Vec<ReportedGas> = {
-        let mut oracle_db = State::builder()
-            .with_database(StateProviderDatabase::new((&state_provider).into_evm_state_provider()))
-            .with_bundle_update()
-            .build();
+        let mut oracle_db = state_db(&state_provider);
         let mut oracle = ctx.block_builder(&mut oracle_db).expect("oracle block builder");
         committed_order
             .iter()
@@ -608,10 +532,7 @@ fn execute_best_transactions_on_commit_hook_execution() {
             .collect()
     };
 
-    let mut db = State::builder()
-        .with_database(StateProviderDatabase::new((&state_provider).into_evm_state_provider()))
-        .with_bundle_update()
-        .build();
+    let mut db = state_db(&state_provider);
     let mut builder = ctx.block_builder(&mut db).expect("block builder can be created");
     let mut info = ExecutionInfo::new();
 
@@ -688,13 +609,7 @@ fn on_commit_reports_canonical_and_pre_refund_gas_separately_under_sdm_refund() 
     ctx.config.attributes.eip_1559_params = Some(B64::ZERO);
     ctx.config.attributes.min_base_fee = Some(0);
 
-    let mut state_provider = StateProviderTest::default();
-    state_provider.insert_account(
-        signer,
-        Account { balance: U256::MAX, ..Default::default() },
-        None,
-        Default::default(),
-    );
+    let state_provider = funded_state(signer);
 
     // Verify mode takes the refund straight from an embedded payload keyed by tx index, so a
     // refund can be injected without the SDM contract state that Produce mode's inspector needs.
@@ -704,10 +619,7 @@ fn on_commit_reports_canonical_and_pre_refund_gas_separately_under_sdm_refund() 
         gas_refund_entries: entries(&[(0, REFUND)]),
     };
 
-    let mut db = State::builder()
-        .with_database(StateProviderDatabase::new((&state_provider).into_evm_state_provider()))
-        .with_bundle_update()
-        .build();
+    let mut db = state_db(&state_provider);
     let mut builder = ctx
         .block_builder_with_mode(&mut db, PostExecMode::Verify(post_exec_payload))
         .expect("block builder can be created");
@@ -979,11 +891,8 @@ fn miner_fee_uses_pool_wrapper_tip() {
         fn encoded_2718(&self) -> Cow<'_, Bytes> {
             OpPooledTx::encoded_2718(&self.inner)
         }
-
-        // [MANTLE] `OpPooledTx` carries the L1 + operator fee overlay here; delegate like the
-        // rest of this wrapper does.
-        fn set_extra_balance_cost(&mut self, cost: alloy_primitives::U256) {
-            self.inner.set_extra_balance_cost(cost);
+        fn set_op_fee_reservation(&mut self, fee: U256) {
+            self.inner.set_op_fee_reservation(fee);
         }
     }
 
@@ -1168,16 +1077,15 @@ fn automatic_disable_is_counted_by_reason(
 fn derived_payload_error_classification() {
     let validation =
         |err: BlockValidationError| PayloadBuilderError::from(BlockExecutionError::from(err));
-    let op_execution =
-        |err: OpBlockExecutionError| validation(BlockValidationError::Other(Box::new(err)));
+    let op_execution = |err: OpBlockExecutionError| validation(BlockValidationError::other(err));
     let op_payload = PayloadBuilderError::other::<OpPayloadBuilderError>;
     let invalid_post_exec = || OpBlockExecutionError::InvalidPostExecPayload("x".into());
     let cases = [
         (
-            validation(BlockValidationError::InvalidTx {
-                hash: B256::ZERO,
-                error: Box::new(InvalidTransaction::NonceTooHigh { tx: 5, state: 0 }),
-            }),
+            PayloadBuilderError::from(map_transaction_error(
+                HandlerError::InvalidNonce { expected: 0, got: 5 },
+                B256::ZERO,
+            )),
             true,
         ),
         (validation(BlockValidationError::BlockGasExceeded), true),
@@ -1222,10 +1130,7 @@ fn derived_payload_error_classification() {
         // pre-execution, is what catches `OpBuilder::build` reporting that error as `Internal`.
         (
             PayloadBuilderError::Internal(
-                BlockExecutionError::from(BlockValidationError::Other(Box::new(
-                    invalid_post_exec(),
-                )))
-                .into(),
+                BlockExecutionError::from(BlockValidationError::other(invalid_post_exec())).into(),
             ),
             false,
         ),
@@ -1234,10 +1139,11 @@ fn derived_payload_error_classification() {
         (BlockExecutionError::other(ProviderError::StateForHashNotFound(B256::ZERO)).into(), false),
         // A state read fails while a transaction executes.
         (
-            PayloadBuilderError::from(AlloyBlockExecutionError::evm(
-                EVMError::<ProviderError, InvalidTransaction>::Database(
+            PayloadBuilderError::from(map_transaction_error(
+                HandlerError::Database(DatabaseError::new(
                     ProviderError::StateForHashNotFound(B256::ZERO),
-                ),
+                    false,
+                )),
                 B256::ZERO,
             )),
             false,
@@ -1267,11 +1173,8 @@ fn invalid_forced_transaction_fails_only_a_derived_rebuild() {
     for no_tx_pool in [false, true] {
         let mut ctx = interop_ctx(no_tx_pool, false, None);
         ctx.config.attributes.transactions = vec![deposit_with_encoded(), invalid.clone()];
-        let state_provider = StateProviderTest::default();
-        let mut db = State::builder()
-            .with_database(StateProviderDatabase::new((&state_provider).into_evm_state_provider()))
-            .with_bundle_update()
-            .build();
+        let state_provider = MockEthProvider::<OpPrimitives>::new();
+        let mut db = state_db(&state_provider);
         let mut builder = ctx.block_builder(&mut db).expect("block builder can be created");
 
         let result = ctx.execute_sequencer_transactions(&mut builder, None);

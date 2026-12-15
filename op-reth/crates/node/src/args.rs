@@ -213,10 +213,11 @@ pub struct RollupArgs {
     /// HTTP endpoint(s) for the interop filter, used to validate the interop messages referenced
     /// by incoming transactions. Repeat the flag to configure multiple endpoints; each check is
     /// fanned out to all of them and combined by quorum agreement (see
-    /// `--rollup.interop-min-responses`). When none are set, interop transaction validation is
-    /// disabled: a node that builds blocks will then include transactions carrying invalid
-    /// interop messages, producing invalid blocks. It is only safe to leave this unset on nodes
-    /// that do not build blocks.
+    /// `--rollup.interop-min-responses`). When none are set and the chain schedules interop, the
+    /// txpool rejects interop transactions, as a filter that rejects all of them would, so the
+    /// node neither includes them in blocks nor relays them to peers. Forwarding to
+    /// `--rollup.sequencer` is unaffected. Set this on block builders and on every node on the
+    /// ingress path to one.
     #[arg(long = "rollup.interop-http", value_name = "INTEROP_HTTP_URL")]
     pub interop_http: Vec<String>,
 
@@ -254,16 +255,6 @@ pub struct RollupArgs {
         value_name = "HISTORICAL_HTTP_URL"
     )]
     pub historical_rpc: Option<String>,
-
-    // [MANTLE] Nodes initialised from a state snapshot have no usable blocks up to the anchor.
-    /// First block served from the local database when `--rollup.historicalrpc` is set.
-    /// Requests for earlier blocks go to the historical endpoint.
-    ///
-    /// For a database initialised from a state snapshot, this is the block after the snapshot
-    /// anchor. Defaults to 87,370,343 on Mantle mainnet (anchor 87,370,342) and to the Bedrock
-    /// block on other chains. 0 turns forwarding off.
-    #[arg(long = "rollup.historicalrpc.cutoff", value_name = "BLOCK", requires = "historical_rpc")]
-    pub historical_rpc_cutoff: Option<u64>,
 
     /// Minimum suggested priority fee (tip) in wei, default `1_000_000`
     #[arg(long, default_value_t = 1_000_000)]
@@ -365,7 +356,6 @@ impl Default for RollupArgs {
             interop_safety_level: SafetyLevel::CrossUnsafe,
             sequencer_headers: Vec::new(),
             historical_rpc: None,
-            historical_rpc_cutoff: None,
             min_suggested_priority_fee: 1_000_000,
             max_uncompressed_block_size: None,
             flashblocks_url: None,
@@ -528,32 +518,6 @@ mod tests {
         ])
         .args;
         assert_eq!(args, expected_args);
-    }
-
-    /// [MANTLE] The cutoff overrides the chain default and needs a historical endpoint.
-    #[test]
-    fn test_parse_historical_rpc_cutoff() {
-        let expected_args = RollupArgs {
-            historical_rpc: Some("http://history:8545".into()),
-            historical_rpc_cutoff: Some(90_000_001),
-            ..Default::default()
-        };
-        let args = CommandParser::<RollupArgs>::parse_from([
-            "reth",
-            "--rollup.historicalrpc",
-            "http://history:8545",
-            "--rollup.historicalrpc.cutoff",
-            "90000001",
-        ])
-        .args;
-        assert_eq!(args, expected_args);
-
-        let missing_endpoint = CommandParser::<RollupArgs>::try_parse_from([
-            "reth",
-            "--rollup.historicalrpc.cutoff",
-            "90000001",
-        ]);
-        assert!(missing_endpoint.is_err());
     }
 
     #[test]

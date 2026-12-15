@@ -22,17 +22,6 @@ where
     Eth: FullEthApi + 'static,
     P: OpProofsStore + Clone + 'a,
 {
-    /// Acquires a permit from the eth API's tracing-task semaphore (`--rpc.proof-permits`).
-    ///
-    /// `eth_getProof` on the sidecar is otherwise unbounded: the stock reth path and the Mantle
-    /// `rpc-ext` override both take this permit before walking the trie, so hold it here too to
-    /// cap how many historical-proof walks run at once.
-    pub async fn acquire_tracing_permit(
-        &self,
-    ) -> Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError> {
-        self.eth_api.acquire_owned_tracing().await
-    }
-
     /// Creates a state provider for the given block id.
     pub async fn state_provider(
         &'a self,
@@ -58,7 +47,7 @@ where
 
 /// Resolves `block_id` to a canonical block number inside the proofs storage window.
 ///
-/// UPSTREAM-MIRROR(copy): reth@op-v2.8.1-0
+/// UPSTREAM-MIRROR(copy): reth@rev:28a437c
 /// `reth_rpc_eth_api::helpers::state::EthState::ensure_within_proof_window`
 ///
 /// Stands in for upstream's check in the historical `eth_getProof` path. Both resolve the block

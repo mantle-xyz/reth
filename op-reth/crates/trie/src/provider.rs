@@ -1,5 +1,7 @@
 //! Provider for external proofs storage
 
+use crate::trie_input::TrieInput;
+use reth_trie_common::TrieInputSorted;
 use crate::{
     OpProofsHashedAccountCursorFactory, OpProofsProviderRO, OpProofsStorageError,
     proof::{
@@ -7,15 +9,11 @@ use crate::{
         DatabaseTrieWitness,
     },
 };
-use alloy_primitives::keccak256;
+use alloy_primitives::{Address, B256, BlockNumber, Bytes, StorageValue, keccak256};
 use reth_primitives_traits::{Account, Bytecode};
 use reth_provider::{
     AccountReader, BlockHashReader, BytecodeReader, HashedPostStateProvider, ProviderError,
     ProviderResult, StateProofProvider, StateProvider, StateRootProvider, StorageRootProvider,
-};
-use reth_revm::{
-    db::BundleState,
-    primitives::{Address, B256, Bytes, StorageValue, alloy_primitives::BlockNumber},
 };
 use reth_trie::{
     ExecutionWitnessMode, StateRoot, StorageRoot,
@@ -25,8 +23,7 @@ use reth_trie::{
 };
 use reth_trie_common::{
     AccountProof, DecodedMultiProofV2, HashedPostState, HashedStorage, KeccakKeyHasher, MultiProof,
-    MultiProofTargets, MultiProofTargetsV2, StorageMultiProof, StorageProof, TrieInput,
-    updates::TrieUpdates,
+    MultiProofTargets, MultiProofTargetsV2, StorageMultiProof, StorageProof, bundle_state::BundleState, updates::TrieUpdates,
 };
 use std::fmt::Debug;
 
@@ -117,16 +114,74 @@ impl<'a, P> BlockHashReader for OpProofsStateProviderRef<'a, P> {
     }
 }
 
+impl<'a, P> OpProofsStateProviderRef<'a, P>
+where
+    P: OpProofsProviderRO + Clone,
+{
+    /// Computes the state root from the cached nodes and overlay state in `input`.
+    pub fn state_root_from_nodes(&self, input: TrieInput) -> ProviderResult<B256> {
+        Ok(StateRoot::overlay_root_from_nodes(self.provider.clone(), self.block_number, input)?)
+    }
+
+    /// Computes the state root and trie updates from the cached nodes and overlay state in
+    /// `input`.
+    pub fn state_root_from_trie_input_with_updates(
+        &self,
+        input: TrieInput,
+    ) -> ProviderResult<(B256, TrieUpdates)> {
+        Ok(StateRoot::overlay_root_from_nodes_with_updates(
+            self.provider.clone(),
+            self.block_number,
+            input,
+        )?)
+    }
+
+    /// Account proof against the overlay in `input`.
+    pub fn proof_with_input(
+        &self,
+        input: TrieInput,
+        address: Address,
+        slots: &[B256],
+    ) -> ProviderResult<AccountProof> {
+        Proof::overlay_account_proof(
+            self.provider.clone(),
+            self.block_number,
+            input,
+            address,
+            slots,
+        )
+        .map_err(ProviderError::from)
+    }
+
+    /// Multiproof against the overlay in `input`.
+    pub fn multiproof(
+        &self,
+        input: TrieInput,
+        targets: MultiProofTargets,
+    ) -> ProviderResult<MultiProof> {
+        Proof::overlay_multiproof(self.provider.clone(), self.block_number, input, targets)
+            .map_err(ProviderError::from)
+    }
+
+    /// Trie witness for `target` against the overlay in `input`.
+    pub fn witness_with_input(
+        &self,
+        input: TrieInput,
+        target: HashedPostState,
+        _mode: ExecutionWitnessMode,
+    ) -> ProviderResult<Vec<Bytes>> {
+        TrieWitness::overlay_witness(self.provider.clone(), self.block_number, input, target)
+            .map_err(ProviderError::from)
+            .map(|hm| hm.into_values().collect())
+    }
+}
+
 impl<'a, P> StateRootProvider for OpProofsStateProviderRef<'a, P>
 where
     P: OpProofsProviderRO + Clone,
 {
     fn state_root(&self, state: HashedPostState) -> ProviderResult<B256> {
         Ok(StateRoot::overlay_root(self.provider.clone(), self.block_number, state)?)
-    }
-
-    fn state_root_from_nodes(&self, input: TrieInput) -> ProviderResult<B256> {
-        Ok(StateRoot::overlay_root_from_nodes(self.provider.clone(), self.block_number, input)?)
     }
 
     fn state_root_with_updates(
@@ -138,13 +193,9 @@ where
 
     fn state_root_from_nodes_with_updates(
         &self,
-        input: TrieInput,
+        input: TrieInputSorted,
     ) -> ProviderResult<(B256, TrieUpdates)> {
-        Ok(StateRoot::overlay_root_from_nodes_with_updates(
-            self.provider.clone(),
-            self.block_number,
-            input,
-        )?)
+        self.state_root_from_trie_input_with_updates(TrieInput::from_sorted(input))
     }
 }
 
@@ -194,29 +245,8 @@ impl<'a, P> StateProofProvider for OpProofsStateProviderRef<'a, P>
 where
     P: OpProofsProviderRO + Clone,
 {
-    fn proof(
-        &self,
-        input: TrieInput,
-        address: Address,
-        slots: &[B256],
-    ) -> ProviderResult<AccountProof> {
-        Proof::overlay_account_proof(
-            self.provider.clone(),
-            self.block_number,
-            input,
-            address,
-            slots,
-        )
-        .map_err(ProviderError::from)
-    }
-
-    fn multiproof(
-        &self,
-        input: TrieInput,
-        targets: MultiProofTargets,
-    ) -> ProviderResult<MultiProof> {
-        Proof::overlay_multiproof(self.provider.clone(), self.block_number, input, targets)
-            .map_err(ProviderError::from)
+    fn proof(&self, address: Address, slots: &[B256]) -> ProviderResult<AccountProof> {
+        self.proof_with_input(TrieInput::default(), address, slots)
     }
 
     fn multiproof_v2(
@@ -231,13 +261,10 @@ where
 
     fn witness(
         &self,
-        input: TrieInput,
         target: HashedPostState,
-        _mode: ExecutionWitnessMode,
+        mode: ExecutionWitnessMode,
     ) -> ProviderResult<Vec<Bytes>> {
-        TrieWitness::overlay_witness(self.provider.clone(), self.block_number, input, target)
-            .map_err(ProviderError::from)
-            .map(|hm| hm.into_values().collect())
+        self.witness_with_input(TrieInput::default(), target, mode)
     }
 }
 
@@ -245,7 +272,7 @@ impl<'a, P> HashedPostStateProvider for OpProofsStateProviderRef<'a, P>
 where
     P: OpProofsProviderRO + Clone,
 {
-    /// UPSTREAM-MIRROR(copy): reth@op-v2.8.1-0
+    /// UPSTREAM-MIRROR(copy): reth@rev:28a437c
     /// `reth_provider::LatestStateProviderRef::hashed_post_state`
     ///
     /// Mirrors the hashing/zeroing sequence, using historical OP proofs cursors instead of

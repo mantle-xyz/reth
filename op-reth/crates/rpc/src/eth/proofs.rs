@@ -8,7 +8,6 @@ use alloy_eips::BlockId;
 use alloy_primitives::Address;
 use alloy_rpc_types_eth::EIP1186AccountProofResponse;
 use alloy_serde::JsonStorageKey;
-use async_trait::async_trait;
 use jsonrpsee::proc_macros::rpc;
 use jsonrpsee_core::RpcResult;
 use jsonrpsee_types::error::ErrorObject;
@@ -22,7 +21,7 @@ use reth_rpc_server_types::constants::DEFAULT_MAX_PROOF_SLOTS;
 
 /// The `eth_` proof methods served from the historical proofs storage.
 ///
-/// UPSTREAM-MIRROR(set): reth@op-v2.8.1-0 `reth_rpc_eth_api::EthApi`
+/// UPSTREAM-MIRROR(set): reth@rev:28a437c `reth_rpc_eth_api::EthApi`
 ///
 /// Re-declares the proof methods that are answered from historical proofs rather than live state.
 /// A proof method added to upstream's `EthApi` produces no diff here, so diff the two method sets
@@ -44,7 +43,7 @@ pub trait EthApiOverride {
 
 /// Rejects a proof request for more storage keys than [`DEFAULT_MAX_PROOF_SLOTS`].
 ///
-/// UPSTREAM-MIRROR(copy): reth@op-v2.8.1-0
+/// UPSTREAM-MIRROR(copy): reth@rev:28a437c
 /// `reth_rpc_eth_api::helpers::state::EthState::get_proof`
 ///
 /// Copies the key-count check that opens upstream's `get_proof` (paradigmxyz/reth#27716), which
@@ -80,7 +79,7 @@ where
         Self { eth_api, preimage_store, metrics: EthApiExtMetrics::default() }
     }
 
-    /// UPSTREAM-MIRROR(copy): reth@op-v2.8.1-0
+    /// UPSTREAM-MIRROR(copy): reth@rev:28a437c
     /// `reth_rpc_eth_api::helpers::state::EthState::get_proof`
     ///
     /// Uses the OP proofs-history state provider while preserving upstream permit and blocking-task
@@ -123,20 +122,14 @@ where
                     .map_err(Eth::Error::from_eth_err)?;
                 let storage_keys = keys.iter().map(|key| key.as_b256()).collect::<Vec<_>>();
                 let proof = state
-                    .proof(Default::default(), address, &storage_keys)
+                    .proof(address, &storage_keys)
                     .map_err(Eth::Error::from_eth_err)?;
-
-                // [MANTLE] geth returns B256::ZERO for codeHash and storageHash on an account
-                // that does not exist, where reth returns KECCAK_EMPTY / EMPTY_ROOT_HASH. Mantle
-                // follows geth, so the exclusion-proof shape stays the one op-geth clients
-                // already parse.
                 Ok(proof.into_eip1186_response_with(keys, true))
             })
             .await
     }
 }
 
-#[async_trait]
 impl<Eth, P> EthApiOverrideServer for EthApiExt<Eth, P>
 where
     Eth: FullEthApi + Send + Sync + 'static,

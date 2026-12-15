@@ -9,6 +9,13 @@ use reth_optimism_chainspec::OpChainSpec;
 use reth_optimism_forks::OpHardforks;
 use reth_optimism_primitives::{DepositReceipt, OpReceipt};
 
+/// Whether the receipt root at `timestamp` omits the deposit nonce of deposit receipts, which is
+/// the case between Regolith and Canyon.
+pub(crate) fn receipt_root_strips_deposit_nonce(chain_spec: &OpChainSpec, timestamp: u64) -> bool {
+    chain_spec.is_regolith_active_at_timestamp(timestamp) &&
+        !chain_spec.is_canyon_active_at_timestamp(timestamp)
+}
+
 /// Calculates the receipt root for a header.
 pub fn calculate_receipt_root_optimism(
     receipts: &[ReceiptWithBloom<&OpReceipt>],
@@ -20,32 +27,13 @@ pub fn calculate_receipt_root_optimism(
     // encoding. In the Regolith Hardfork, we must strip the deposit nonce from the
     // receipts before calculating the receipt root. This was corrected in the Canyon
     // hardfork.
-    //
-    // [MANTLE] Mantle always strips deposit_nonce and deposit_receipt_version from deposit
-    // receipts before computing the trie root, regardless of hardfork stage.
-    // This is necessary because Mantle delays Canyon activation to the Arsia timestamp
-    // (while Ecotone is already active at Skadi). After Arsia, the upstream condition
-    // `is_regolith && !is_canyon` becomes false and would stop stripping — but Mantle's
-    // receipt encoding still requires it. Unconditional strip is safe: for pre-Regolith
-    // blocks the fields are already None (no-op).
-    let is_mantle = chain_spec.is_mantle();
-    let should_strip = if is_mantle {
-        true
-    } else {
-        chain_spec.is_regolith_active_at_timestamp(timestamp) &&
-            !chain_spec.is_canyon_active_at_timestamp(timestamp)
-    };
-
-    if should_strip {
+    if receipt_root_strips_deposit_nonce(chain_spec, timestamp) {
         let receipts = receipts
             .iter()
             .map(|receipt| {
                 let mut receipt = receipt.clone().map_receipt(|r| r.clone());
                 if let Some(receipt) = receipt.receipt.as_deposit_receipt_mut() {
                     receipt.deposit_nonce = None;
-                    if is_mantle {
-                        receipt.deposit_receipt_version = None;
-                    }
                 }
                 receipt
             })
