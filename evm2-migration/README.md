@@ -42,10 +42,13 @@ ported.
    | reth-trie-common | reth#28091 |
    | alloy-evm | alloy-rs/evm#444; reth v2.12.1 no longer depends on alloy-evm |
 
-3. **`mantle-xyz/revm` `v120-mantle.1`** (Mantle fee model, op-geth parity): to be expressed in op-evm2.
+3. **Mantle execution rules**, to be ported to op-evm2. They live in mantle-v2's `rust/op-revm`
+   (`handler.rs`, `l1block.rs`, `transaction/bvm_eth.rs`, `spec.rs`, `precompiles.rs`) and
+   `rust/alloy-op-evm` (`env.rs`, `block/mod.rs`, `block/hoodi_bvm_upgrade.rs`). Not in the revm fork:
+   `mantle-xyz/revm` `v120-mantle.1` differs from upstream v120 in three source files (`result.rs`,
+   `gas.rs`, `alloydb.rs`), none of which changes execution results. `rust/MANTLE_CHANGES.md` §2.1,
+   §2.5 and §3.7b in mantle-v2 still describe the older fork and are out of date.
 4. **`mantle-xyz/revm-inspectors` `v0.44.3-mantle.1`**: to be compared against evm2-inspectors.
-5. **Mantle execution rules** in mantle-v2 `op-revm` and `alloy-op-evm`: to be ported to op-evm2
-   (see `rust/MANTLE_CHANGES.md` in mantle-v2).
 
 ## Build status
 
@@ -53,7 +56,7 @@ ported.
 
 | Crates | Status |
 |-|-|
-| op-evm2 (mantle-v2) | passes |
+| op-evm2 (mantle-v2) | library passes; its tests do not compile: they are written against upstream op-revm (no BVM_ETH deposit fields, a 3-argument `operator_fee_charge`, `encoded_tx_da_footprint`) and map only upstream's OP forks, not Arsia. They need porting before they can compare op-evm2 with Mantle's op-revm |
 | op-reth: every crate and the `op-reth` binary | passes |
 | mantle-reth: chainspec, flashblocks-types, eth-api, ws-proxy | passes |
 | mantle-reth-flashblocks | 41 errors: its execution code still uses the revm `Evm` API (`DB`/`Tx`/`HaltReason` associated types, `db_mut`, `CacheDB` helpers, `op_revm::L1BlockInfo`, `reth_revm`) |
