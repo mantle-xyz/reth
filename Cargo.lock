@@ -423,7 +423,7 @@ dependencies = [
 [[package]]
 name = "alloy-op-evm"
 version = "0.32.0"
-source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#e975e07d8ceca3b96026e96febc750adf5a2a969"
+source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#0bedfb5698408351f45a7d6517b5ded577e9d8d8"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -440,7 +440,7 @@ dependencies = [
 [[package]]
 name = "alloy-op-hardforks"
 version = "0.5.0"
-source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#e975e07d8ceca3b96026e96febc750adf5a2a969"
+source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#0bedfb5698408351f45a7d6517b5ded577e9d8d8"
 dependencies = [
  "alloy-chains",
  "alloy-hardforks",
@@ -1040,7 +1040,7 @@ version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
 dependencies = [
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1051,7 +1051,7 @@ checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2931,7 +2931,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccc2776f0c61eca1ca32528f85548abd1a4be8fb53d1b21c013e4f18da1e7090"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -3376,7 +3376,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3889,7 +3889,7 @@ dependencies = [
  "log",
  "rustversion",
  "windows-link 0.1.3",
- "windows-result 0.4.1",
+ "windows-result 0.3.4",
 ]
 
 [[package]]
@@ -4346,7 +4346,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.62.2",
+ "windows-core 0.61.2",
 ]
 
 [[package]]
@@ -5990,7 +5990,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6193,7 +6193,7 @@ checksum = "cfe21416a02c693fb9f980befcb230ecc70b0b3d1cc4abf88b9675c4c1457f0c"
 [[package]]
 name = "op-alloy"
 version = "2.0.0"
-source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#e975e07d8ceca3b96026e96febc750adf5a2a969"
+source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#0bedfb5698408351f45a7d6517b5ded577e9d8d8"
 dependencies = [
  "op-alloy-consensus",
 ]
@@ -6201,7 +6201,7 @@ dependencies = [
 [[package]]
 name = "op-alloy-consensus"
 version = "2.0.0"
-source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#e975e07d8ceca3b96026e96febc750adf5a2a969"
+source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#0bedfb5698408351f45a7d6517b5ded577e9d8d8"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -6231,7 +6231,7 @@ checksum = "a79f352fc3893dcd670172e615afef993a41798a1d3fc0db88a3e60ef2e70ecc"
 [[package]]
 name = "op-alloy-network"
 version = "2.0.0"
-source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#e975e07d8ceca3b96026e96febc750adf5a2a969"
+source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#0bedfb5698408351f45a7d6517b5ded577e9d8d8"
 dependencies = [
  "alloy-consensus",
  "alloy-network",
@@ -6244,7 +6244,7 @@ dependencies = [
 [[package]]
 name = "op-alloy-rpc-jsonrpsee"
 version = "2.0.0"
-source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#e975e07d8ceca3b96026e96febc750adf5a2a969"
+source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#0bedfb5698408351f45a7d6517b5ded577e9d8d8"
 dependencies = [
  "alloy-primitives",
  "jsonrpsee",
@@ -6253,7 +6253,7 @@ dependencies = [
 [[package]]
 name = "op-alloy-rpc-types"
 version = "2.0.0"
-source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#e975e07d8ceca3b96026e96febc750adf5a2a969"
+source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#0bedfb5698408351f45a7d6517b5ded577e9d8d8"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -6274,7 +6274,7 @@ dependencies = [
 [[package]]
 name = "op-alloy-rpc-types-engine"
 version = "2.0.0"
-source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#e975e07d8ceca3b96026e96febc750adf5a2a969"
+source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#0bedfb5698408351f45a7d6517b5ded577e9d8d8"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -6293,7 +6293,7 @@ dependencies = [
 [[package]]
 name = "op-evm2"
 version = "0.1.0"
-source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#e975e07d8ceca3b96026e96febc750adf5a2a969"
+source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#0bedfb5698408351f45a7d6517b5ded577e9d8d8"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -6331,7 +6331,7 @@ dependencies = [
 [[package]]
 name = "op-revm"
 version = "20.0.0"
-source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#e975e07d8ceca3b96026e96febc750adf5a2a969"
+source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#0bedfb5698408351f45a7d6517b5ded577e9d8d8"
 dependencies = [
  "alloy-sol-types",
  "auto_impl",
@@ -11323,7 +11323,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -11380,7 +11380,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -12028,7 +12028,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -12290,7 +12290,7 @@ dependencies = [
  "getrandom 0.4.2",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -13505,7 +13505,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
