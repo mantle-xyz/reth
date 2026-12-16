@@ -20,35 +20,21 @@ ported.
 
 ## Dropped from rc2, to be ported
 
-1. **Mantle edits to `op-reth/`** (49 paths). `rc2-op-reth-mantle-edits.patch` is the diff of rc2's
-   `op-reth/` against OP's `op-reth/v2.11.0` (`f3c48c1`), the tree rc2 vendored.
-2. **`patches/`** (16 crates, removed with their `[patch]` entries). Most entries are upstream picks
-   that predate v2.12.1 and only need checking. The Mantle-specific ones need porting:
-
-   | Crate | Carried |
-   |-|-|
-   | reth-cli-commands | reth#28067 #28269 |
-   | reth-db | reth#28064 #28405 |
-   | reth-db-api | reth#28067 |
-   | reth-db-common | reth#28053 |
-   | reth-nippy-jar | reth#28405 #28468 |
-   | reth-node-builder | reth#28067 #28510 |
-   | reth-provider | reth#28053 #28064 #28067 #28405 #28481; **Mantle: hashed-only snapshot exec-read fallback** |
-   | reth-rpc | reth#28510 #28616 #28690; **Mantle: JS tracer timeout on `debug_traceBlock*`** |
-   | reth-rpc-eth-api | reth#28091 #28510 #28690 |
-   | reth-rpc-eth-types | reth#28091 #28243 #28312 #28390 #28510 |
-   | reth-stages, reth-stages-api, reth-storage-api | reth#28067 |
-   | reth-transaction-pool | reth#28358; **Mantle: `PoolTransaction::extra_balance_cost` hook, pruned-gap pending fix (#267)** |
-   | reth-trie-common | reth#28091 |
-   | alloy-evm | alloy-rs/evm#444; reth v2.12.1 no longer depends on alloy-evm |
-
+1. **Mantle edits to `op-reth/`**, listed in [MANTLE_CHANGES.md §2](../MANTLE_CHANGES.md#2-edits-to-op-reth).
+   `rc2-op-reth-mantle-edits.patch` is the diff of rc2's `op-reth/` against OP's `op-reth/v2.11.0`
+   (`f3c48c1`), the tree rc2 vendored; it leaves out `tests/` directories.
+2. **`patches/`** (16 crates, removed with their `[patch]` entries). The upstream fixes it carried
+   are all in v2.12.1. Its four Mantle-only changes need porting, one of them into
+   `reth-rpc-convert`, where reth v2.12 moved alloy-evm's `CallFees`:
+   [MANTLE_CHANGES.md §3](../MANTLE_CHANGES.md#3-patched-reth-crates).
 3. **Mantle execution rules**, to be ported to op-evm2. They live in mantle-v2's `rust/op-revm`
    (`handler.rs`, `l1block.rs`, `transaction/bvm_eth.rs`, `spec.rs`, `precompiles.rs`) and
    `rust/alloy-op-evm` (`env.rs`, `block/mod.rs`, `block/hoodi_bvm_upgrade.rs`). Not in the revm fork:
    `mantle-xyz/revm` `v120-mantle.1` differs from upstream v120 in three source files (`result.rs`,
    `gas.rs`, `alloydb.rs`), none of which changes execution results. `rust/MANTLE_CHANGES.md` §2.1,
    §2.5 and §3.7b in mantle-v2 still describe the older fork and are out of date.
-4. **`mantle-xyz/revm-inspectors` `v0.44.3-mantle.1`**: to be compared against evm2-inspectors.
+4. **`mantle-xyz/revm-inspectors` `v0.44.3-mantle.1`**: to be compared against evm2-inspectors
+   ([MANTLE_CHANGES.md §5](../MANTLE_CHANGES.md#5-forks)).
 
 ## Build status
 
@@ -84,6 +70,9 @@ ported.
 
 ## Working rules
 
+- Changes reach `dev/eip-8141` through reviewed PRs, not direct pushes, so parallel work does not
+  collide.
+- A PR that ports, adds or drops a Mantle change updates [MANTLE_CHANGES.md](../MANTLE_CHANGES.md).
 - Mark temporary code with `EVM2-TODO`. None may remain in a release candidate.
 - Change a pin only together with the table above.
 - Merge into `dev/amsterdam` only through a reviewed PR once the agreed gate is met.

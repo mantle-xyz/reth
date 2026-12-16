@@ -1,0 +1,116 @@
+# Mantle changes
+
+Every place where this repository differs from what it copies or depends on: the `op-reth/` tree
+copied from OP, the reth crates Mantle patches, Mantle's own crates, and the forks it pins. Read it
+before re-syncing op-reth or reth, and use it afterwards to check that nothing was dropped.
+
+- A PR that adds, changes or removes a Mantle change updates this file in the same PR.
+- Mark Mantle code in copied trees: `[MANTLE]` in `op-reth/`, `[MANTLE PATCH]` in patched reth
+  crates. In a doc comment, put the marker in backticks, or rustdoc reads it as a link.
+- `EVM2-TODO` marks temporary code of the evm2 migration
+  ([evm2-migration/README.md](evm2-migration/README.md)). It is not a Mantle change and is not
+  listed here.
+
+The status columns are for `dev/eip-8141`. **to port** means the change is in `mantle-v1.8.0-rc2`
+and not re-applied yet.
+
+## 1. Baseline
+
+| | `mantle-v1.8.0-rc2` | `dev/eip-8141` |
+|-|-|-|
+| `op-reth/` | OP `op-reth/v2.11.0` (`f3c48c1`) plus §2 | `ethereum-optimism/optimism#24591` head `af8db35f`; §2 not re-applied |
+| reth crates | `ethereum-optimism/reth` `op-v2.8.1-0` plus `patches/` (§3) | `paradigmxyz/reth` `v2.12.1`; §3 not re-applied |
+| Execution | revm `v120-mantle.1`; op-revm and alloy-op-evm from mantle-v2 | evm2 `1.0.0`; op-evm2 from mantle-v2 |
+| Tracing | revm-inspectors `v0.44.3-mantle.1` | evm2-inspectors `1.0.0`; revm-inspectors stays pinned until mantle-reth moves off revm |
+| mantle-v2 crates | tag `kona-node/v1.13.0-mantle.1` | branch `dev/eip-8141` |
+
+## 2. Edits to `op-reth/`
+
+rc2's `op-reth/` differs from OP `op-reth/v2.11.0` in 49 paths (`diff -rq`): the 41 in
+[`evm2-migration/rc2-op-reth-mantle-edits.patch`](evm2-migration/rc2-op-reth-mantle-edits.patch),
+2 test files the patch leaves out, and 6 upstream paths rc2 does not carry. Paths are under
+`op-reth/crates/` unless they start with `op-reth/`.
+
+| Path | Change | Status |
+|-|-|-|
+| `chainspec/res/superchain-configs.tar`, `chainspec/build.rs` | The tar is committed and used as is. Upstream regenerates it from the optimism monorepo's superchain-registry submodule, which this repository cannot reach. | done (tar from superchain-registry `bfeb4b01`); the `build.rs` note is not re-added |
+| `chainspec/src/lib.rs`, `chainspec/Cargo.toml` | `blob_params_at_timestamp` returns zero blob counts, as op-geth: OP chains have no blob schedule, and from Jovian `blobGasUsed` holds the DA footprint, which skewed `eth_feeHistory`'s `blobGasUsedRatio`. Before Arsia the base fee stays at the parent's, as op-geth's `CalcBaseFee`. Mantle fork predicates (`is_mantle`, Skadi, Limb, Arsia, HoodiBvmUpgrade). | to port |
+| `cli/src/chainspec.rs`, `cli/Cargo.toml`, `cli/tests/snapshots/cli.snap` | `--chain` takes `mantle` (the default), `mantle-mainnet` (alias), `mantle-sepolia` and `mantle-hoodi`. A genesis file gets Mantle's hardfork fields (`from_mantle_genesis`). | to port |
+| `cli/src/metrics.rs` | The hardfork activation metric also reports Mantle's forks. | to port |
+| `consensus/src/lib.rs`, `consensus/Cargo.toml` | On Mantle: header `extraData` is checked as op-geth does (exact length and version, elasticity 0 accepted); the EIP-7934 block size limit applies once Osaka (Limb) is active, where upstream OP disables it; no EIP-1559 base fee check before Arsia; the receipt root precomputed by the streaming task is ignored, because it does not strip the deposit fields. | to port |
+| `consensus/src/proof.rs` | The receipt root always strips `deposit_nonce` and `deposit_receipt_version` on Mantle. Mantle activates Canyon with Arsia, so upstream's `regolith && !canyon` rule would stop stripping. | to port |
+| `evm/src/build.rs`, `node/src/engine.rs` | Withdrawals in an assembled block and the engine's Shanghai check follow Shanghai's own activation (Skadi), not Canyon. | to port |
+| `evm/src/config.rs` | A pending or simulated block gets a zero parent beacon root, as op-geth's `eth_simulateV1` and paradigmxyz/reth#24652. | to port, but #24591 deliberately keeps the parent's root here: decide which way |
+| `evm/src/l1.rs` | L1 info is also read from `setL1BlockValuesArsia()` (selector `0x49e72383`), laid out as Jovian's. | to port |
+| `evm/src/execute.rs` | Test: deposit receipts have no `deposit_receipt_version` on Mantle. | to port |
+| `node/src/args.rs`, `node/src/node.rs` | `--rollup.historicalrpc.cutoff`, the first block served locally when historical forwarding is on. Defaults to 87,370,343 on Mantle mainnet (the first complete block after the state-import anchor 87,370,342) and to Bedrock elsewhere; 0 turns forwarding off. | to port |
+| `node/src/node.rs` | The pool builder does not ask the chain spec about interop: Mantle has no interop fork. | done (added on this branch) |
+| `payload/src/block_size.rs` (new), `payload/src/builder.rs`, `payload/src/lib.rs`, `payload/Cargo.toml` | The builder keeps a Mantle block within the EIP-7934 size limit once Osaka is active, counting the SDM post-exec transaction, and checks the final RLP length. Payload attributes that fail to decode are reported as invalid attributes. | to port |
+| `payload/src/payload.rs`, `payload/src/builder/admission_tests.rs`, `payload/src/builder/tests.rs` | Tests: a BVM_ETH `ethTxValue` above `u128::MAX` decodes; Mantle's 1,000,000 pool overhead; the fee overlay. | to port |
+| `primitives/src/transaction/signed.rs`, `primitives/proptest-regressions/` | Test: network RLP round trip of a post-exec transaction. | to port |
+| `rpc/src/error.rs` | BVM_ETH errors (a value above the BVM_ETH balance, as op-geth's `ErrEthTxValueTooLarge`; other BVM_ETH failures) and an L1-cost-out-of-range error, mapped to op-geth's error types. | to port |
+| `rpc/src/eth/call.rs` | `eth_estimateGas` follows op-geth's `gasestimator.go`: the `stateOverride` balance of `from`, a value pre-check, the Arsia balance check after estimation, a ceiling capped by affordable gas (gated by the fee cap) and by the RPC gas cap, the 21,000 shortcut only when affordable, and op-geth's error when the call runs out of gas at the ceiling. | to port |
+| `rpc/src/eth/proofs.rs` | `eth_getProof` returns a zero `codeHash` and `storageHash` for an account that does not exist, as geth. | to port |
+| `rpc/src/eth/receipt.rs`, `rpc/Cargo.toml` | Receipts compute the L1 fee with each transaction's `token_ratio`, read from the GasOracle contract state and cached per block. rc2 also moved `receipt/tests.rs` into `receipt.rs`. | to port; `token_ratio` is `None` for now (`EVM2-TODO`) |
+| `rpc/src/historical.rs` | Historical forwarding also routes raw transactions by hash, fee history (by its earliest block), raw blocks, `eth_simulateV1`, logs and log filters (a filter installed on the historical endpoint stays there), and briefly remembers hashes the endpoint reported missing. | to port |
+| `rpc/src/sequencer.rs` | `forward_raw_transaction_with_preconf` (`eth_sendRawTransactionWithPreconf`). | to port |
+| `rpc/src/state.rs` | `acquire_tracing_permit`, which bounds `eth_getProof` on the proofs sidecar. | to port |
+| `txpool/src/validator.rs` | L1 info gas overhead 1,000,000 (op-geth's Mantle `l1InfoGasOverhead`; upstream 70,000); operator fee from Arsia; the L1 fee scaled by the token ratio read from GasOracle state; the fee overlay stored on the transaction, so the pool's cumulative balance check reserves it. | to port |
+| `txpool/src/transaction.rs` | `extra_balance_cost` replaces upstream's `set_op_fee_reservation`. Needs the `reth-transaction-pool` hook (§3). | to port |
+| `txpool/src/estimated_da_size.rs` | The DA size estimate matches Mantle's executor: divide, then multiply by the scalar. | to port |
+| `node/tests/it/debug_trace_post_exec.rs` | Test: deposit literals gain `eth_value` and `eth_tx_value`. Not in the patch. | to port |
+| `op-reth/DockerfileOp`, `op-reth/DockerfileOp.cross`, `op-reth/Cross.toml` | Image source label `mantle-xyz/reth`. `just docker-build-push-tags` builds the image from `DockerfileOp.cross`. Nothing references `op-reth/Cross.toml`; the release build uses the root one. | to port: `DockerfileOp.cross` (that recipe fails without it) and the label |
+| `op-reth/dprint.json`, `examples/`, `flake.lock`, `flake.nix`, `funding.json`, `tests/` | Not carried by rc2. | `examples/` and `tests/` came back with #24591 |
+
+## 3. Patched reth crates
+
+rc2 patched 16 crates through `patches/` and `[patch]` entries. On `dev/eip-8141` reth comes from
+`paradigmxyz/reth` `v2.12.1`, and `patches/` is gone.
+
+The upstream fixes rc2 took early are all in `v2.12.1` (each merge commit is an ancestor of the
+tag), so they need nothing: reth#28053, #28064, #28067, #28091, #28243, #28269, #28312, #28358,
+#28390, #28405, #28468, #28481, #28510, #28616, #28690.
+
+The Mantle-only changes are not in `v2.12.1`:
+
+| Crate | Change | Used by | Status |
+|-|-|-|-|
+| `reth-provider` | Hashed-only snapshot fallback. A database built by `init-state --without-evm` from a hashed-only snapshot carries a marker; on such a legacy-layout database (`storage_v2 = false`), `LatestStateProvider` reads accounts and slots missing from the plain tables out of the hashed tables. Without it they read as zero and the state root diverges. | Nodes initialised from such a snapshot | to port |
+| `reth-rpc` | `JsTraceInterrupt` is public. | `mantle-reth-rpc-ext`: its per-transaction `debug_traceBlock*` fallback applies the same JS tracer timeout | to port |
+| `reth-transaction-pool` | The `PoolTransaction::extra_balance_cost` hook. The pending pool keeps a sender's candidate when a discard meets a pruned nonce gap (mantle-xyz/reth#267). | op-reth's txpool; `mantle-reth-preconf` | to port |
+| `reth-rpc-convert` | `CallFees::ensure_fees` rejects a legacy `gasPrice` below the base fee, as geth. rc2 patched this in alloy-evm (alloy-rs/evm#444, still open); reth v2.12 moved `CallFees` into `reth-rpc-convert` without the check. | `eth_call`, `eth_estimateGas` | to port |
+
+## 4. Mantle crates
+
+`mantle-reth/crates/`, Mantle's own code. Their build state on `dev/eip-8141` is in
+[evm2-migration/README.md](evm2-migration/README.md).
+
+| Crate | What |
+|-|-|
+| `mantle-reth-cli` | The shipped node binary (`op-reth`): Mantle chain spec parser, node entry point, version injection. Build it with `-p mantle-reth-cli`. |
+| `mantle-reth-chainspec` | Mantle mainnet, Sepolia and Hoodi chain specs. |
+| `mantle-reth-eth-api` | Eth API helpers: the Arsia gas estimation balance check, the state export hook. |
+| `mantle-reth-rpc-ext` | The per-transaction `debug_traceBlock*` fallback. |
+| `mantle-reth-flashblocks-types` | The flashblock wire format, shared by the sequencer and RPC nodes. |
+| `mantle-reth-flashblocks` | Flashblock consumer: follows the sequencer's stream and serves the `pending` tag. |
+| `mantle-reth-preconf` | Sequencer side of preconfirmation: admission and RPC, the flashblock-producing payload builder, pool maintenance between slices. |
+| `mantle-reth-ws-proxy` | Flashblock websocket fan-out proxy, shipped as its own image. |
+| `mantle-reth-integration-tests` | Integration tests. Out of the workspace on `dev/eip-8141`. |
+
+## 5. Forks
+
+| Fork | Pin | What Mantle changes | Recorded in |
+|-|-|-|-|
+| `mantle-xyz/mantle-v2` | rc2: tag `kona-node/v1.13.0-mantle.1`; `dev/eip-8141`: branch `dev/eip-8141` | op-alloy, alloy-op-hardforks, op-revm, alloy-op-evm, op-evm2: Mantle's forks, BVM_ETH deposits, the token ratio and the execution rules | mantle-v2 `rust/MANTLE_CHANGES.md` |
+| `mantle-xyz/revm` | `v120-mantle.1` | Three files against upstream `v120` (`result.rs`, `gas.rs`, `alloydb.rs`); none changes execution results. | This row. Drop the fork once nothing here depends on revm. |
+| `mantle-xyz/revm-inspectors` | `v0.44.3-mantle.1` | 20 files against `v0.44.3`: mostly the JS tracer's geth compatibility (`src/tracing/js`) and geth's handling of built-in tracer configs (`mux.rs`), plus upstream fixes taken early. | This row. Compare with evm2-inspectors before dropping it. |
+| evm2, evm2-inspectors | crates.io `1.0.0` | Not forked. A change Mantle needs goes upstream first; a temporary `[patch]` is listed in §3 with its upstream PR. | — |
+
+## 6. Re-syncing op-reth or reth
+
+1. Copy the new `op-reth/` over this one, and move the pins in `Cargo.toml` and §1.
+2. Re-apply each §2 row with its `[MANTLE]` marker. A row upstream now carries is marked as such
+   instead.
+3. Check each §3 row against the new reth release the same way; drop the patch once upstream has it.
+4. `diff -rq` the result against the upstream tree: every difference must be a §2 row.
+5. Land it as one PR that also updates this file.
