@@ -18,7 +18,7 @@ and not re-applied yet.
 
 | | `mantle-v1.8.0-rc2` | `dev/eip-8141` |
 |-|-|-|
-| `op-reth/` | OP `op-reth/v2.11.0` (`f3c48c1`) plus §2 | `ethereum-optimism/optimism#24591` head `af8db35f`; §2 not re-applied |
+| `op-reth/` | OP `op-reth/v2.11.0` (`f3c48c1`) plus §2 | `ethereum-optimism/optimism#24591` head `af8db35f`; §2 not re-applied. Merge base: split `c770d05f` on `op-reth-split`, recorded by the ours-merge `14ae27a36` (§6) |
 | reth crates | `ethereum-optimism/reth` `op-v2.8.1-0` plus `patches/` (§3) | `paradigmxyz/reth` `v2.12.1`; §3 not re-applied |
 | Execution | revm `v120-mantle.1`; op-revm and alloy-op-evm from mantle-v2 | evm2 `1.0.0`; op-evm2 from mantle-v2 |
 | Tracing | revm-inspectors `v0.44.3-mantle.1` | evm2-inspectors `1.0.0`; revm-inspectors stays pinned until mantle-reth moves off revm |
@@ -108,9 +108,24 @@ The Mantle-only changes are not in `v2.12.1`:
 
 ## 6. Re-syncing op-reth or reth
 
-1. Copy the new `op-reth/` over this one, and move the pins in `Cargo.toml` and §1.
-2. Re-apply each §2 row with its `[MANTLE]` marker. A row upstream now carries is marked as such
-   instead.
-3. Check each §3 row against the new reth release the same way; drop the patch once upstream has it.
-4. `diff -rq` the result against the upstream tree: every difference must be a §2 row.
-5. Land it as one PR that also updates this file.
+`op-reth/` follows OP through split commits on the `op-reth-split` branch. Each holds OP's
+`rust/op-reth` and `rust/op-version` as `op-reth/` and `op-version/`, is signed, and has the
+previous split as its parent; tags `op-reth-split-<version>` name the releases. The last split is
+`c770d05f`, the draft of `ethereum-optimism/optimism#24591` (`af8db35f`) that `dev/eip-8141` copied
+over `op-reth/`. The ours-merge `14ae27a36` records it here without changing a file, so the next
+merge has the draft as its base.
+
+1. Split the new OP release onto `op-reth-split`, with the last split as its parent. Leave out what
+   this repository does not carry: `dprint.json`, `flake.lock`, `flake.nix` and `funding.json`
+   (the last row of §2).
+2. Merge the split into this branch (`subtree: merge op-reth <version>`). The merge applies OP's
+   changes since the last split onto the §2 rows. Keep each row and its `[MANTLE]` marker through the
+   conflicts, and list the resolutions in the merge commit message. A row upstream now carries is
+   marked as such instead.
+3. Move the pins in `Cargo.toml` and §1.
+4. Check each §3 row against the new reth release the same way; drop the patch once upstream has it.
+5. `diff -rq` the result against the split's `op-reth/`: every difference must be a §2 row.
+6. Land it as one PR that also updates this file.
+
+Do not copy a tree over `op-reth/` without recording it: the next merge then has no base. If a copy
+cannot be avoided, split the copied tree onto `op-reth-split` and ours-merge it, as `14ae27a36` does.
