@@ -1429,11 +1429,13 @@ where
     let Some(ticket) = pacer.reserve(tx.gas_limit(), tx_da_size) else {
         // Too big for what is left of this slice's allowance. Skipped rather
         // than treated as the end of the arm: stopping here would hold back
-        // every smaller transaction behind it for the rest of the tick, and a
-        // transaction declaring more gas than one slice's whole allowance would
-        // hold them back for the rest of the block. The iterator is rebuilt at
-        // the next boundary, so the skip lasts one slice and this transaction
-        // gets another chance against a larger allowance.
+        // every smaller transaction behind it for the rest of the tick. The
+        // iterator is rebuilt at the next boundary, so this transaction gets
+        // another chance against a larger allowance. One declaring more than a
+        // whole slice's share is not skipped for that alone: the pacer lets it
+        // borrow ahead of later slices, since otherwise every cheaper
+        // transaction would spend the allowance first and could keep it out of
+        // a block that had room for it.
         //
         // The one rejection slicing introduces, and the one to watch: a rate
         // that climbs means the per-slice allowance is holding transactions

@@ -273,10 +273,16 @@ mod tests {
     fn the_slice_pacer_refuses_what_does_not_fit_and_charges_nothing_for_it() {
         let mut pacer = slice_pacer();
 
-        assert!(pacer.reserve(TEST_BLOCK_GAS, 0).is_none(), "a whole block does not fit a slice");
+        assert!(
+            pacer.reserve(TEST_BLOCK_GAS + 1, 0).is_none(),
+            "more than the block never fits, not even by borrowing ahead"
+        );
+        let ticket = pacer.reserve(2_000_000, 0).expect("fits the opening batch");
+        pacer.settle(ticket, 2_000_000);
+        assert!(pacer.reserve(1_000_001, 0).is_none(), "past what is left of the batch");
 
-        let ticket = pacer.reserve(3_000_000, 0).expect("a batch does fit");
-        pacer.settle(ticket, 3_000_000);
+        let ticket = pacer.reserve(1_000_000, 0).expect("the refusals charged nothing");
+        pacer.settle(ticket, 1_000_000);
     }
 
     /// Charging at the declared limit would strand the rest of the slice if
