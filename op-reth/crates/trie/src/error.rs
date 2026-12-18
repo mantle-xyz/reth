@@ -14,9 +14,6 @@ pub enum OpProofsStorageError {
     /// No blocks found
     #[error("No blocks found")]
     NoBlocksFound,
-    /// Parent block number is less than earliest stored block number
-    #[error("Parent block number is less than earliest stored block number")]
-    UnknownParent,
     /// Block is out of order
     #[error(
         "Block {block_number} is out of order (parent: {parent_block_hash}, latest stored block hash: {latest_block_hash})"
@@ -28,18 +25,6 @@ pub enum OpProofsStorageError {
         parent_block_hash: B256,
         /// block hash of the latest stored block
         latest_block_hash: B256,
-    },
-    /// Block update failed since parent state
-    #[error(
-        "Cannot execute block updates for block {block_number} without parent state {parent_block_number} (latest stored block number: {latest_block_number})"
-    )]
-    MissingParentBlock {
-        /// The block number being executed
-        block_number: u64,
-        /// The parent state of the block being executed
-        parent_block_number: u64,
-        /// Latest stored block number
-        latest_block_number: u64,
     },
     /// State root mismatch
     #[error(
@@ -153,6 +138,13 @@ pub enum OpProofsStorageError {
          cleanly, then re-run initialization."
     )]
     InitializeSourceStateTrieUnwindPending,
+    /// reth's pipeline unwind was interrupted, so its stage checkpoints may describe different
+    /// versions of the state.
+    #[error(
+        "reth database is in the middle of an interrupted pipeline unwind. Start `op-reth node` \
+         on this datadir so it completes the unwind, stop it cleanly, then re-run initialization."
+    )]
+    InitializeSourcePipelineUnwindPending,
     /// The snapshot has never been initialized — no init job has run yet.
     #[error("Snapshot is not initialized")]
     SnapshotNotInitialized,
