@@ -69,7 +69,10 @@ A row is ported by a three-way merge of each of its files, `git merge-file` with
 ## 3. Patched reth crates
 
 rc2 patched 16 crates through `patches/` and `[patch]` entries. On `dev/eip-8141` reth comes from
-`paradigmxyz/reth` `v2.12.1`, and `patches/` is gone.
+`paradigmxyz/reth` `v2.12.1`, and `patches/` holds only the crates that carry a Mantle change. Each
+is first vendored from `v2.12.1` unchanged, in a commit of its own that the next reth upgrade merges
+against; the Mantle change follows, ported by a three-way merge with base the crate in
+`ethereum-optimism/reth` `op-v2.8.1-0`, the copy rc2 patched.
 
 The upstream fixes rc2 took early are all in `v2.12.1` (each merge commit is an ancestor of the
 tag), so they need nothing: reth#28053, #28064, #28067, #28091, #28243, #28269, #28312, #28358,
@@ -79,7 +82,7 @@ The Mantle-only changes are not in `v2.12.1`:
 
 | Crate | Change | Used by | Status |
 |-|-|-|-|
-| `reth-provider` | Hashed-only snapshot fallback. A database built by `init-state --without-evm` from a hashed-only snapshot carries a marker; on such a legacy-layout database (`storage_v2 = false`), `LatestStateProvider` reads accounts and slots missing from the plain tables out of the hashed tables. Without it they read as zero and the state root diverges. | Nodes initialised from such a snapshot | to port |
+| `reth-provider` | Hashed-only snapshot fallback. A database built by `init-state --without-evm` from a hashed-only snapshot carries a marker; on such a legacy-layout database (`storage_v2 = false`), `LatestStateProvider` reads accounts and slots missing from the plain tables out of the hashed tables. Without it they read as zero and the state root diverges. | Nodes initialised from such a snapshot | done: `patches/reth-provider`, vendored unchanged in `f7a52b4e40` |
 | `reth-rpc` | `JsTraceInterrupt` is public. | `mantle-reth-rpc-ext`: its per-transaction `debug_traceBlock*` fallback applies the same JS tracer timeout | to port |
 | `reth-transaction-pool` | The `PoolTransaction::extra_balance_cost` hook. The pending pool keeps a sender's candidate when a discard meets a pruned nonce gap (mantle-xyz/reth#267). | op-reth's txpool; `mantle-reth-preconf` | to port |
 | `reth-rpc-convert` | `CallFees::ensure_fees` rejects a legacy `gasPrice` below the base fee, as geth. rc2 patched this in alloy-evm (alloy-rs/evm#444, still open); reth v2.12 moved `CallFees` into `reth-rpc-convert` without the check. | `eth_call`, `eth_estimateGas` | to port |
@@ -127,7 +130,9 @@ merge has the draft as its base.
    conflicts, and list the resolutions in the merge commit message. A row upstream now carries is
    marked as such instead.
 3. Move the pins in `Cargo.toml` and §1.
-4. Check each §3 row against the new reth release the same way; drop the patch once upstream has it.
+4. Merge each crate in `patches/` with the new reth release's copy, three-way, with base its unchanged
+   vendored commit (§3), and vendor the new copy unchanged in a commit of its own first. Drop the
+   patch once upstream has the Mantle change.
 5. `diff -rq` the result against the split's `op-reth/`: every difference must be a §2 row.
 6. Land it as one PR that also updates this file.
 
