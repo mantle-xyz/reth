@@ -1,12 +1,13 @@
 [package]
 name = "reth-provider"
-version.workspace = true
+# [MANTLE PATCH] Explicit: this workspace has no package version; v2.12.1 is the vendored one.
+version = "2.12.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-description = "Reth storage provider."
+description = "Reth storage provider. [MANTLE PATCH: paradigmxyz/reth v2.12.1; Mantle: hashed-only snapshot exec-read fallback]"
 
 [lints]
 workspace = true
@@ -25,7 +26,8 @@ reth-db = { workspace = true, features = ["mdbx"] }
 reth-db-api.workspace = true
 reth-prune-types.workspace = true
 reth-stages-types.workspace = true
-reth-concurrency = { workspace = true, features = ["std"] }
+# [MANTLE PATCH] Explicit: this workspace does not declare reth-concurrency.
+reth-concurrency = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["std"] }
 reth-tasks = { workspace = true, features = ["rayon"] }
 reth-trie = { workspace = true, features = ["metrics"] }
 reth-trie-db = { workspace = true, features = ["metrics"] }

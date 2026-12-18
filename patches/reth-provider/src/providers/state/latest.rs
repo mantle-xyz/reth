@@ -76,7 +76,26 @@ impl<Provider: DBProvider + StorageSettingsCache> AccountReader
                 .get_by_encoded_key::<tables::HashedAccounts>(&hashed_address)
                 .map_err(Into::into)
         } else {
-            self.tx().get_by_encoded_key::<tables::PlainAccountState>(address).map_err(Into::into)
+            // [MANTLE PATCH] (hashed-snapshot exec fix): on a legacy (storage_v2=false) DB built via
+            // `init-state --without-evm` from a hashed-only snapshot, accounts whose address
+            // preimage was unavailable live ONLY in `HashedAccounts` (never in `PlainAccountState`).
+            // The plain lookup below misses them and returns None → the executor reads their balance
+            // as 0 → stateRoot diverges → consensus fork. When the hashed-snapshot marker is set,
+            // fall back to the hashed table so execution reads the real value. This only triggers on
+            // snapshot-imported DBs; ordinary legacy DBs always hit plain and never reach the fallback.
+            if let Some(account) =
+                self.tx().get_by_encoded_key::<tables::PlainAccountState>(address)?
+            {
+                return Ok(Some(account));
+            }
+            if super::has_hashed_snapshot_marker(self.tx())? {
+                let hashed_address = alloy_primitives::keccak256(address);
+                return self
+                    .tx()
+                    .get_by_encoded_key::<tables::HashedAccounts>(&hashed_address)
+                    .map_err(Into::into);
+            }
+            Ok(None)
         }
     }
 }
@@ -279,6 +298,16 @@ impl<Provider: DBProvider + BlockHashReader + StorageSettingsCache> StateProvide
             {
                 return Ok(Some(entry.value));
             }
+            // [MANTLE PATCH] (hashed-snapshot exec fix): mirror basic_account. Storage of a
+            // preimage-less account imported from a hashed-only snapshot lives only in
+            // `HashedStorages`. Fall back to it when the marker is set so execution reads the
+            // real slot value instead of 0.
+            if super::has_hashed_snapshot_marker(self.tx())? {
+                return self.hashed_storage_lookup(
+                    alloy_primitives::keccak256(account),
+                    alloy_primitives::keccak256(storage_key),
+                );
+            }
             Ok(None)
         }
     }
@@ -320,8 +349,11 @@ reth_storage_api::macros::delegate_provider_impls!(LatestStateProvider<Provider>
 mod tests {
 
     use super::*;
-    use crate::test_utils::create_test_provider_factory;
-    use alloy_primitives::{keccak256, U256};
+    use crate::{
+        test_utils::{create_test_provider_factory, MockNodeTypesWithDB},
+        ProviderFactory,
+    };
+    use alloy_primitives::{address, b256, keccak256, U256};
     use reth_db_api::{
         models::StorageSettings,
         tables,
@@ -440,5 +472,130 @@ mod tests {
         let db = factory.provider().unwrap();
         let provider_ref = LatestStateProviderRef::new(&db);
         assert_eq!(provider_ref.storage(address, slot).unwrap(), None);
+    }
+
+    // ==================== [MANTLE PATCH] hashed-snapshot exec-read fallback ====================
+    // Coverage matrix for the fix. Legacy layout (storage_v2=false) is the rpc41/init-state case.
+    // The marker (`__hashed_only_state_snapshot__`) gates whether a plain-state miss falls back to
+    // the hashed tables. These tests pin the full behavior matrix so the fix can't silently regress
+    // into either the v1.9.3 bug (historical RPC) or the pre-fix v2.2.1 bug (execution fork).
+
+    /// Writes the hashed-snapshot marker so `has_hashed_snapshot_marker` returns true.
+    fn set_hashed_snapshot_marker(factory: &ProviderFactory<MockNodeTypesWithDB>) {
+        let tx = factory.provider_rw().unwrap().into_tx();
+        tx.put::<tables::StageCheckpointProgresses>(
+            super::super::HASHED_SNAPSHOT_MARKER.to_string(),
+            vec![1u8],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    const A: Address = address!("0x00000000000000000000000000000000000000aa");
+
+    fn put_hashed_account(factory: &ProviderFactory<MockNodeTypesWithDB>, addr: Address, bal: u64) {
+        let tx = factory.provider_rw().unwrap().into_tx();
+        tx.put::<tables::HashedAccounts>(
+            keccak256(addr),
+            Account { nonce: 0, balance: U256::from(bal), bytecode_hash: None },
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    fn put_plain_account(factory: &ProviderFactory<MockNodeTypesWithDB>, addr: Address, bal: u64) {
+        let tx = factory.provider_rw().unwrap().into_tx();
+        tx.put::<tables::PlainAccountState>(
+            addr,
+            Account { nonce: 0, balance: U256::from(bal), bytecode_hash: None },
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    /// Preimage-less account (present only in `HashedAccounts`), legacy DB without the marker:
+    /// returns `None`. Keeps the old behaviour on ordinary legacy DBs, guarding against a
+    /// regression there.
+    #[test]
+    fn basic_account_legacy_no_marker_ignores_hashed() {
+        let factory = create_test_provider_factory();
+        assert!(!factory.provider().unwrap().cached_storage_settings().use_hashed_state());
+        put_hashed_account(&factory, A, 100);
+
+        let db = factory.provider().unwrap();
+        assert_eq!(LatestStateProviderRef::new(&db).basic_account(&A).unwrap(), None);
+    }
+
+    /// Preimage-less account, legacy DB with the marker: falls back to `HashedAccounts` and
+    /// returns the real value. This is the fix -- reading zero here forks the state root.
+    #[test]
+    fn basic_account_legacy_marker_reads_hashed() {
+        let factory = create_test_provider_factory();
+        put_hashed_account(&factory, A, 100);
+        set_hashed_snapshot_marker(&factory);
+
+        let db = factory.provider().unwrap();
+        let acc = LatestStateProviderRef::new(&db).basic_account(&A).unwrap();
+        assert_eq!(acc.map(|a| a.balance), Some(U256::from(100)));
+    }
+
+    /// Ordinary account with a preimage (present in `PlainAccountState`), legacy DB with the
+    /// marker: still served from plain. The marker must not disturb the normal path.
+    #[test]
+    fn basic_account_legacy_marker_prefers_plain() {
+        let factory = create_test_provider_factory();
+        put_plain_account(&factory, A, 55);
+        // Put a different value in hashed as well, to prove the read came from plain.
+        put_hashed_account(&factory, A, 999);
+        set_hashed_snapshot_marker(&factory);
+
+        let db = factory.provider().unwrap();
+        let acc = LatestStateProviderRef::new(&db).basic_account(&A).unwrap();
+        assert_eq!(acc.map(|a| a.balance), Some(U256::from(55)));
+    }
+
+    /// Account that never existed, legacy DB with the marker and absent from both tables:
+    /// returns `None`. The fallback must not invent an account.
+    #[test]
+    fn basic_account_legacy_marker_absent_account_is_none() {
+        let factory = create_test_provider_factory();
+        set_hashed_snapshot_marker(&factory);
+
+        let db = factory.provider().unwrap();
+        assert_eq!(LatestStateProviderRef::new(&db).basic_account(&A).unwrap(), None);
+    }
+
+    /// Storage: a preimage-less account's slot lives only in `HashedStorages`; legacy DB with
+    /// the marker falls back to it and reads the real value.
+    #[test]
+    fn storage_legacy_marker_reads_hashed() {
+        let factory = create_test_provider_factory();
+        let slot = b256!("0x0000000000000000000000000000000000000000000000000000000000000005");
+        let tx = factory.provider_rw().unwrap().into_tx();
+        tx.put::<tables::HashedStorages>(
+            keccak256(A),
+            StorageEntry { key: keccak256(slot), value: U256::from(42) },
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        set_hashed_snapshot_marker(&factory);
+
+        let db = factory.provider().unwrap();
+        assert_eq!(
+            LatestStateProviderRef::new(&db).storage(A, slot).unwrap(),
+            Some(U256::from(42))
+        );
+    }
+
+    /// Storage: a slot that never existed, legacy DB with the marker and absent from both
+    /// tables: returns `None`.
+    #[test]
+    fn storage_legacy_marker_absent_slot_is_none() {
+        let factory = create_test_provider_factory();
+        set_hashed_snapshot_marker(&factory);
+        let slot = b256!("0x0000000000000000000000000000000000000000000000000000000000000005");
+
+        let db = factory.provider().unwrap();
+        assert_eq!(LatestStateProviderRef::new(&db).storage(A, slot).unwrap(), None);
     }
 }
