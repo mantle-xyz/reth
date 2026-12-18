@@ -31,15 +31,19 @@ rc2's `op-reth/` differs from OP `op-reth/v2.11.0` in 49 paths (`diff -rq`): the
 2 test files the patch leaves out, and 6 upstream paths rc2 does not carry. Paths are under
 `op-reth/crates/` unless they start with `op-reth/`.
 
+A row is ported by a three-way merge of each of its files, `git merge-file` with base `8ff8275c2b`
+(the `op-reth/v2.11.0` split rc2 was built on), ours `dev/eip-8141` and theirs
+`mantle-v1.8.0-rc2`; the commit message lists the conflicts and how they were resolved.
+
 | Path | Change | Status |
 |-|-|-|
 | `chainspec/res/superchain-configs.tar`, `chainspec/build.rs` | The tar is committed and used as is. Upstream regenerates it from the optimism monorepo's superchain-registry submodule, which this repository cannot reach. | done (tar from superchain-registry `bfeb4b01`); the `build.rs` note is not re-added |
-| `chainspec/src/lib.rs`, `chainspec/Cargo.toml` | `blob_params_at_timestamp` returns zero blob counts, as op-geth: OP chains have no blob schedule, and from Jovian `blobGasUsed` holds the DA footprint, which skewed `eth_feeHistory`'s `blobGasUsedRatio`. Before Arsia the base fee stays at the parent's, as op-geth's `CalcBaseFee`. Mantle fork predicates (`is_mantle`, Skadi, Limb, Arsia, HoodiBvmUpgrade). | to port |
-| `cli/src/chainspec.rs`, `cli/Cargo.toml`, `cli/tests/snapshots/cli.snap` | `--chain` takes `mantle` (the default), `mantle-mainnet` (alias), `mantle-sepolia` and `mantle-hoodi`. A genesis file gets Mantle's hardfork fields (`from_mantle_genesis`). | to port |
-| `cli/src/metrics.rs` | The hardfork activation metric also reports Mantle's forks. | to port |
-| `consensus/src/lib.rs`, `consensus/Cargo.toml` | On Mantle: header `extraData` is checked as op-geth does (exact length and version, elasticity 0 accepted); the EIP-7934 block size limit applies once Osaka (Limb) is active, where upstream OP disables it; no EIP-1559 base fee check before Arsia; the receipt root precomputed by the streaming task is ignored, because it does not strip the deposit fields. | to port |
-| `consensus/src/proof.rs` | The receipt root always strips `deposit_nonce` and `deposit_receipt_version` on Mantle. Mantle activates Canyon with Arsia, so upstream's `regolith && !canyon` rule would stop stripping. | to port |
-| `evm/src/build.rs`, `node/src/engine.rs` | Withdrawals in an assembled block and the engine's Shanghai check follow Shanghai's own activation (Skadi), not Canyon. | to port |
+| `chainspec/src/lib.rs`, `chainspec/Cargo.toml` | `blob_params_at_timestamp` returns zero blob counts, as op-geth: OP chains have no blob schedule, and from Jovian `blobGasUsed` holds the DA footprint, which skewed `eth_feeHistory`'s `blobGasUsedRatio`. Before Arsia the base fee stays at the parent's, as op-geth's `CalcBaseFee`. Mantle fork predicates (`is_mantle`, Skadi, Limb, Arsia, HoodiBvmUpgrade). | done |
+| `cli/src/chainspec.rs`, `cli/Cargo.toml`, `cli/tests/snapshots/cli.snap` | `--chain` takes `mantle` (the default), `mantle-mainnet` (alias), `mantle-sepolia` and `mantle-hoodi`. A genesis file gets Mantle's hardfork fields (`from_mantle_genesis`). | done |
+| `cli/src/metrics.rs` | The hardfork activation metric also reports Mantle's forks. | done |
+| `consensus/src/lib.rs`, `consensus/Cargo.toml` | On Mantle: header `extraData` is checked as op-geth does (exact length and version, elasticity 0 accepted); the EIP-7934 block size limit applies once Osaka (Limb) is active, where upstream OP disables it; no EIP-1559 base fee check before Arsia; the receipt root precomputed by the streaming task is ignored, because it does not strip the deposit fields. | done |
+| `consensus/src/proof.rs` | The receipt root always strips `deposit_nonce` and `deposit_receipt_version` on Mantle. Mantle activates Canyon with Arsia, so upstream's `regolith && !canyon` rule would stop stripping. | done: Mantle or upstream's `receipt_root_strips_deposit_nonce` |
+| `evm/src/build.rs`, `node/src/engine.rs` | Withdrawals in an assembled block and the engine's Shanghai check follow Shanghai's own activation (Skadi), not Canyon. | done |
 | `evm/src/config.rs` | A pending or simulated block gets a zero parent beacon root, as op-geth's `eth_simulateV1` (`internal/ethapi/simulate.go`: zero unless a `beaconRoot` override is given) and paradigmxyz/reth#24652. OP keeps the parent's root, already in v2.11.0; rc2 overrode that on purpose (`26877ce038`). | to port as in rc2, and fix the `UPSTREAM-MIRROR` doc comment above it, which rc2 left describing OP's choice |
 | `evm/src/l1.rs` | L1 info is also read from `setL1BlockValuesArsia()` (selector `0x49e72383`), laid out as Jovian's. | to port |
 | `evm/src/execute.rs` | Test: deposit receipts have no `deposit_receipt_version` on Mantle. | to port |

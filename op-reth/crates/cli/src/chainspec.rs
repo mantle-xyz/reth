@@ -1,6 +1,12 @@
+use mantle_reth_chainspec::{MANTLE_HOODI, MANTLE_MAINNET, MANTLE_SEPOLIA, from_mantle_genesis};
 use reth_cli::chainspec::{ChainSpecParser, parse_genesis};
-use reth_optimism_chainspec::{OpChainSpec, SUPPORTED_CHAINS, generated_chain_value_parser};
+use reth_optimism_chainspec::{OpChainSpec, generated_chain_value_parser};
 use std::sync::Arc;
+
+/// [MANTLE] The `--chain` names listed in help, `mantle` first so it stays the default.
+/// `mantle-mainnet` is a backwards-compatible alias for the pre-elysium chain name. The OP
+/// Superchain names still parse.
+const SUPPORTED_CHAINS: &[&str] = &["mantle", "mantle-mainnet", "mantle-sepolia", "mantle-hoodi"];
 
 /// Optimism chain specification parser.
 #[derive(Debug, Clone, Default)]
@@ -22,10 +28,17 @@ impl ChainSpecParser for OpChainSpecParser {
 /// The value parser matches either a known chain, the path
 /// to a json file, or a json formatted string in-memory. The json needs to be a Genesis struct.
 pub fn chain_value_parser(s: &str) -> eyre::Result<Arc<OpChainSpec>, eyre::Error> {
+    // [MANTLE] Mantle's chains, and Mantle's hardfork fields for a genesis file.
+    match s {
+        "mantle" | "mantle-mainnet" => return Ok(MANTLE_MAINNET.clone()),
+        "mantle-sepolia" => return Ok(MANTLE_SEPOLIA.clone()),
+        "mantle-hoodi" => return Ok(MANTLE_HOODI.clone()),
+        _ => {}
+    }
     if let Some(op_chain_spec) = generated_chain_value_parser(s) {
         Ok(op_chain_spec)
     } else {
-        Ok(Arc::new(parse_genesis(s)?.into()))
+        Ok(Arc::new(from_mantle_genesis(parse_genesis(s)?)))
     }
 }
 
