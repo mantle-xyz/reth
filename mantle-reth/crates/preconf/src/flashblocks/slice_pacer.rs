@@ -123,7 +123,19 @@ impl Budget {
     }
 
     fn fits(&self, amount: u64) -> bool {
-        self.used.saturating_add(amount) <= self.ceiling
+        let total = self.used.saturating_add(amount);
+        if total <= self.ceiling {
+            return true;
+        }
+        // An amount larger than a whole batch never fits one slice's share, so
+        // waiting until the ceiling reaches `used + amount` hands the allowance
+        // to every cheaper transaction first, and a pool that keeps refilling
+        // with them pushes it past the block limit for good (Zenith audit
+        // 2026-12-mantle #10). It may borrow ahead of later slices instead, as
+        // long as this slice has not already borrowed and the block limit
+        // holds; later slices then wait only for what it actually burned,
+        // since settling hands the rest back.
+        amount > self.per_batch && self.used <= self.ceiling && total <= self.block_limit
     }
 
     fn record(&mut self, amount: u64) {
@@ -229,6 +241,11 @@ impl SlicePacer {
     }
 
     /// Charge a transaction against the allowance, at its declared gas limit.
+    ///
+    /// In each dimension the charge fits when it stays under the accumulated
+    /// ceiling. A charge larger than a whole batch, which no single slice's
+    /// share can hold, may instead borrow ahead of later slices, provided
+    /// that dimension has not already borrowed and the block limit holds.
     ///
     /// `None` when it does not fit — nothing is charged in that case.
     pub fn reserve(&mut self, declared_gas: u64, da_bytes: u64) -> Option<Reservation> {
@@ -405,9 +422,9 @@ mod tests {
     fn the_first_slice_opens_with_one_batch_available() {
         let mut pacer = pacer();
 
-        assert!(pacer.reserve(3_000_001, 0).is_none());
         let reservation = pacer.reserve(3_000_000, 0).expect("one batch is available up front");
         pacer.settle(reservation, 3_000_000);
+        assert!(pacer.reserve(1, 0).is_none(), "and only one batch");
     }
 
     #[test]
@@ -424,8 +441,82 @@ mod tests {
     #[test]
     fn a_reservation_that_does_not_fit_is_refused() {
         let mut pacer = pacer();
+        assert!(spend(&mut pacer, 2_000_000, 0));
 
-        assert!(pacer.reserve(3_000_001, 0).is_none());
+        assert!(pacer.reserve(1_000_001, 0).is_none());
+    }
+
+    // ── transactions larger than a batch (Zenith audit 2026-12-mantle #10) ──
+
+    /// One slice's share can never hold it, so it borrows ahead of later
+    /// slices instead of waiting for the ceiling to catch up.
+    #[test]
+    fn a_transaction_larger_than_a_batch_borrows_ahead() {
+        let mut pacer = pacer();
+        assert!(spend(&mut pacer, 1_000_000, 0));
+
+        let reservation = pacer.reserve(21_000_000, 0).expect("borrows ahead of later slices");
+        pacer.settle(reservation, 15_000_000);
+
+        // Later slices wait for what it burned, not for what it declared.
+        assert!(!pacer.has_headroom());
+        for _ in 0..4 {
+            pacer.tick();
+        }
+        assert!(!pacer.has_headroom(), "ceiling 15M against 16M used");
+        pacer.tick();
+        assert!(pacer.has_headroom(), "ceiling 18M");
+        assert!(spend(&mut pacer, 2_000_000, 0));
+    }
+
+    /// Borrowing is once per catch-up: a slice already over its ceiling does
+    /// not lend again.
+    #[test]
+    fn a_slice_that_already_borrowed_does_not_borrow_again() {
+        let mut pacer = pacer();
+        assert!(spend(&mut pacer, 10_000_000, 0));
+
+        assert!(pacer.reserve(4_000_000, 0).is_none());
+        assert!(pacer.reserve(1, 0).is_none());
+    }
+
+    #[test]
+    fn borrowing_ahead_never_passes_the_block_limit() {
+        let mut pacer = pacer();
+        assert!(spend(&mut pacer, 3_000_000, 0));
+        pacer.tick();
+
+        assert!(pacer.reserve(27_000_001, 0).is_none(), "30M + 1 would pass the block limit");
+        assert!(spend(&mut pacer, 27_000_000, 0));
+    }
+
+    /// The audit scenario: a large transaction ranked first in every slice,
+    /// and a pool of cheaper ones that burn what they declare. Without
+    /// borrowing it is skipped in every slice while the cheaper ones spend the
+    /// allowance, until `used + declared` passes the block limit for good.
+    #[test]
+    fn cheaper_transactions_do_not_starve_a_large_one() {
+        let mut pacer = pacer();
+        let mut fillers = 12;
+        let mut large_admitted_in = None;
+
+        for slice in 0..10 {
+            if slice > 0 {
+                pacer.tick();
+            }
+            if large_admitted_in.is_none() &&
+                let Some(reservation) = pacer.reserve(21_000_000, 0)
+            {
+                pacer.settle(reservation, 15_000_000);
+                large_admitted_in = Some(slice);
+            }
+            while fillers > 0 && spend(&mut pacer, 990_000, 0) {
+                fillers -= 1;
+            }
+        }
+
+        assert_eq!(large_admitted_in, Some(0), "it ranks first, so it goes in the first slice");
+        assert_eq!(fillers, 0, "and every cheaper transaction still fits the block");
     }
 
     /// Gas is reserved at the declared limit and refunded down to what the
@@ -538,8 +629,9 @@ mod tests {
         let mut pacer = SlicePacer::new(&s);
         pacer.tick();
 
-        assert!(!spend(&mut pacer, 0, 200_001), "DA has its own ceiling, independent of gas");
-        assert!(spend(&mut pacer, 0, 200_000), "the opening batch plus one tick");
+        assert!(spend(&mut pacer, 0, 150_000), "the opening batch plus one tick");
+        assert!(!spend(&mut pacer, 0, 50_001), "DA has its own ceiling, independent of gas");
+        assert!(spend(&mut pacer, 0, 50_000));
     }
 
     /// DA bytes are known before execution, so settling refunds gas only —
@@ -578,8 +670,9 @@ mod tests {
 
         let mut pacer = SlicePacer::new(&s);
 
-        assert!(!spend(&mut pacer, 0, 30_001));
-        assert!(spend(&mut pacer, 0, 30_000), "30_000 bytes x 100 = 3M footprint gas");
+        assert!(spend(&mut pacer, 0, 20_000), "20_000 bytes x 100 = 2M footprint gas");
+        assert!(!spend(&mut pacer, 0, 10_001), "1_000_100 more would pass the 3M ceiling");
+        assert!(spend(&mut pacer, 0, 10_000));
     }
 
     #[test]
