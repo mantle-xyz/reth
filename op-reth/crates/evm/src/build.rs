@@ -5,6 +5,7 @@ use alloy_consensus::{
 };
 use alloy_eips::{eip7685::EMPTY_REQUESTS_HASH, merge::BEACON_NONCE};
 use alloy_primitives::{B256, Bloom};
+use reth_chainspec::EthereumHardforks;
 use reth_evm::{
     BlockExecutionError, EvmEnv,
     execute::{BlockAssembler, BlockAssemblerInput, BlockExecutorFactory},
@@ -82,7 +83,7 @@ impl OpBlockAssembler {
                 isthmus::withdrawals_root(execution_state, state_provider)
                     .map_err(BlockExecutionError::other)?,
             )
-        } else if self.chain_spec.is_canyon_active_at_timestamp(timestamp) {
+        } else if self.chain_spec.is_shanghai_active_at_timestamp(timestamp) {
             Some(EMPTY_WITHDRAWALS)
         } else {
             None
@@ -132,7 +133,7 @@ impl OpBlockAssembler {
                 ommers: Default::default(),
                 withdrawals: self
                     .chain_spec
-                    .is_canyon_active_at_timestamp(timestamp)
+                    .is_shanghai_active_at_timestamp(timestamp)
                     .then(Default::default),
             },
         ))
