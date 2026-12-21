@@ -32,6 +32,7 @@ reth-engine-primitives = { workspace = true, features = ["std"] }
 reth-optimism-evm = { workspace = true, features = ["std"] }
 reth-optimism-chainspec.workspace = true
 reth-optimism-forks.workspace = true
+mantle-reth-block-size.workspace = true
 reth-optimism-primitives = { workspace = true, features = ["reth-codec"] }
 reth-optimism-txpool.workspace = true
 
@@ -55,6 +56,8 @@ sha2.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
+mantle-reth-chainspec.workspace = true
+alloy-op-hardforks.workspace = true
 alloy-rpc-types-eth.workspace = true
 metrics-exporter-prometheus.workspace = true
 metrics-util.workspace = true

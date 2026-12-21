@@ -6,16 +6,18 @@ use crate::{
 use alloy_consensus::{BlockHeader, Sealable, Transaction, Typed2718, transaction::Recovered};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{Address, Sealed, U256};
+use alloy_rlp::Encodable;
 use alloy_rpc_types_debug::ExecutionWitness;
 use alloy_rpc_types_engine::PayloadId;
 use evm2::evm::{CacheDB, Db, DynDatabase};
+use mantle_reth_block_size::{BlockSizeBudget, RawSizeAdmission};
 use op_alloy_consensus::{
     ParsedPostExecPayload, PostExecPayloadValidationError, SDMGasEntry, TxPostExec,
     build_post_exec_tx, parse_post_exec_payload_from_transactions, total_gas_refund,
 };
 use op_evm2::{L1BlockInfo, constants::L1_BLOCK_CONTRACT};
 use reth_basic_payload_builder::*;
-use reth_chainspec::ChainSpecProvider;
+use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
 use reth_evm::{
     Database, Evm as _, EvmEnv as _,
     database::StateProviderDatabase,
@@ -326,7 +328,8 @@ fn convert_build_args(
     let payload_id = config.payload_id;
     let builder_attrs =
         OpPayloadBuilderAttributes::from_rpc_attrs(parent_hash, payload_id, config.attributes.0)
-            .map_err(PayloadBuilderError::other)?;
+            // [MANTLE] Attributes that fail to decode are invalid attributes, not a builder error.
+            .map_err(PayloadBuilderError::invalid_attributes)?;
     Ok(BuildArguments {
         config: PayloadConfig {
             parent_header: config.parent_header,
@@ -445,10 +448,15 @@ impl<Txs> OpBuilder<'_, Txs> {
                 block_number,
                 entries,
                 |tx: Recovered<OpTransactionSigned>| {
+                    // [MANTLE] The real post-exec item replaces its reserve in the size budget.
+                    let tx_rlp_length = tx.length();
                     builder
                         .execute_transaction(tx)
                         .inspect_err(|err| ctx.disable_sdm_on_refund_policy_failure(err))
-                        .map(|g| g.tx_gas_used())
+                        .map(|g| {
+                            info.block_size.record_post_exec(tx_rlp_length);
+                            g.tx_gas_used()
+                        })
                 },
             )?;
             refund_gas
@@ -466,6 +474,13 @@ impl<Txs> OpBuilder<'_, Txs> {
         } = builder.finish(state_provider, None)?;
 
         OpPayloadBuilderMetrics::default().record_sdm_refund_gas(sdm_refund_gas);
+
+        // [MANTLE] The exact EIP-7934 check; the budget above is only an estimate.
+        // EVM2-TODO: this check and the post-exec `record_post_exec` above have no test until
+        // A5 restores `mantle-reth/crates/integration-tests/tests/payload_block_size.rs`.
+        info.block_size
+            .validate_final_rlp_length(block.rlp_length())
+            .map_err(PayloadBuilderError::other)?;
 
         let sealed_block = Arc::new(block.sealed_block().clone());
         debug!(target: "payload_builder", id=%ctx.payload_id(), sealed_block_header = ?sealed_block.header(), "sealed built block");
@@ -674,6 +689,9 @@ pub struct ExecutionInfo {
     pub cumulative_uncompressed_bytes: u64,
     /// Tracks fees from executed mempool transactions
     pub total_fees: U256,
+    /// `[MANTLE]` Shared Mantle Osaka raw RLP budget, including a possible SDM post-exec
+    /// transaction.
+    pub block_size: BlockSizeBudget,
 }
 
 impl ExecutionInfo {
@@ -685,6 +703,7 @@ impl ExecutionInfo {
             cumulative_da_bytes_used: 0,
             cumulative_uncompressed_bytes: 0,
             total_fees: U256::ZERO,
+            block_size: BlockSizeBudget::disabled(),
         }
     }
 
@@ -949,7 +968,16 @@ where
         builder: &mut impl BlockBuilder<Primitives = OpPrimitives>,
         mut committed_txs: Option<&mut Vec<Recovered<OpTransactionSigned>>>,
     ) -> Result<ExecutionInfo, PayloadBuilderError> {
-        let mut info = ExecutionInfo::new();
+        // [MANTLE] EIP-7934 block size budget for Mantle blocks from Osaka (Limb).
+        let mut info = ExecutionInfo {
+            block_size: BlockSizeBudget::new(
+                self.chain_spec.is_mantle(),
+                self.chain_spec.is_osaka_active_at_timestamp(self.attributes().timestamp()),
+                self.parent().number().saturating_add(1),
+                self.sdm_production_enabled(),
+            ),
+            ..ExecutionInfo::new()
+        };
 
         for sequencer_tx in &self.attributes().transactions {
             // A sequencer's block should never contain blob transactions.
@@ -992,6 +1020,11 @@ where
             // Count the sequencer tx towards the block's uncompressed size so the pool-tx
             // uncompressed-size check starts from the right total.
             info.cumulative_uncompressed_bytes += sequencer_tx.encode_2718_len() as u64;
+            // [MANTLE]
+            info.block_size.record_transaction(
+                sequencer_tx.length(),
+                !sequencer_tx.inner().is_deposit() && sequencer_tx.inner().as_post_exec().is_none(),
+            );
 
             // Record the successfully committed transaction for callers that want per-call
             // visibility.
@@ -1082,16 +1115,21 @@ where
                     ),
                 );
 
-            if info.is_tx_over_limits(
-                tx_da_size,
-                block_gas_limit,
-                tx_da_limit,
-                block_da_limit,
-                tx.gas_limit(),
-                da_footprint_gas_scalar,
-                tx_uncompressed_size,
-                max_uncompressed_block_size,
-            ) {
+            // [MANTLE] A transaction that would push the block past the size budget is skipped.
+            let sdm_refund_possible =
+                !tx.inner().is_deposit() && tx.inner().as_post_exec().is_none();
+            if info.block_size.admission(tx.length(), sdm_refund_possible) != RawSizeAdmission::Fits ||
+                info.is_tx_over_limits(
+                    tx_da_size,
+                    block_gas_limit,
+                    tx_da_limit,
+                    block_da_limit,
+                    tx.gas_limit(),
+                    da_footprint_gas_scalar,
+                    tx_uncompressed_size,
+                    max_uncompressed_block_size,
+                )
+            {
                 // we can't fit this transaction into the block, so we need to mark it as
                 // invalid which also removes all dependent transaction from
                 // the iterator before we can continue
@@ -1158,6 +1196,8 @@ where
             info.accumulate_gas(tx_gas_used, evm_gas_used);
             info.cumulative_da_bytes_used += tx_da_size;
             info.cumulative_uncompressed_bytes += tx_uncompressed_size;
+            // [MANTLE]
+            info.block_size.record_transaction(tx.length(), sdm_refund_possible);
 
             // update and add to total fees
             info.total_fees += U256::from(miner_fee) * U256::from(tx_gas_used);
@@ -1182,3 +1222,6 @@ where
 mod admission_tests;
 #[cfg(test)]
 mod tests;
+// [MANTLE]
+#[cfg(test)]
+mod mantle_tests;

@@ -50,8 +50,8 @@ A row is ported by a three-way merge of each of its files, `git merge-file` with
 | `evm/src/tx.rs` | `OpTxEnvConverter` rejects a legacy `gasPrice` below the base fee in `eth_call`, `eth_estimateGas` and `eth_simulateV1`, as geth's `preCheck`. rc2 did it in its alloy-evm patch (alloy-rs/evm#444); reth v2.12's `CallFees` in `reth-rpc-convert` does not. | done (added on this branch) |
 | `node/src/args.rs`, `node/src/node.rs` | `--rollup.historicalrpc.cutoff`, the first block served locally when historical forwarding is on. Defaults to 87,370,343 on Mantle mainnet (the first complete block after the state-import anchor 87,370,342) and to Bedrock elsewhere; 0 turns forwarding off. | to port |
 | `node/src/node.rs` | The pool builder does not ask the chain spec about interop: Mantle has no interop fork. | done (added on this branch) |
-| `payload/src/block_size.rs` (new), `payload/src/builder.rs`, `payload/src/lib.rs`, `payload/Cargo.toml` | The builder keeps a Mantle block within the EIP-7934 size limit once Osaka is active, counting the SDM post-exec transaction, and checks the final RLP length. Payload attributes that fail to decode are reported as invalid attributes. | to port |
-| `payload/src/payload.rs`, `payload/src/builder/admission_tests.rs`, `payload/src/builder/tests.rs` | Tests: a BVM_ETH `ethTxValue` above `u128::MAX` decodes; Mantle's 1,000,000 pool overhead; the fee overlay. | to port |
+| `payload/src/block_size.rs` (new), `payload/src/builder.rs`, `payload/src/lib.rs`, `payload/Cargo.toml` | The builder keeps a Mantle block within the EIP-7934 size limit once Osaka is active, counting the SDM post-exec transaction, and checks the final RLP length. Payload attributes that fail to decode are reported as invalid attributes. | done: the budget moved to `mantle-reth-block-size` (§4), so `builder.rs` and `Cargo.toml` carry only the calls and `block_size.rs` is not in `op-reth/` |
+| `payload/src/payload.rs`, `payload/src/builder/admission_tests.rs`, `payload/src/builder/tests.rs` | Tests: a BVM_ETH `ethTxValue` above `u128::MAX` decodes; Mantle's 1,000,000 pool overhead; the fee overlay. | `payload.rs`: done. `admission_tests.rs`: to port with the txpool rows. `builder/tests.rs`: not needed, its change was the `extra_balance_cost` overlay |
 | `primitives/src/transaction/signed.rs`, `primitives/proptest-regressions/` | Test: network RLP round trip of a post-exec transaction. | to port |
 | `rpc/src/error.rs` | BVM_ETH errors (a value above the BVM_ETH balance, as op-geth's `ErrEthTxValueTooLarge`; other BVM_ETH failures) and an L1-cost-out-of-range error, mapped to op-geth's error types. | to port |
 | `rpc/src/eth/call.rs` | `eth_estimateGas` follows op-geth's `gasestimator.go`: the `stateOverride` balance of `from`, a value pre-check, the Arsia balance check after estimation, a ceiling capped by affordable gas (gated by the fee cap) and by the RPC gas cap, the 21,000 shortcut only when affordable, and op-geth's error when the call runs out of gas at the ceiling. | to port |
@@ -96,6 +96,7 @@ The Mantle-only changes are not in `v2.12.1`:
 | Crate | What |
 |-|-|
 | `mantle-reth-cli` | The shipped node binary (`op-reth`): Mantle chain spec parser, node entry point, version injection. Build it with `-p mantle-reth-cli`. |
+| `mantle-reth-block-size` | The EIP-7934 block size budget for Mantle blocks from Osaka (Limb), shared by op-reth's payload builder and `mantle-reth-preconf`. |
 | `mantle-reth-chainspec` | Mantle mainnet, Sepolia and Hoodi chain specs. |
 | `mantle-reth-eth-api` | Eth API helpers: the Arsia gas estimation balance check, the state export hook. |
 | `mantle-reth-rpc-ext` | The per-transaction `debug_traceBlock*` fallback. |
