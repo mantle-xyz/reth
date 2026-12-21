@@ -169,6 +169,31 @@ impl SequencerClient {
         Ok(tx_hash)
     }
 
+    /// `[MANTLE]` Forwards a raw transaction with `eth_sendRawTransactionWithPreconf` and returns
+    /// the sequencer's preconfirmation event as raw JSON.
+    ///
+    /// The caller decodes it (e.g. into `mantle_reth_rpc_ext::PreconfTxEvent`), which keeps this
+    /// crate free of Mantle's preconf types.
+    pub async fn forward_raw_transaction_with_preconf(
+        &self,
+        tx: &[u8],
+    ) -> Result<serde_json::Value, SequencerClientError> {
+        let start = Instant::now();
+        let rlp_hex = hex::encode_prefixed(tx);
+        let preconf_event = self
+            .request("eth_sendRawTransactionWithPreconf", (rlp_hex,))
+            .await
+            .inspect_err(|err| {
+                warn!(
+                    target: "rpc::eth",
+                    %err,
+                    "Failed to forward transaction with preconf to sequencer",
+                );
+            })?;
+        self.metrics().record_forward_latency(start.elapsed());
+        Ok(preconf_event)
+    }
+
     /// Forwards a transaction conditional to the sequencer endpoint.
     pub async fn forward_raw_transaction_conditional(
         &self,
