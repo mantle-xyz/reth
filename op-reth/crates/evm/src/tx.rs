@@ -168,8 +168,8 @@ mod rpc_impl {
     use evm2::ethereum::TxEnvelope;
     use op_alloy_rpc_types::OpTransactionRequest;
     use op_evm2::OpTypedTx;
-    use reth_evm::ConfigureEvm;
-    use reth_rpc_eth_api::{TryIntoTxEnv, transaction::TxEnvConverter};
+    use reth_evm::{ConfigureEvm, EvmEnv};
+    use reth_rpc_eth_api::{CallFeesError, TryIntoTxEnv, transaction::TxEnvConverter};
 
     impl<Evm> TxEnvConverter<OpTransactionRequest, Evm> for OpTxEnvConverter
     where
@@ -183,6 +183,7 @@ mod rpc_impl {
             req: OpTransactionRequest,
             evm_env: &reth_evm::EvmEnvFor<Evm>,
         ) -> Result<reth_evm::TxEnvFor<Evm>, Self::Error> {
+            ensure_legacy_gas_price(req.as_ref(), evm_env.block_env().basefee)?;
             let tx: Recovered<TxEnvelope> = req.as_ref().clone().try_into_tx_env(evm_env)?;
             let (tx, caller) = tx.into_parts();
             let tx = match tx {
@@ -193,6 +194,24 @@ mod rpc_impl {
                 TxEnvelope::Eip4844(_) => return Err(OpTxEnvError::BlobTransaction),
             };
             Ok(Recovered::new_unchecked(OpTxEnv(OpTx::unencoded(tx)), caller).into())
+        }
+    }
+
+    /// `[MANTLE]` A legacy `gasPrice` is also the fee cap, so a nonzero one must cover the base
+    /// fee, as geth's `preCheck` (`core/state_transition.go`). Upstream's `CallFees::ensure_fees`
+    /// checks only `maxFeePerGas`; rc2 carried this check in alloy-evm (alloy-rs/evm#444).
+    pub(super) fn ensure_legacy_gas_price(
+        req: &alloy_rpc_types_eth::TransactionRequest,
+        base_fee: U256,
+    ) -> Result<(), OpTxEnvError> {
+        let legacy = req.max_fee_per_gas.is_none() &&
+            req.max_priority_fee_per_gas.is_none() &&
+            req.max_fee_per_blob_gas.is_none();
+        match req.gas_price {
+            Some(gas_price) if legacy && gas_price != 0 && U256::from(gas_price) < base_fee => {
+                Err(reth_rpc_eth_api::EthTxEnvError::from(CallFeesError::FeeCapTooLow).into())
+            }
+            _ => Ok(()),
         }
     }
 }
@@ -295,5 +314,29 @@ mod tests {
 
         assert!(matches!(tx.0.tx, OpTypedTx::Eip2930(_)));
         assert_eq!(tx.chain_id(), Some(0));
+    }
+
+    // [MANTLE]
+    #[cfg(feature = "rpc")]
+    #[test]
+    fn legacy_gas_price_below_the_base_fee_is_rejected() {
+        use alloy_rpc_types_eth::TransactionRequest;
+
+        let base_fee = U256::from(15_000_000_000u64);
+        let check = |req: TransactionRequest| rpc_impl::ensure_legacy_gas_price(&req, base_fee);
+        let legacy = |gas_price: u128| TransactionRequest {
+            gas_price: Some(gas_price),
+            ..Default::default()
+        };
+
+        assert!(check(legacy(15_000_000_000 - 1)).is_err());
+        assert!(check(legacy(15_000_000_000)).is_ok());
+        // zero skips the check, as geth's `skipCheck` under `NoBaseFee`
+        assert!(check(legacy(0)).is_ok());
+        assert!(check(TransactionRequest::default()).is_ok());
+        // a 1559 request is left to `CallFees::ensure_fees`
+        let mut eip1559 = legacy(1);
+        eip1559.max_fee_per_gas = Some(15_000_000_000);
+        assert!(check(eip1559).is_ok());
     }
 }
