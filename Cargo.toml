@@ -12,7 +12,7 @@
 #   revm / revm-inspectors → still pinned for the mantle-reth crates that have not moved to evm2 yet
 #
 # patches/ holds reth crates vendored from v2.12.1 with a Mantle change (MANTLE_CHANGES.md §3):
-# reth-provider. The other crates rc2 patched are listed in evm2-migration/README.md.
+# reth-provider, reth-rpc-convert. The other crates rc2 patched are listed in evm2-migration/README.md.
 
 [workspace.package]
 edition = "2024"
@@ -63,6 +63,7 @@ members = [
 
   # reth crates vendored with a Mantle change, wired in by [patch] below (MANTLE_CHANGES.md §3)
   "patches/reth-provider/",
+  "patches/reth-rpc-convert/",
 
   # Optimism ecosystem crates (from mantle-xyz/mantle-v2, git dependency)
   # (no longer workspace members — referenced via git dep)
@@ -475,6 +476,8 @@ tar = "0.4.44"
 [patch."https://github.com/paradigmxyz/reth"]
 # Mantle: hashed-only snapshot exec-read fallback
 reth-provider = { path = "patches/reth-provider" }
+# Mantle: CallFees rejects a legacy gasPrice below the base fee
+reth-rpc-convert = { path = "patches/reth-rpc-convert" }
 
 # ==================== [patch.crates-io] — Force all deps to use our git versions ====================
 # Without this, paradigmxyz/reth uses crates.io revm while we use git revm,

@@ -60,7 +60,7 @@ A row is ported by a three-way merge of each of its files, `git merge-file` with
 | `rpc/src/sequencer.rs` | `forward_raw_transaction_with_preconf` (`eth_sendRawTransactionWithPreconf`). | to port |
 | `rpc/src/state.rs` | `acquire_tracing_permit`, which bounds `eth_getProof` on the proofs sidecar. | to port |
 | `txpool/src/validator.rs` | L1 info gas overhead 1,000,000 (op-geth's Mantle `l1InfoGasOverhead`; upstream 70,000); operator fee from Arsia; the L1 fee scaled by the token ratio read from GasOracle state; the fee overlay stored on the transaction, so the pool's cumulative balance check reserves it. | to port |
-| `txpool/src/transaction.rs` | `extra_balance_cost` replaces upstream's `set_op_fee_reservation`. Needs the `reth-transaction-pool` hook (§3). | to port |
+| `txpool/src/transaction.rs` | `extra_balance_cost` replaces upstream's `set_op_fee_reservation`. Needs the `reth-transaction-pool` hook (§3). | not needed: upstream's `set_op_fee_reservation` does the same, and the validator row reserves Mantle's fees through it |
 | `txpool/src/estimated_da_size.rs` | The DA size estimate matches Mantle's executor: divide, then multiply by the scalar. | to port |
 | `node/tests/it/debug_trace_post_exec.rs` | Test: deposit literals gain `eth_value` and `eth_tx_value`. Not in the patch. | to port |
 | `op-reth/DockerfileOp`, `op-reth/DockerfileOp.cross`, `op-reth/Cross.toml` | Image source label `mantle-xyz/reth`. `just docker-build-push-tags` builds the image from `DockerfileOp.cross`. Nothing references `op-reth/Cross.toml`; the release build uses the root one. | to port: `DockerfileOp.cross` (that recipe fails without it) and the label |
@@ -84,8 +84,8 @@ The Mantle-only changes are not in `v2.12.1`:
 |-|-|-|-|
 | `reth-provider` | Hashed-only snapshot fallback. A database built by `init-state --without-evm` from a hashed-only snapshot carries a marker; on such a legacy-layout database (`storage_v2 = false`), `LatestStateProvider` reads accounts and slots missing from the plain tables out of the hashed tables. Without it they read as zero and the state root diverges. | Nodes initialised from such a snapshot | done: `patches/reth-provider`, vendored unchanged in `f7a52b4e40` |
 | `reth-rpc` | `JsTraceInterrupt` is public. | `mantle-reth-rpc-ext`: its per-transaction `debug_traceBlock*` fallback applies the same JS tracer timeout | to port |
-| `reth-transaction-pool` | The `PoolTransaction::extra_balance_cost` hook. The pending pool keeps a sender's candidate when a discard meets a pruned nonce gap (mantle-xyz/reth#267). | op-reth's txpool; `mantle-reth-preconf` | to port |
-| `reth-rpc-convert` | `CallFees::ensure_fees` rejects a legacy `gasPrice` below the base fee, as geth. rc2 patched this in alloy-evm (alloy-rs/evm#444, still open); reth v2.12 moved `CallFees` into `reth-rpc-convert` without the check. | `eth_call`, `eth_estimateGas` | to port |
+| `reth-transaction-pool` | The `PoolTransaction::extra_balance_cost` hook. The pending pool keeps a sender's candidate when a discard meets a pruned nonce gap (mantle-xyz/reth#267). | op-reth's txpool; `mantle-reth-preconf` | not needed: v2.12.1 has the pruned-gap fix (`pool/pending.rs` `remove_transaction`), and #24591's `OpPooledTx::set_op_fee_reservation` folds the OP fees into `cost()`, which every pool balance check sums |
+| `reth-rpc-convert` | `CallFees::ensure_fees` rejects a legacy `gasPrice` below the base fee, as geth. rc2 patched this in alloy-evm (alloy-rs/evm#444, still open); reth v2.12 moved `CallFees` into `reth-rpc-convert` without the check. | `eth_call`, `eth_estimateGas` | done: `patches/reth-rpc-convert` |
 
 ## 4. Mantle crates
 

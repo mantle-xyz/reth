@@ -92,6 +92,12 @@ impl CallFees {
                 // either legacy transaction or no fee fields are specified
                 // when no fields are specified, set gas price to zero
                 let gas_price = gas_price.unwrap_or(U256::ZERO);
+                // [MANTLE PATCH] A legacy gas price is also the fee cap, so a nonzero one must
+                // cover the base fee, as geth's `preCheck` (`core/state_transition.go`;
+                // alloy-rs/evm#444).
+                if !gas_price.is_zero() && gas_price < block_base_fee {
+                    return Err(CallFeesError::FeeCapTooLow);
+                }
                 Ok(Self {
                     gas_price,
                     max_priority_fee_per_gas: None,
@@ -173,6 +179,20 @@ mod tests {
             CallFees::ensure_fees(None, None, None, U256::from(99), None, None, Some(U256::ZERO))
                 .unwrap();
         assert!(gas_price.is_zero());
+    }
+
+    // [MANTLE PATCH]
+    #[test]
+    fn test_legacy_gas_price_below_base_fee() {
+        let base_fee = U256::from(15 * GWEI_TO_WEI);
+        let legacy = |gas_price| {
+            CallFees::ensure_fees(Some(gas_price), None, None, base_fee, None, None, None)
+        };
+
+        assert!(matches!(legacy(base_fee - U256::from(1)), Err(CallFeesError::FeeCapTooLow)));
+        assert_eq!(legacy(base_fee).unwrap().gas_price, base_fee);
+        // a zero gas price skips the check, as geth's `skipCheck` under `NoBaseFee`
+        assert!(legacy(U256::ZERO).unwrap().gas_price.is_zero());
     }
 
     #[test]
