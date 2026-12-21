@@ -1,0 +1,23 @@
+[package]
+name = "mantle-reth-block-size"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Mantle's EIP-7934 block size budget, shared by the standard and preconf payload builders"
+
+[lints]
+workspace = true
+
+[dependencies]
+alloy-consensus.workspace = true
+alloy-primitives.workspace = true
+alloy-rlp.workspace = true
+op-alloy-consensus.workspace = true
+reth-consensus-common.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+alloy-eips.workspace = true

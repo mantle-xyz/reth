@@ -5362,6 +5362,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "mantle-reth-block-size"
+version = "0.1.0"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
+ "alloy-primitives",
+ "alloy-rlp",
+ "op-alloy-consensus",
+ "reth-consensus-common",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "mantle-reth-chainspec"
 version = "0.1.0"
 dependencies = [
@@ -9649,6 +9662,7 @@ version = "2.0.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
+ "alloy-op-hardforks",
  "alloy-primitives",
  "alloy-rlp",
  "alloy-rpc-types-debug",
@@ -9656,6 +9670,8 @@ dependencies = [
  "alloy-rpc-types-eth",
  "derive_more",
  "evm2",
+ "mantle-reth-block-size",
+ "mantle-reth-chainspec",
  "metrics-exporter-prometheus",
  "metrics-util",
  "op-alloy-consensus",
