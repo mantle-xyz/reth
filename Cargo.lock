@@ -5362,6 +5362,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "mantle-reth-block-size"
+version = "0.1.0"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
+ "alloy-primitives",
+ "alloy-rlp",
+ "op-alloy-consensus",
+ "reth-consensus-common",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "mantle-reth-chainspec"
 version = "0.1.0"
 dependencies = [

@@ -52,6 +52,7 @@ members = [
   # Mantle-Reth
   "mantle-reth/crates/cli/",
   "mantle-reth/crates/chainspec/",
+  "mantle-reth/crates/block-size/",
   "mantle-reth/crates/flashblocks/",
   "mantle-reth/crates/flashblocks-types/",
   "mantle-reth/crates/rpc-ext/",
@@ -187,6 +188,7 @@ reth-optimism-trie = { path = "op-reth/crates/trie/" }
 reth-optimism-txpool = { path = "op-reth/crates/txpool/" }
 
 # ==================== MANTLE-RETH INTERNAL CRATES ====================
+mantle-reth-block-size = { path = "mantle-reth/crates/block-size/" }
 mantle-reth-chainspec = { path = "mantle-reth/crates/chainspec/", default-features = false }
 mantle-reth-flashblocks = { path = "mantle-reth/crates/flashblocks/" }
 mantle-reth-flashblocks-types = { path = "mantle-reth/crates/flashblocks-types/" }
