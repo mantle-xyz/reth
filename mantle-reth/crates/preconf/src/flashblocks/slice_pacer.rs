@@ -122,10 +122,12 @@ impl Budget {
         self.ceiling = self.ceiling.saturating_add(self.per_batch).min(self.block_limit);
     }
 
-    fn fits(&self, amount: u64) -> bool {
+    /// How `amount` may be charged now: [`Fit::Within`] the accumulated
+    /// ceiling, [`Fit::Borrow`]ing ahead of later slices, or not at all.
+    fn fit(&self, amount: u64, may_borrow: bool) -> Option<Fit> {
         let total = self.used.saturating_add(amount);
         if total <= self.ceiling {
-            return true;
+            return Some(Fit::Within);
         }
         // An amount larger than a whole batch never fits one slice's share, so
         // waiting until the ceiling reaches `used + amount` hands the allowance
@@ -135,7 +137,15 @@ impl Budget {
         // long as this slice has not already borrowed and the block limit
         // holds; later slices then wait only for what it actually burned,
         // since settling hands the rest back.
-        amount > self.per_batch && self.used <= self.ceiling && total <= self.block_limit
+        //
+        // `may_borrow` is false once this slice has turned a transaction away
+        // for lack of allowance: it ranked higher, so letting a lower-ranked
+        // one borrow past it would invert the tip order.
+        (may_borrow &&
+            amount > self.per_batch &&
+            self.used <= self.ceiling &&
+            total <= self.block_limit)
+            .then_some(Fit::Borrow)
     }
 
     fn record(&mut self, amount: u64) {
@@ -145,6 +155,15 @@ impl Budget {
     fn refund(&mut self, amount: u64) {
         self.used = self.used.saturating_sub(amount);
     }
+}
+
+/// How a charge fits one dimension's allowance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fit {
+    /// Under the accumulated ceiling.
+    Within,
+    /// Past the ceiling, borrowing ahead of later slices.
+    Borrow,
 }
 
 /// A charge already applied to a [`SlicePacer`], to be resolved once the
@@ -163,6 +182,14 @@ impl Budget {
 pub struct Reservation {
     declared_gas: u64,
     da_bytes: u64,
+    borrowed: bool,
+}
+
+impl Reservation {
+    /// Whether any dimension of this charge borrowed ahead of later slices.
+    pub const fn borrowed(&self) -> bool {
+        self.borrowed
+    }
 }
 
 impl Drop for Reservation {
@@ -194,6 +221,10 @@ pub struct SlicePacer {
     da: Option<Budget>,
     footprint: Option<Budget>,
     footprint_scalar: u64,
+    /// Whether this slice has turned a transaction away for lack of
+    /// allowance. Set by a refused [`reserve`](Self::reserve), cleared by
+    /// [`tick`](Self::tick); while set, nothing in this slice may borrow.
+    skipped_this_slice: bool,
 }
 
 impl SlicePacer {
@@ -213,11 +244,12 @@ impl SlicePacer {
                 .da_footprint_gas_per_batch
                 .map(|per_batch| Budget::new(per_batch, limits.block_gas_limit)),
             footprint_scalar: limits.da_footprint_gas_scalar.unwrap_or(0) as u64,
+            skipped_this_slice: false,
         }
     }
 
     /// Open the next slice's allowance by one more batch, up to the block
-    /// limit.
+    /// limit, and let the new slice borrow again.
     ///
     /// Safe to call more often than [`SliceSchedule::tick_count`], which is a
     /// divisor rather than a limit on how many slices a block may publish.
@@ -229,6 +261,7 @@ impl SlicePacer {
         if let Some(footprint) = self.footprint.as_mut() {
             footprint.tick();
         }
+        self.skipped_this_slice = false;
     }
 
     /// Whether any allowance is left at all.
@@ -245,18 +278,29 @@ impl SlicePacer {
     /// In each dimension the charge fits when it stays under the accumulated
     /// ceiling. A charge larger than a whole batch, which no single slice's
     /// share can hold, may instead borrow ahead of later slices, provided
-    /// that dimension has not already borrowed and the block limit holds.
+    /// that dimension has not already borrowed, the block limit holds, and
+    /// this slice has not yet turned a transaction away for lack of
+    /// allowance.
     ///
-    /// `None` when it does not fit — nothing is charged in that case.
+    /// `None` when it does not fit — nothing is charged in that case, and the
+    /// rest of this slice may no longer borrow.
     pub fn reserve(&mut self, declared_gas: u64, da_bytes: u64) -> Option<Reservation> {
         let footprint_gas = da_bytes.saturating_mul(self.footprint_scalar);
+        let may_borrow = !self.skipped_this_slice;
 
-        let fits = self.gas.fits(declared_gas) &&
-            self.da.as_ref().is_none_or(|budget| budget.fits(da_bytes)) &&
-            self.footprint.as_ref().is_none_or(|budget| budget.fits(footprint_gas));
-        if !fits {
+        // An unconfigured dimension never constrains the charge.
+        let gas = self.gas.fit(declared_gas, may_borrow);
+        let da =
+            self.da.as_ref().map_or(Some(Fit::Within), |budget| budget.fit(da_bytes, may_borrow));
+        let footprint = self
+            .footprint
+            .as_ref()
+            .map_or(Some(Fit::Within), |budget| budget.fit(footprint_gas, may_borrow));
+        let (Some(gas), Some(da), Some(footprint)) = (gas, da, footprint) else {
+            self.skipped_this_slice = true;
             return None;
-        }
+        };
+        let borrowed = [gas, da, footprint].contains(&Fit::Borrow);
 
         self.gas.record(declared_gas);
         if let Some(da) = self.da.as_mut() {
@@ -266,7 +310,7 @@ impl SlicePacer {
             footprint.record(footprint_gas);
         }
 
-        Some(Reservation { declared_gas, da_bytes })
+        Some(Reservation { declared_gas, da_bytes, borrowed })
     }
 
     /// Resolve a reservation for a transaction that made it into the block,
@@ -487,6 +531,8 @@ mod tests {
         pacer.tick();
 
         assert!(pacer.reserve(27_000_001, 0).is_none(), "30M + 1 would pass the block limit");
+        // That refusal ends borrowing for this slice; the next one may again.
+        pacer.tick();
         assert!(spend(&mut pacer, 27_000_000, 0));
     }
 
@@ -517,6 +563,87 @@ mod tests {
 
         assert_eq!(large_admitted_in, Some(0), "it ranks first, so it goes in the first slice");
         assert_eq!(fillers, 0, "and every cheaper transaction still fits the block");
+    }
+
+    #[test]
+    fn a_reservation_reports_whether_it_borrowed() {
+        let mut pacer = pacer();
+
+        let within = pacer.reserve(1_000_000, 0).expect("fits the opening batch");
+        assert!(!within.borrowed());
+        pacer.settle(within, 1_000_000);
+
+        let borrowed = pacer.reserve(21_000_000, 0).expect("borrows ahead");
+        assert!(borrowed.borrowed());
+        pacer.settle(borrowed, 21_000);
+    }
+
+    /// A higher-ranked transaction turned away for lack of allowance must not
+    /// be jumped by a lower-ranked one borrowing past it. Ranked 2.5M then
+    /// 3.5M with 1M already spent of a 3M slice: before, the 3.5M borrowed in
+    /// slice 0 and pushed the 2.5M back to slice 2; now both land in slice 1,
+    /// in tip order.
+    #[test]
+    fn a_skip_in_the_slice_stops_later_borrowing() {
+        let mut pacer = pacer();
+        assert!(spend(&mut pacer, 1_000_000, 0));
+
+        assert!(pacer.reserve(2_500_000, 0).is_none(), "3.5M passes the 3M ceiling");
+        assert!(
+            pacer.reserve(3_500_000, 0).is_none(),
+            "larger than a batch, but the slice already skipped a higher-ranked one"
+        );
+
+        pacer.tick();
+        assert!(spend(&mut pacer, 2_500_000, 0), "the skipped one lands first next slice");
+        let borrowed = pacer.reserve(3_500_000, 0).expect("nothing skipped yet in this slice");
+        assert!(borrowed.borrowed());
+        pacer.settle(borrowed, 3_500_000);
+    }
+
+    /// The skip only takes away borrowing: a transaction that fits under the
+    /// ceiling still goes in after it.
+    #[test]
+    fn a_skip_does_not_stop_a_transaction_that_fits() {
+        let mut pacer = pacer();
+        assert!(spend(&mut pacer, 2_000_000, 0));
+
+        assert!(pacer.reserve(1_500_000, 0).is_none());
+        assert!(spend(&mut pacer, 1_000_000, 0), "1M still fits the 3M ceiling");
+    }
+
+    /// Lower-ranked large transaction, higher-ranked cheaper ones that burn
+    /// more than the block has beside it: once a cheaper one is skipped the
+    /// large one may not borrow past it, and the cheaper ones keep the block
+    /// in tip order, as the sweep pacer would with slicing off.
+    #[test]
+    fn a_lower_ranked_large_transaction_does_not_jump_the_cheaper_ones() {
+        let mut pacer = pacer();
+        let mut fillers = 10;
+        let mut spent_by_fillers = 0u64;
+        let mut large_admitted = false;
+
+        for slice in 0..10 {
+            if slice > 0 {
+                pacer.tick();
+            }
+            while fillers > 0 && spend(&mut pacer, 1_200_000, 0) {
+                fillers -= 1;
+                spent_by_fillers += 1_200_000;
+            }
+            // The block-level check runs before the pacer: 25M declared must
+            // fit beside what has actually been burned.
+            if !large_admitted &&
+                spent_by_fillers + 25_000_000 <= BLOCK_GAS &&
+                let Some(reservation) = pacer.reserve(25_000_000, 0)
+            {
+                pacer.settle(reservation, 21_000);
+                large_admitted = true;
+            }
+        }
+
+        assert_eq!(fillers, 0, "every higher-ranked transaction lands");
+        assert!(!large_admitted, "the large one never jumps a skipped higher-ranked one");
     }
 
     /// Gas is reserved at the declared limit and refunded down to what the

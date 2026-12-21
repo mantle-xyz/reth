@@ -145,6 +145,17 @@ pub(super) enum PacerTicket {
     Slice(Reservation),
 }
 
+impl PacerTicket {
+    /// Whether the charge borrowed ahead of later slices. The sweep pacer
+    /// never gates on size, so it never borrows.
+    pub(super) const fn borrowed(&self) -> bool {
+        match self {
+            Self::Sweep => false,
+            Self::Slice(reservation) => reservation.borrowed(),
+        }
+    }
+}
+
 impl AdmissionPacer {
     /// The per-slice budget, for a build that publishes slices.
     pub(super) fn slicing(schedule: &SliceSchedule) -> Self {
