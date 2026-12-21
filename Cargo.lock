@@ -10693,8 +10693,8 @@ dependencies = [
 [[package]]
 name = "reth-storage-overlay"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?tag=v2.12.1#749867fecaafa39bdc1b176976df0cee2c8f8f37"
 dependencies = [
+ "alloy-consensus",
  "alloy-eips",
  "alloy-primitives",
  "evm2",
@@ -10702,11 +10702,13 @@ dependencies = [
  "parking_lot",
  "reth-chain-state",
  "reth-concurrency",
+ "reth-db",
  "reth-db-api",
  "reth-errors",
  "reth-ethereum-primitives",
  "reth-metrics",
  "reth-primitives-traits",
+ "reth-provider",
  "reth-prune-types",
  "reth-stages-types",
  "reth-storage-api",
