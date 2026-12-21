@@ -57,8 +57,8 @@ A row is ported by a three-way merge of each of its files, `git merge-file` with
 | `rpc/src/eth/proofs.rs` | `eth_getProof` returns a zero `codeHash` and `storageHash` for an account that does not exist, as geth. | to port |
 | `rpc/src/eth/receipt.rs`, `rpc/Cargo.toml` | Receipts compute the L1 fee with each transaction's `token_ratio`, read from the GasOracle contract state and cached per block. rc2 also moved `receipt/tests.rs` into `receipt.rs`. | to port; `token_ratio` is `None` for now (`EVM2-TODO`) |
 | `rpc/src/historical.rs` | Historical forwarding also routes raw transactions by hash, fee history (by its earliest block), raw blocks, `eth_simulateV1`, logs and log filters (a filter installed on the historical endpoint stays there), and briefly remembers hashes the endpoint reported missing. | to port |
-| `rpc/src/sequencer.rs` | `forward_raw_transaction_with_preconf` (`eth_sendRawTransactionWithPreconf`). | to port |
-| `rpc/src/state.rs` | `acquire_tracing_permit`, which bounds `eth_getProof` on the proofs sidecar. | to port |
+| `rpc/src/sequencer.rs` | `forward_raw_transaction_with_preconf` (`eth_sendRawTransactionWithPreconf`). | done |
+| `rpc/src/state.rs` | `acquire_tracing_permit`, which bounds `eth_getProof` on the proofs sidecar. | upstream has it: #24591's `eth/proofs.rs` `get_proof_inner` takes the tracing permit |
 | `txpool/src/validator.rs` | L1 info gas overhead 1,000,000 (op-geth's Mantle `l1InfoGasOverhead`; upstream 70,000); operator fee from Arsia; the L1 fee scaled by the token ratio read from GasOracle state; the fee overlay stored on the transaction, so the pool's cumulative balance check reserves it. | to port |
 | `txpool/src/transaction.rs` | `extra_balance_cost` replaces upstream's `set_op_fee_reservation`. Needs the `reth-transaction-pool` hook (§3). | not needed: upstream's `set_op_fee_reservation` does the same, and the validator row reserves Mantle's fees through it |
 | `txpool/src/estimated_da_size.rs` | The DA size estimate matches Mantle's executor: divide, then multiply by the scalar. | to port |
