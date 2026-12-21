@@ -1,12 +1,13 @@
 [package]
 name = "reth-storage-overlay"
-version.workspace = true
+# [MANTLE PATCH] Explicit: this workspace has no package version; v2.12.1 is the vendored one.
+version = "2.12.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-description = "State trie overlay construction and caching"
+description = "State trie overlay construction and caching. [MANTLE PATCH: paradigmxyz/reth v2.12.1; Mantle: hashed-only snapshot read fallback]"
 
 [lints]
 workspace = true
@@ -23,7 +24,8 @@ reth-prune-types.workspace = true
 reth-stages-types.workspace = true
 reth-storage-api = { workspace = true, features = ["db-api"] }
 reth-storage-errors.workspace = true
-reth-concurrency = { workspace = true, features = ["std"], optional = true }
+# [MANTLE PATCH] Explicit: this workspace does not declare reth-concurrency.
+reth-concurrency = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["std"], optional = true }
 reth-tasks = { workspace = true, features = ["rayon"], optional = true }
 reth-trie.workspace = true
 reth-trie-common.workspace = true
@@ -44,7 +46,8 @@ parking_lot.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-reth-concurrency = { workspace = true, features = ["std"] }
+# [MANTLE PATCH] Explicit: this workspace does not declare reth-concurrency.
+reth-concurrency = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["std"] }
 reth-chain-state = { workspace = true, features = ["test-utils"] }
 reth-db = { workspace = true, features = ["test-utils"] }
 reth-primitives-traits = { workspace = true, features = ["test-utils"] }

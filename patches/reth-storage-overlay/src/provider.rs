@@ -13,6 +13,7 @@ use reth_primitives_traits::{
     Account, NodePrimitives,
 };
 use reth_prune_types::PruneSegment;
+use reth_stages_types::StageId;
 use reth_storage_api::{
     AccountReader, BlockHashReader, BlockNumReader, BytecodeReader, ChangeSetReader, DBProvider,
     DatabaseProviderFactory, DatabaseProviderROFactory, DbTxProvider, HashedPostStateProvider,
@@ -519,10 +520,14 @@ where
             return Ok(account.as_ref().map(Account::from))
         }
         if let Some(historical_fallback) = historical_fallback {
+            let lowest_available = hashed_snapshot_history_floor(
+                self.provider().tx(),
+                historical_fallback.account_history_block_number,
+            )?;
             return match self.provider().account_history_info(
                 *address,
                 historical_fallback.block_number,
-                historical_fallback.account_history_block_number,
+                lowest_available,
             )? {
                 HistoryInfo::NotYetWritten => Ok(None),
                 HistoryInfo::InChangeset(changeset_block_number) => self
@@ -555,10 +560,21 @@ where
                 .get_by_encoded_key::<tables::HashedAccounts>(&hashed_address)
                 .map_err(Into::into)
         } else {
-            self.provider()
-                .tx()
-                .get_by_encoded_key::<tables::PlainAccountState>(address)
-                .map_err(Into::into)
+            let tx = self.provider().tx();
+            if let Some(account) = tx.get_by_encoded_key::<tables::PlainAccountState>(address)? {
+                return Ok(Some(account))
+            }
+            // [MANTLE PATCH] (hashed-snapshot reads): a preimage-less account not written since
+            // the snapshot lives only in `HashedAccounts`. Block execution, payload building and
+            // RPC all read through here, so without this it reads as empty and the state root
+            // diverges.
+            if has_hashed_snapshot_marker(tx)? {
+                let hashed_address = alloy_primitives::keccak256(address);
+                return tx
+                    .get_by_encoded_key::<tables::HashedAccounts>(&hashed_address)
+                    .map_err(Into::into)
+            }
+            Ok(None)
         }
     }
 }
@@ -904,11 +920,15 @@ where
             return Ok(Some(value));
         }
         if let Some(historical_fallback) = historical_fallback {
+            let lowest_available = hashed_snapshot_history_floor(
+                self.provider().tx(),
+                historical_fallback.storage_history_block_number,
+            )?;
             return match self.provider().storage_history_info(
                 address,
                 storage_key,
                 historical_fallback.block_number,
-                historical_fallback.storage_history_block_number,
+                lowest_available,
             )? {
                 HistoryInfo::NotYetWritten => Ok(None),
                 HistoryInfo::InChangeset(changeset_block_number) => self
@@ -950,15 +970,55 @@ where
                 .map(|entry| entry.value);
             Ok(value.or_else(|| zero_if_missing.then_some(U256::ZERO)))
         } else {
-            let mut cursor = self.provider().tx().cursor_dup_read::<tables::PlainStorageState>()?;
+            let tx = self.provider().tx();
+            let mut cursor = tx.cursor_dup_read::<tables::PlainStorageState>()?;
             if let Some(entry) = cursor.seek_by_key_subkey(address, storage_key)? &&
                 entry.key == storage_key
             {
                 return Ok(Some(entry.value))
             }
+            // [MANTLE PATCH] (hashed-snapshot reads): a slot of a preimage-less account not written
+            // since the snapshot lives only in `HashedStorages`.
+            if has_hashed_snapshot_marker(tx)? {
+                let hashed_address = alloy_primitives::keccak256(address);
+                let hashed_slot = alloy_primitives::keccak256(storage_key);
+                let mut cursor = tx.cursor_dup_read::<tables::HashedStorages>()?;
+                if let Some(entry) = cursor.seek_by_key_subkey(hashed_address, hashed_slot)? &&
+                    entry.key == hashed_slot
+                {
+                    return Ok(Some(entry.value))
+                }
+            }
             Ok(zero_if_missing.then_some(U256::ZERO))
         }
     }
+}
+
+/// `[MANTLE PATCH]` (hashed-snapshot reads): the key `init-state --without-evm` sets in
+/// `StageCheckpointProgresses` when the state snapshot had accounts without an address preimage.
+/// Same key as reth-provider's `HASHED_SNAPSHOT_MARKER`.
+const HASHED_SNAPSHOT_MARKER: StageId = StageId::Other("__hashed_only_state_snapshot__");
+
+/// `[MANTLE PATCH]` (hashed-snapshot reads): whether the database was built from a hashed-only
+/// state snapshot. On such a legacy-layout database the accounts and slots without a preimage live
+/// only in the hashed tables and have no history before their first write after the snapshot.
+fn has_hashed_snapshot_marker<TX: DbTx>(tx: &TX) -> ProviderResult<bool> {
+    Ok(tx.get::<tables::StageCheckpointProgresses>(HASHED_SNAPSHOT_MARKER.to_string())?.is_some())
+}
+
+/// `[MANTLE PATCH]` (hashed-snapshot reads): on a hashed-only snapshot database a key's history
+/// starts at its first write after the snapshot. A pruned node has the same gap, so resolve history
+/// lookups the pruned way: before the first write, read that write's changeset (the value it
+/// overwrote, i.e. the snapshot value); with no history at all, read current state. Upstream's "not
+/// written yet" would read the key as absent at every block between the snapshot and that write.
+fn hashed_snapshot_history_floor<TX: DbTx>(
+    tx: &TX,
+    lowest_available: Option<BlockNumber>,
+) -> ProviderResult<Option<BlockNumber>> {
+    if lowest_available.is_none() && has_hashed_snapshot_marker(tx)? {
+        return Ok(Some(0))
+    }
+    Ok(lowest_available)
 }
 
 impl<Provider, N: NodePrimitives> TrieCursorFactory for OverlayStateProvider<Provider, N>
@@ -1504,6 +1564,155 @@ mod tests {
 
         assert_eq!(provider.basic_account(&address).unwrap(), Some(account));
         assert_eq!(provider.storage(address, storage_key).unwrap(), Some(storage));
+    }
+
+    // [MANTLE PATCH] (hashed-snapshot reads) regression tests. A hashed-only snapshot import leaves
+    // the accounts and slots without a preimage in the hashed tables only, with no history.
+    const PREIMAGELESS_WRITTEN: Address = Address::with_last_byte(0xaa);
+    const PREIMAGELESS_UNTOUCHED: Address = Address::with_last_byte(0xbb);
+    const CREATED_LATER: Address = Address::with_last_byte(0xdd);
+    const SLOT: B256 = B256::with_last_byte(0x01);
+
+    fn snapshot_account() -> Account {
+        Account { balance: U256::from(45), ..Default::default() }
+    }
+
+    fn written_account() -> Account {
+        Account { nonce: 1, balance: U256::from(60), ..Default::default() }
+    }
+
+    fn created_account() -> Account {
+        Account { balance: U256::from(7), ..Default::default() }
+    }
+
+    /// `PREIMAGELESS_WRITTEN` is first written at block 3 (its changeset holds the snapshot value),
+    /// `PREIMAGELESS_UNTOUCHED` is never written, and `CREATED_LATER` is created at block 3. Each
+    /// has slot `SLOT` with the same lifecycle: snapshot 5, written 6, created 9.
+    fn seed_hashed_snapshot_state(factory: &ProviderFactory<MockNodeTypesWithDB>, marker: bool) {
+        let tx = factory.provider_rw().unwrap().into_tx();
+        let slot = |value: u64| StorageEntry { key: SLOT, value: U256::from(value) };
+        let hashed_slot = |value: u64| StorageEntry {
+            key: alloy_primitives::keccak256(SLOT),
+            value: U256::from(value),
+        };
+
+        for address in [PREIMAGELESS_WRITTEN, CREATED_LATER] {
+            tx.put::<tables::AccountsHistory>(
+                ShardedKey { key: address, highest_block_number: u64::MAX },
+                BlockNumberList::new([3]).unwrap(),
+            )
+            .unwrap();
+            tx.put::<tables::StoragesHistory>(
+                StorageShardedKey {
+                    address,
+                    sharded_key: ShardedKey { key: SLOT, highest_block_number: u64::MAX },
+                },
+                BlockNumberList::new([3]).unwrap(),
+            )
+            .unwrap();
+        }
+        tx.put::<tables::AccountChangeSets>(
+            3,
+            AccountBeforeTx { address: PREIMAGELESS_WRITTEN, info: Some(snapshot_account()) },
+        )
+        .unwrap();
+        tx.put::<tables::AccountChangeSets>(
+            3,
+            AccountBeforeTx { address: CREATED_LATER, info: None },
+        )
+        .unwrap();
+        tx.put::<tables::StorageChangeSets>(BlockNumberAddress((3, PREIMAGELESS_WRITTEN)), slot(5))
+            .unwrap();
+        tx.put::<tables::StorageChangeSets>(BlockNumberAddress((3, CREATED_LATER)), slot(0))
+            .unwrap();
+
+        for (address, account, value) in
+            [(PREIMAGELESS_WRITTEN, written_account(), 6), (CREATED_LATER, created_account(), 9)]
+        {
+            tx.put::<tables::PlainAccountState>(address, account).unwrap();
+            tx.put::<tables::PlainStorageState>(address, slot(value)).unwrap();
+        }
+        for (address, account, value) in [
+            (PREIMAGELESS_WRITTEN, written_account(), 6),
+            (PREIMAGELESS_UNTOUCHED, snapshot_account(), 5),
+            (CREATED_LATER, created_account(), 9),
+        ] {
+            let hashed_address = alloy_primitives::keccak256(address);
+            tx.put::<tables::HashedAccounts>(hashed_address, account).unwrap();
+            tx.put::<tables::HashedStorages>(hashed_address, hashed_slot(value)).unwrap();
+        }
+        if marker {
+            tx.put::<tables::StageCheckpointProgresses>(HASHED_SNAPSHOT_MARKER.to_string(), vec![1])
+                .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    /// Reads at the database tip go straight to the tables, as block execution and payload
+    /// building do (the engine builds exactly this provider).
+    #[reth_concurrency::test]
+    fn hashed_snapshot_reads_at_tip_fall_back_to_hashed_tables() {
+        for marker in [true, false] {
+            let (factory, blocks) = setup_frontiers(3, 3);
+            seed_hashed_snapshot_state(&factory, marker);
+            let provider = OverlayStateProviderFactory::<_, EthPrimitives>::new(
+                factory,
+                OverlayManager::default().overlay_builder(blocks[3].recovered_block().hash()),
+            )
+            .database_provider_ro()
+            .unwrap();
+
+            let expected = marker.then(snapshot_account);
+            assert_eq!(provider.basic_account(&PREIMAGELESS_UNTOUCHED).unwrap(), expected);
+            assert_eq!(
+                provider.storage(PREIMAGELESS_UNTOUCHED, SLOT).unwrap(),
+                marker.then_some(U256::from(5))
+            );
+            assert_eq!(
+                provider.basic_account(&PREIMAGELESS_WRITTEN).unwrap(),
+                Some(written_account())
+            );
+            assert_eq!(provider.basic_account(&Address::with_last_byte(0xee)).unwrap(), None);
+        }
+    }
+
+    /// Reads below the tip go through the history indexes (RPC at older blocks, a block executed on
+    /// a persisted parent that is not the tip).
+    #[reth_concurrency::test]
+    fn hashed_snapshot_history_reads_snapshot_values() {
+        for marker in [true, false] {
+            let (factory, blocks) = setup_frontiers(1, 3);
+            seed_hashed_snapshot_state(&factory, marker);
+            let provider = OverlayStateProviderFactory::<_, EthPrimitives>::new(
+                factory,
+                OverlayManager::default().overlay_builder(blocks[1].recovered_block().hash()),
+            )
+            .database_provider_ro()
+            .unwrap();
+
+            // Before its first write: the value that write overwrote, not absent, not the new one.
+            assert_eq!(
+                provider.basic_account(&PREIMAGELESS_WRITTEN).unwrap(),
+                marker.then(snapshot_account)
+            );
+            assert_eq!(
+                provider.storage(PREIMAGELESS_WRITTEN, SLOT).unwrap(),
+                marker.then_some(U256::from(5))
+            );
+            // Never written since the snapshot: the hashed tables hold its unchanged value.
+            assert_eq!(
+                provider.basic_account(&PREIMAGELESS_UNTOUCHED).unwrap(),
+                marker.then(snapshot_account)
+            );
+            assert_eq!(
+                provider.storage(PREIMAGELESS_UNTOUCHED, SLOT).unwrap(),
+                marker.then_some(U256::from(5))
+            );
+            // Created after the snapshot: still absent before its creation, never its later value.
+            assert_eq!(provider.basic_account(&CREATED_LATER).unwrap(), None);
+            let created_slot = provider.storage(CREATED_LATER, SLOT).unwrap();
+            assert_eq!(created_slot.unwrap_or_default(), U256::ZERO);
+        }
     }
 
     #[reth_concurrency::test]
