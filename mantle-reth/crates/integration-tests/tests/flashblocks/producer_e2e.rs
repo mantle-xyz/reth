@@ -1178,3 +1178,115 @@ async fn a_client_resending_from_the_pending_nonce_is_not_stranded() {
         .unwrap_or(0);
     assert_eq!(landed, sent, "the sender is stranded at nonce {landed} with {sent} sent");
 }
+
+/// Zenith audit 2026-12-mantle #10, end to end: a transaction declaring more
+/// gas than one slice's allowance still lands, ahead of cheaper transactions
+/// that burn more than the block has left beside it.
+///
+/// The block is stamped two seconds from now. Every other suite here builds on
+/// timestamps from 2024, whose deadline has long passed, so the builder falls
+/// back to a single slice holding the whole block and never paces at all; that
+/// cannot tell the old all-or-nothing allowance from the fix.
+///
+/// Block limit 30M, a 100ms slice interval, so 10–20 slices of at most 3M. The
+/// large transaction declares 25M, burns 21k and tips 10 gwei. Seven cheaper
+/// ones (1 gwei) each declare and burn 1M: contract creations whose init code
+/// loops until it runs out of gas, so they land as failures having spent all
+/// of it. That is 7M, more than the 5M the block has beside the large one.
+///
+/// Before the fix the large one was skipped in every slice while the cheaper
+/// ones spent the allowance, and once they had burned past 5M the block limit
+/// shut it out for the rest of the block. Now it borrows ahead in the first
+/// slice, and every cheaper one still fits after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transaction_declaring_more_than_a_slice_lands_ahead_of_cheaper_ones() {
+    const LARGE_DECLARED: u64 = 25_000_000;
+    const FILLERS: u64 = 7;
+    const FILLER_GAS: u64 = 1_000_000;
+    // JUMPDEST PUSH1 0 JUMP: loops until the gas is gone.
+    const BURN_ALL_GAS: [u8; 4] = [0x5b, 0x60, 0x00, 0x56];
+
+    let cfg = PreconfCfgBuilder::new().build();
+    let (mut node, _http, wallet, chain_id, _fb_addr) =
+        crate::launch_flashblocks_node!(cfg, flashblocks_cfg()).await;
+    let filler_signer = Wallet::new(2).with_chain_id(chain_id).wallet_gen()[1].clone();
+
+    let large = TransactionTestContext::sign_tx(
+        wallet.inner.clone(),
+        TransactionRequest {
+            chain_id: Some(chain_id),
+            nonce: Some(0),
+            to: Some(TxKind::Call(RECIPIENT)),
+            gas: Some(LARGE_DECLARED),
+            max_fee_per_gas: Some(20e9 as u128),
+            max_priority_fee_per_gas: Some(10e9 as u128),
+            ..Default::default()
+        },
+    )
+    .await;
+    let large: Bytes = large.encoded_2718().into();
+    let large_hash = keccak256(&large);
+    node.rpc.inject_tx(large).await.expect("inject the large transaction");
+
+    let mut filler_hashes = Vec::new();
+    for nonce in 0..FILLERS {
+        let filler = TransactionTestContext::sign_tx(
+            filler_signer.clone(),
+            TransactionRequest {
+                chain_id: Some(chain_id),
+                nonce: Some(nonce),
+                to: Some(TxKind::Create),
+                gas: Some(FILLER_GAS),
+                max_fee_per_gas: Some(20e9 as u128),
+                max_priority_fee_per_gas: Some(1e9 as u128),
+                input: TransactionInput::new(Bytes::from_static(&BURN_ALL_GAS)),
+                ..Default::default()
+            },
+        )
+        .await;
+        let filler: Bytes = filler.encoded_2718().into();
+        filler_hashes.push(keccak256(&filler));
+        node.rpc.inject_tx(filler).await.expect("inject a filler");
+    }
+    // Every transaction must be pending before the build starts: a large one
+    // that turned up after the cheaper ones had burned past 5M would be shut
+    // out by the block limit even with the fix, and the test would measure
+    // validation latency instead.
+    let expected = FILLERS as usize + 1;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while reth_transaction_pool::TransactionPool::pending_transactions(&node.inner.pool).len() <
+        expected
+    {
+        assert!(tokio::time::Instant::now() < deadline, "transactions never became pending");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // `next_attributes` adds one second: the block is due about two seconds
+    // from now, so the build is paced across real slices.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after the epoch")
+        .as_secs();
+    node.payload.timestamp = now + 1;
+    let payload = build_one_block!(node, Duration::from_millis(1_000));
+
+    let block = payload.block();
+    let landed: Vec<B256> =
+        block.body().transactions().map(|tx| keccak256(Bytes::from(tx.encoded_2718()))).collect();
+    assert!(
+        landed.contains(&large_hash),
+        "the transaction declaring more than a slice must land in this block"
+    );
+    let fillers_landed = filler_hashes.iter().filter(|hash| landed.contains(hash)).count();
+    assert_eq!(fillers_landed, FILLERS as usize, "every cheaper transaction still fits beside it");
+    assert!(
+        block.header().gas_used >= FILLERS * FILLER_GAS,
+        "the cheaper ones burned {} gas, past what the block has beside the large one",
+        block.header().gas_used
+    );
+    assert!(
+        landed.iter().position(|hash| *hash == large_hash) <
+            landed.iter().position(|hash| *hash == filler_hashes[0]),
+        "it ranks first, so it executes before them"
+    );
+}
