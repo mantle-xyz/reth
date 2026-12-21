@@ -497,7 +497,7 @@ mod tests {
         let tx = factory.provider_rw().unwrap().into_tx();
         tx.put::<tables::HashedAccounts>(
             keccak256(addr),
-            Account { nonce: 0, balance: U256::from(bal), bytecode_hash: None },
+            Account { balance: U256::from(bal), ..Default::default() },
         )
         .unwrap();
         tx.commit().unwrap();
@@ -507,7 +507,7 @@ mod tests {
         let tx = factory.provider_rw().unwrap().into_tx();
         tx.put::<tables::PlainAccountState>(
             addr,
-            Account { nonce: 0, balance: U256::from(bal), bytecode_hash: None },
+            Account { balance: U256::from(bal), ..Default::default() },
         )
         .unwrap();
         tx.commit().unwrap();

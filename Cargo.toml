@@ -12,7 +12,8 @@
 #   revm / revm-inspectors → still pinned for the mantle-reth crates that have not moved to evm2 yet
 #
 # patches/ holds reth crates vendored from v2.12.1 with a Mantle change (MANTLE_CHANGES.md §3):
-# reth-provider. The other crates rc2 patched are listed in evm2-migration/README.md.
+# reth-provider, reth-storage-overlay. The other crates rc2 patched are listed in
+# evm2-migration/README.md.
 
 [workspace.package]
 edition = "2024"
@@ -63,6 +64,7 @@ members = [
 
   # reth crates vendored with a Mantle change, wired in by [patch] below (MANTLE_CHANGES.md §3)
   "patches/reth-provider/",
+  "patches/reth-storage-overlay/",
 
   # Optimism ecosystem crates (from mantle-xyz/mantle-v2, git dependency)
   # (no longer workspace members — referenced via git dep)
@@ -80,8 +82,9 @@ unused_must_use = "deny"
 rust_2018_idioms = { level = "deny", priority = -1 }
 unnameable_types = "warn"
 rust_2024_incompatible_pat = "warn"
-# Vendored reth-node-metrics uses `cfg(tokio_unstable)`; same as upstream reth.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }
+# Vendored reth-node-metrics uses `cfg(tokio_unstable)` and vendored reth-storage-overlay
+# `cfg(dst)`; same as upstream reth.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dst)', 'cfg(tokio_unstable)'] }
 
 [workspace.lints.rustdoc]
 all = "warn"
@@ -475,6 +478,8 @@ tar = "0.4.44"
 [patch."https://github.com/paradigmxyz/reth"]
 # Mantle: hashed-only snapshot exec-read fallback
 reth-provider = { path = "patches/reth-provider" }
+# Mantle: hashed-only snapshot read fallback on the engine, RPC and history paths
+reth-storage-overlay = { path = "patches/reth-storage-overlay" }
 
 # ==================== [patch.crates-io] — Force all deps to use our git versions ====================
 # Without this, paradigmxyz/reth uses crates.io revm while we use git revm,
