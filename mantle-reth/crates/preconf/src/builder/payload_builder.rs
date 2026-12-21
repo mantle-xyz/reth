@@ -1435,7 +1435,9 @@ where
         // whole slice's share is not skipped for that alone: the pacer lets it
         // borrow ahead of later slices, since otherwise every cheaper
         // transaction would spend the allowance first and could keep it out of
-        // a block that had room for it.
+        // a block that had room for it. Once this slice has skipped anything,
+        // nothing after it may borrow, so a lower-tip transaction cannot jump
+        // the one skipped here.
         //
         // The one rejection slicing introduces, and the one to watch: a rate
         // that climbs means the per-slice allowance is holding transactions
@@ -1444,6 +1446,13 @@ where
         best_txs.mark_invalid(tx.signer(), tx.nonce());
         return Ok(BestTxStep::Continue);
     };
+    if ticket.borrowed() {
+        // Admitted past this slice's allowance. Watch it alongside the
+        // declared gas of what lands: a rate that climbs with declarations
+        // just above one slice's share means senders are inflating gas limits
+        // to jump the slice.
+        metrics::counter!("flashblocks.slice_borrow_total").increment(1);
+    }
 
     let recovered = tx.clone();
     let mut evm_gas_used = 0u64;

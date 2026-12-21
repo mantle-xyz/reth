@@ -20,6 +20,7 @@
 /// `increment(0)` never clobbers.
 const COUNTERS: &[&str] = &[
     "flashblocks.slice_allowance_exhausted_total",
+    "flashblocks.slice_borrow_total",
     "flashblocks.oversized_slices_total",
     // Subscribers the publisher closed because `--flashblocks.max-subscribers`
     // were already connected. Steady state is 0.
