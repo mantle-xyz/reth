@@ -18,6 +18,10 @@ const L1_BLOCK_ISTHMUS_SELECTOR: [u8; 4] = hex!("098999be");
 /// This is the first 4 bytes of `keccak256("setL1BlockValuesJovian()")`.
 pub const L1_BLOCK_JOVIAN_SELECTOR: [u8; 4] = hex!("3db6be2b");
 
+/// `[MANTLE]` The function selector of the "setL1BlockValuesArsia" function in Mantle's `L1Block`
+/// contract. This is the first 4 bytes of `keccak256("setL1BlockValuesArsia()")`.
+const L1_BLOCK_ARSIA_SELECTOR: [u8; 4] = hex!("49e72383");
+
 /// Extracts the [`L1BlockInfo`] from the L2 block. The L1 info transaction is always the first
 /// transaction in the L2 block.
 ///
@@ -57,11 +61,11 @@ pub fn extract_l1_info_from_tx<T: Transaction>(
 pub fn parse_l1_info(input: &[u8]) -> Result<L1BlockInfo, OpBlockExecutionError> {
     // Parse the L1 info transaction into an L1BlockInfo struct, depending on the function selector.
     // There are currently 4 variants:
-    // - Jovian
+    // - Jovian, and [MANTLE] Arsia: the same layout under its own selector
     // - Isthmus
     // - Ecotone
     // - Bedrock
-    if input[0..4] == L1_BLOCK_JOVIAN_SELECTOR {
+    if input[0..4] == L1_BLOCK_JOVIAN_SELECTOR || input[0..4] == L1_BLOCK_ARSIA_SELECTOR {
         parse_l1_info_tx_jovian(input[4..].as_ref())
     } else if input[0..4] == L1_BLOCK_ISTHMUS_SELECTOR {
         parse_l1_info_tx_isthmus(input[4..].as_ref())
@@ -354,20 +358,26 @@ mod tests {
     use super::*;
     use alloy_consensus::{Block, BlockBody};
     use alloy_eips::eip2718::Decodable2718;
-    use alloy_primitives::keccak256;
+    use alloy_primitives::{Bytes, keccak256};
+    use op_alloy_consensus::TxDeposit;
     use reth_optimism_chainspec::OP_MAINNET;
     use reth_optimism_forks::OpHardforks;
     use reth_optimism_primitives::OpTransactionSigned;
 
+    /// `[MANTLE]` An L1 info deposit with `input`. OP's raw deposits do not decode here: Mantle's
+    /// deposit encoding has two more fields.
+    fn l1_info_deposit(input: Bytes) -> OpTransactionSigned {
+        TxDeposit { input, ..Default::default() }.into()
+    }
+
     #[test]
     fn sanity_l1_block() {
         use alloy_consensus::Header;
-        use alloy_primitives::{Bytes, hex_literal::hex};
 
-        let bytes = Bytes::from_static(&hex!(
-            "7ef9015aa044bae9d41b8380d781187b426c6fe43df5fb2fb57bd4466ef6a701e1f01e015694deaddeaddeaddeaddeaddeaddeaddeaddead000194420000000000000000000000000000000000001580808408f0d18001b90104015d8eb900000000000000000000000000000000000000000000000000000000008057650000000000000000000000000000000000000000000000000000000063d96d10000000000000000000000000000000000000000000000000000000000009f35273d89754a1e0387b89520d989d3be9c37c1f32495a88faf1ea05c61121ab0d1900000000000000000000000000000000000000000000000000000000000000010000000000000000000000002d679b567db6187c0c8323fa982cfb88b74dbcc7000000000000000000000000000000000000000000000000000000000000083400000000000000000000000000000000000000000000000000000000000f4240"
+        let input = Bytes::from_static(&hex!(
+            "015d8eb900000000000000000000000000000000000000000000000000000000008057650000000000000000000000000000000000000000000000000000000063d96d10000000000000000000000000000000000000000000000000000000000009f35273d89754a1e0387b89520d989d3be9c37c1f32495a88faf1ea05c61121ab0d1900000000000000000000000000000000000000000000000000000000000000010000000000000000000000002d679b567db6187c0c8323fa982cfb88b74dbcc7000000000000000000000000000000000000000000000000000000000000083400000000000000000000000000000000000000000000000000000000000f4240"
         ));
-        let l1_info_tx = OpTransactionSigned::decode_2718(&mut bytes.as_ref()).unwrap();
+        let l1_info_tx = l1_info_deposit(input);
         let mock_block = Block {
             header: Header::default(),
             body: BlockBody { transactions: vec![l1_info_tx], ..Default::default() },
@@ -396,14 +406,14 @@ mod tests {
         const TIMESTAMP: u64 = 1711603765;
         assert!(OP_MAINNET.is_ecotone_active_at_timestamp(TIMESTAMP));
 
-        // First transaction in OP mainnet block 118024092
+        // Input of the first transaction in OP mainnet block 118024092
         //
         // https://optimistic.etherscan.io/getRawTx?tx=0x88501da5d5ca990347c2193be90a07037af1e3820bb40774c8154871c7669150
-        const TX: [u8; 251] = hex!(
-            "7ef8f8a0a539eb753df3b13b7e386e147d45822b67cb908c9ddc5618e3dbaa22ed00850b94deaddeaddeaddeaddeaddeaddeaddeaddead00019442000000000000000000000000000000000000158080830f424080b8a4440a5e2000000558000c5fc50000000000000000000000006605a89f00000000012a10d90000000000000000000000000000000000000000000000000000000af39ac3270000000000000000000000000000000000000000000000000000000d5ea528d24e582fa68786f080069bdbfe06a43f8e67bfd31b8e4d8a8837ba41da9a82a54a0000000000000000000000006887246668a3b87f54deb3b94ba47a6f63f32985"
+        const INPUT: [u8; 164] = hex!(
+            "440a5e2000000558000c5fc50000000000000000000000006605a89f00000000012a10d90000000000000000000000000000000000000000000000000000000af39ac3270000000000000000000000000000000000000000000000000000000d5ea528d24e582fa68786f080069bdbfe06a43f8e67bfd31b8e4d8a8837ba41da9a82a54a0000000000000000000000006887246668a3b87f54deb3b94ba47a6f63f32985"
         );
 
-        let tx = OpTransactionSigned::decode_2718(&mut TX.as_slice()).unwrap();
+        let tx = l1_info_deposit(Bytes::from_static(&INPUT));
         let block: Block<OpTransactionSigned> = Block {
             body: BlockBody { transactions: vec![tx], ..Default::default() },
             ..Default::default()
@@ -515,5 +525,37 @@ mod tests {
         assert_eq!(l1_block_info.operator_fee_scalar, operator_fee_scalar);
         assert_eq!(l1_block_info.operator_fee_constant, operator_fee_constant);
         assert_eq!(l1_block_info.da_footprint_gas_scalar, da_footprint_gas_scalar);
+    }
+
+    // [MANTLE]
+    #[test]
+    fn test_verify_set_arsia() {
+        let hash = &keccak256("setL1BlockValuesArsia()")[..4];
+        assert_eq!(hash, L1_BLOCK_ARSIA_SELECTOR)
+    }
+
+    // [MANTLE]
+    #[test]
+    fn extract_l1_info_arsia() {
+        // The deposit of the case `first_after_activation` in mantle-v2's
+        // `rust/kona/crates/protocol/protocol/testdata/mantle_l1_info_vectors.json`, which was
+        // generated independently of the Rust encoders.
+        const TX: &[u8] = &hex!(
+            "7ef90107a07aa855f45e87cca630dbce3740fcf99b58170a685b42d67fa0043ce1636057ba94deaddeaddeaddeaddeaddeaddeaddeaddead00019442000000000000000000000000000000000000158080830f42408080b8b249e72383000030390001093200000000000000010000000069c387eb00000000009eb10000000000000000000000000000000000000000000000000000000000075bcd15000000000000000000000000000000000000000000000000000000000000000167b29d493172e86188c7b38e4f03684fc65e1cdfdc2f367fe902d7e55f9c6ed2000000000000000000000000112233445566778899001122334455667788990000005ba0000000024cb016ea0190"
+        );
+        let tx = OpTransactionSigned::decode_2718(&mut &TX[..]).unwrap();
+
+        // The vector's `l1Header` and `systemConfig`.
+        let expected = L1BlockInfo {
+            l1_base_fee: U256::from(123_456_789),
+            l1_base_fee_scalar: U256::from(12_345),
+            l1_blob_base_fee: Some(U256::from(1)),
+            l1_blob_base_fee_scalar: Some(U256::from(67_890)),
+            operator_fee_scalar: Some(U256::from(23_456)),
+            operator_fee_constant: Some(U256::from(9_876_543_210u64)),
+            da_footprint_gas_scalar: Some(400),
+            ..Default::default()
+        };
+        assert_eq!(extract_l1_info_from_tx(&tx).unwrap(), expected);
     }
 }
