@@ -3,13 +3,15 @@ use clap::Subcommand;
 use reth_cli_commands::{
     config_cmd, db, dump_genesis, init_cmd,
     node::{self, NoArgs},
-    p2p, prune, re_execute, stage,
+    p2p, prune, stage,
 };
 use reth_optimism_chainspec::OpChainSpec;
 use std::{fmt, sync::Arc};
 
 pub mod init_state;
 pub mod op_proofs;
+// [MANTLE] Replaces reth's `re_execute` so it can run against a live node; see the module docs.
+pub mod re_execute;
 mod slot_preimages_seed;
 
 #[cfg(feature = "dev")]
