@@ -27,8 +27,7 @@ use reth_rpc_server_types::constants::DEFAULT_MAX_PROOF_SLOTS;
 /// A proof method added to upstream's `EthApi` produces no diff here, so diff the two method sets
 /// on each bump: every new one must either be declared here or dropped from the served surface in
 /// `reth_optimism_node::node`, so that a proofs-history node never answers it from live state.
-#[cfg_attr(not(test), rpc(server, namespace = "eth"))]
-#[cfg_attr(test, rpc(server, client, namespace = "eth"))]
+#[rpc(server, namespace = "eth")]
 pub trait EthApiOverride {
     /// Returns the account and storage values of the specified account including the Merkle-proof.
     /// This call can be used to verify that the data you are pulling from is not tampered with.

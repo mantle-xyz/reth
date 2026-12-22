@@ -11,7 +11,7 @@ use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_node_api::NodePrimitives;
 use reth_optimism_evm::RethL1BlockInfo;
 use reth_optimism_forks::OpHardforks;
-use reth_primitives_traits::{BlockBody, RecoveredBlock, SealedBlock, SealedHeaderFor};
+use reth_primitives_traits::{BlockBody, RecoveredBlock, SealedHeaderFor};
 use reth_rpc_eth_api::{
     RpcConvert,
     helpers::LoadReceipt,

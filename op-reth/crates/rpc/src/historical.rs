@@ -676,12 +676,12 @@ mod tests {
     }
 
     fn result_of(resp: &MethodResponse) -> serde_json::Value {
-        let json: serde_json::Value = serde_json::from_str(resp.as_json().get()).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&resp.to_json()).unwrap();
         json.get("result").cloned().unwrap()
     }
 
     fn error_message_of(resp: &MethodResponse) -> String {
-        let json: serde_json::Value = serde_json::from_str(resp.as_json().get()).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&resp.to_json()).unwrap();
         json["error"]["message"].as_str().unwrap().to_string()
     }
 
@@ -759,7 +759,7 @@ mod tests {
                     HistoricalRpcClient::new(&format!("http://{}", server.local_addr().unwrap()))
                         .unwrap();
                 let mut module = jsonrpsee::RpcModule::new(local.clone());
-                module.register_method(method, |_, local, _| local.clone()).unwrap();
+                module.register_method(method, |_, local| local.clone()).unwrap();
                 let handle = server.start(module);
                 let response = client.request::<_, serde_json::Value>(method, params.clone()).await;
                 if known_history {

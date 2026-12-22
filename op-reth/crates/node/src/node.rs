@@ -1710,7 +1710,7 @@ mod tests {
     fn module_serving_unserved_methods() -> RpcModule<()> {
         let mut module = RpcModule::new(());
         for &method in UNSERVED_RPC_METHODS {
-            module.register_method(method, |_, _, _| Ok::<_, ErrorObjectOwned>(())).unwrap();
+            module.register_method(method, |_, _| Ok::<_, ErrorObjectOwned>(())).unwrap();
         }
         module
     }

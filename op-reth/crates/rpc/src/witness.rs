@@ -54,8 +54,7 @@ use tokio::sync::{Semaphore, oneshot};
 /// research tooling only. Do not expose the `debug` namespace on public RPC endpoints: each
 /// call replays an entire historical block against live state and is unbounded in cost, so
 /// an unauthenticated caller can trivially saturate the node.
-#[cfg_attr(not(test), rpc(server, namespace = "debug"))]
-#[cfg_attr(test, rpc(server, client, namespace = "debug"))]
+#[rpc(server, namespace = "debug")]
 pub trait OpDebugPostExecApi {
     /// Counterfactually replay a historical block with post-exec enabled.
     ///
