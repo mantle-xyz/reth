@@ -58,6 +58,10 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
+# mantle-reth
+mantle-reth-chainspec.workspace = true
+alloy-op-hardforks.workspace = true
+
 reth-optimism-chainspec = { workspace = true, features = ["superchain-configs"] }
 # Enables reth-optimism-primitives' Compact impls for the standalone test build; the
 # test-utils dev-deps below exercise codec paths that need them, and reth-codec is no

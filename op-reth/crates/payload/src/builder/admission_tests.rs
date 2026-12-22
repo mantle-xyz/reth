@@ -66,7 +66,8 @@ const STATE_NONCE: u64 = 7;
 /// The gas limit of the L1-info deposit.
 const L1_INFO_DEPOSIT_GAS: u64 = 1_000_000;
 /// Mirrors the pool's reservation for the L1-info deposit (`L1_INFO_GAS_OVERHEAD`).
-const L1_INFO_GAS_OVERHEAD: u64 = 70_000;
+/// `[MANTLE]` 1,000,000, where upstream's is 70,000.
+const L1_INFO_GAS_OVERHEAD: u64 = 1_000_000;
 /// Every block has to fit the L1-info deposit, or it fails before any pool transaction is tried.
 const MIN_BLOCK_GAS_LIMIT: u64 = 2 * L1_INFO_DEPOSIT_GAS;
 /// The largest calldata that stays under reth's default 128 KiB pool limit, encoding included.
