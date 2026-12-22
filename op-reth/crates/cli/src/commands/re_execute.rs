@@ -5,7 +5,12 @@
 //! file watcher from the CLI's read-only environment without enabling its replacement, so against a
 //! node that keeps writing to the datadir every new view fails within seconds with
 //! `HeaderNotFound(<head>)`. Upstream's `Command` keeps its environment private, so a wrapper like
-//! `init_state` cannot reach it. Drop this copy once the CLI enables read-only sync upstream.
+//! `init_state` cannot reach it.
+//!
+//! `[MANTLE]` It also checks what upstream's leaves out: the final value of every account and slot
+//! a bundle wrote ([`verify_bundle_against_state`]), and every receipt against the database's on
+//! every block, not only when validation fails. Drop this copy once the CLI enables read-only sync
+//! and upstream has both checks.
 
 use alloy_consensus::{BlockHeader, TxReceipt, transaction::TxHashRef};
 use alloy_eip7928::bal::Bal;
@@ -160,16 +165,17 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + Hardforks + EthereumHardforks>
                 // Reused across blocks for BAL hash encoding.
                 let mut bal_buf = Vec::new();
 
-                let db_at = {
-                    |block_number: u64| {
-                        let provider = state_provider_factory.long_read_consistent_provider()?;
-                        let hash = provider.block_hash(block_number)?.ok_or_else(|| {
-                            eyre::eyre!("hash for block {block_number} not found in the database")
-                        })?;
-                        eyre::Ok(StateProviderDatabase(
-                            provider.state_by_hash(hash, false)?.into_evm_state_provider(),
-                        ))
-                    }
+                // [MANTLE] The state after a block: executed from by `db_at`, and the reference for
+                // a bundle's final values in `verify_bundle_against_state`.
+                let state_at = |block_number: u64| {
+                    let provider = state_provider_factory.long_read_consistent_provider()?;
+                    let hash = provider.block_hash(block_number)?.ok_or_else(|| {
+                        eyre::eyre!("hash for block {block_number} not found in the database")
+                    })?;
+                    eyre::Ok(provider.state_by_hash(hash, false)?)
+                };
+                let db_at = |block_number: u64| {
+                    eyre::Ok(StateProviderDatabase(state_at(block_number)?.into_evm_state_provider()))
                 };
 
                 loop {
@@ -215,25 +221,30 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + Hardforks + EthereumHardforks>
                             .take_bal()
                             .map(|bal| Bal::from(bal).compute_hash_with_buf(&mut bal_buf));
 
-                        if let Err(err) = consensus
-                            .validate_block_post_execution(&block, &result, None, bal_hash)
-                            .wrap_err_with(|| {
-                                format!(
-                                    "Failed to validate block {} {}",
-                                    block.number(),
-                                    block.hash()
+                        // [MANTLE] Compare the receipts with the database's on every block, not only
+                        // when validation fails: Mantle's receipts root leaves out a deposit's nonce
+                        // and receipt version, so a receipt can differ under a matching root.
+                        let correct_receipts = provider_factory
+                            .receipts_by_block(block.number().into())?
+                            .ok_or_else(|| {
+                                eyre::eyre!(
+                                    "receipts for block {} not found in the database",
+                                    block.number()
                                 )
-                            })
-                        {
-                            let correct_receipts = provider_factory
-                                .receipts_by_block(block.number().into())?
-                                .ok_or_else(|| {
-                                    eyre::eyre!(
-                                        "receipts for block {} not found in the database",
-                                        block.number()
-                                    )
-                                })?;
-
+                            })?;
+                        let validation = consensus
+                            .validate_block_post_execution(&block, &result, None, bal_hash)
+                            .map_err(eyre::Report::new)
+                            .and_then(|()| {
+                                eyre::ensure!(
+                                    result.receipts == correct_receipts,
+                                    "receipts differ from the database's"
+                                );
+                                Ok(())
+                            });
+                        if let Err(err) = validation.wrap_err_with(|| {
+                            format!("Failed to validate block {} {}", block.number(), block.hash())
+                        }) {
                             for (i, (receipt, correct_receipt)) in
                                 result.receipts.iter().zip(correct_receipts.iter()).enumerate()
                             {
@@ -306,6 +317,7 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + Hardforks + EthereumHardforks>
                                 &bundle,
                                 last_block,
                             )?;
+                            verify_bundle_against_state(&*state_at(last_block)?, &bundle, last_block)?;
                             executor_created = Instant::now();
                         }
                     }
@@ -317,6 +329,7 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + Hardforks + EthereumHardforks>
                         &bundle,
                         chunk_end - 1,
                     )?;
+                    verify_bundle_against_state(&*state_at(chunk_end - 1)?, &bundle, chunk_end - 1)?;
                 }
 
                 eyre::Ok(())
@@ -502,4 +515,109 @@ where
     }
 
     Ok(())
+}
+
+/// `[MANTLE]` Verifies the final value of every account and storage slot in `bundle` against
+/// `state`, the database's state after `last_block`, the bundle's last block.
+///
+/// [`verify_bundle_against_changesets`] compares the value each block found before it wrote, so a
+/// wrong write shows only when a later block of the same bundle touches the account or slot again,
+/// and the last write of each is never compared. Together the two compare every value the blocks
+/// wrote with the state the node checked against the headers' state roots when it synced. A
+/// mismatch names the last block of the bundle that wrote the value, the block a run starting from
+/// the database's state reproduces it from.
+fn verify_bundle_against_state<P: StateProvider + ?Sized>(
+    state: &P,
+    bundle: &BundleState,
+    last_block: u64,
+) -> eyre::Result<()> {
+    for (addr, account) in &bundle.state {
+        let ours = account.info.as_ref().map(Account::from);
+        let db = state.basic_account(addr)?;
+        if ours != db {
+            let block = last_writer(bundle, last_block, addr, None);
+            eyre::bail!(
+                "Block {block}: account {addr} ends as {ours:?} but the database has {db:?} after block {last_block}",
+            );
+        }
+        for (key, slot) in &account.storage {
+            let db = state.storage(*addr, B256::from(*key))?.unwrap_or_default();
+            if slot.present_value != db {
+                let block = last_writer(bundle, last_block, addr, Some(*key));
+                eyre::bail!(
+                    "Block {block}: {addr} slot {} ends as {} but the database has {db} after block {last_block}",
+                    B256::from(*key),
+                    slot.present_value,
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// `[MANTLE]` The last block of `bundle` that changed the account `addr`, or its slot `key`: the
+/// last one whose reverts hold it, counting back from `last_block`. `last_block` if none does.
+fn last_writer(bundle: &BundleState, last_block: u64, addr: &Address, key: Option<U256>) -> u64 {
+    bundle
+        .reverts
+        .iter()
+        .rev()
+        .position(|reverts| {
+            reverts.iter().any(|(a, revert)| {
+                a == addr &&
+                    key.map_or(!matches!(revert.account, AccountInfoRevert::DoNothing), |key| {
+                        revert.storage.contains_key(&key)
+                    })
+            })
+        })
+        .map_or(last_block, |i| last_block - i as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::address;
+    use evm2::evm::AccountInfo;
+    use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
+
+    const ADDR: Address = address!("0x00000000000000000000000000000000000000a1");
+    const SLOT: U256 = U256::from_limbs([1, 0, 0, 0]);
+
+    /// Blocks 9 and 10: block 9 creates `ADDR` with a balance of 7 and sets its slot 1 to 5, and
+    /// block 10 does not touch it.
+    fn bundle() -> BundleState {
+        let info = AccountInfo { balance: U256::from(7), ..Default::default() };
+        let storage =
+            alloy_primitives::map::HashMap::from_iter([(SLOT, (U256::ZERO, U256::from(5)))]);
+        BundleState::new(
+            [(ADDR, None, Some(info), storage)],
+            [vec![(ADDR, Some(None), vec![(SLOT, U256::ZERO)])], vec![]],
+            [],
+        )
+    }
+
+    fn db(balance: u64, slot: u64) -> MockEthProvider {
+        let db = MockEthProvider::default();
+        let storage = [(B256::from(SLOT), U256::from(slot))];
+        db.add_account(ADDR, ExtendedAccount::new(0, U256::from(balance)).extend_storage(storage));
+        db
+    }
+
+    #[test]
+    fn final_state_that_the_database_holds_verifies() {
+        verify_bundle_against_state(&db(7, 5), &bundle(), 10).unwrap();
+    }
+
+    #[test]
+    fn final_account_mismatch_names_the_block_that_wrote_it() {
+        let err = verify_bundle_against_state(&db(8, 5), &bundle(), 10).unwrap_err().to_string();
+        assert!(err.starts_with("Block 9: account"), "{err}");
+    }
+
+    #[test]
+    fn final_slot_mismatch_names_the_block_that_wrote_it() {
+        let err = verify_bundle_against_state(&db(7, 6), &bundle(), 10).unwrap_err().to_string();
+        assert!(err.starts_with("Block 9: ") && err.contains(" slot "), "{err}");
+    }
 }
