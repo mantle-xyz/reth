@@ -9368,6 +9368,7 @@ name = "reth-optimism-cli"
 version = "2.0.0"
 dependencies = [
  "alloy-consensus",
+ "alloy-eip7928",
  "alloy-genesis",
  "alloy-op-hardforks",
  "alloy-primitives",
@@ -9384,9 +9385,13 @@ dependencies = [
  "reth-cli",
  "reth-cli-commands",
  "reth-cli-runner",
+ "reth-cli-util",
+ "reth-concurrency",
+ "reth-consensus",
  "reth-db",
  "reth-db-api",
  "reth-db-common",
+ "reth-evm",
  "reth-fs-util",
  "reth-node-builder",
  "reth-node-core",
@@ -9400,11 +9405,14 @@ dependencies = [
  "reth-provider",
  "reth-rpc-server-types",
  "reth-stages",
+ "reth-storage-api",
  "reth-tasks",
  "reth-tracing",
+ "reth-trie",
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
  "tracing",
 ]
 
