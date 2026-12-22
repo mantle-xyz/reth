@@ -9794,6 +9794,7 @@ dependencies = [
  "jsonrpsee",
  "jsonrpsee-core",
  "jsonrpsee-types",
+ "mantle-reth-chainspec",
  "metrics",
  "op-alloy-consensus",
  "op-alloy-network",

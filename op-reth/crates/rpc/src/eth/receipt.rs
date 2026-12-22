@@ -1,5 +1,6 @@
 //! Loads and formats OP receipt RPC response.
 
+use self::mantle_fee::{TokenRatioCache, TokenRatios};
 use crate::{OpEthApi, OpEthApiError, eth::RpcNodeCore};
 use alloy_consensus::{BlockHeader, Receipt, ReceiptWithBloom, TxReceipt};
 use alloy_eips::eip2718::Encodable2718;
@@ -18,8 +19,11 @@ use reth_rpc_eth_api::{
     transaction::{ConvertReceiptInput, ReceiptConverter},
 };
 use reth_rpc_eth_types::{EthApiError, receipt::build_receipt};
-use reth_storage_api::{BlockReader, TransactionVariant};
-use std::fmt::Debug;
+use reth_storage_api::{BlockReader, ReceiptProvider, StateProviderFactory, TransactionVariant};
+use std::{fmt::Debug, sync::Arc};
+
+// [MANTLE]
+mod mantle_fee;
 
 impl<N, Rpc> LoadReceipt for OpEthApi<N, Rpc>
 where
@@ -32,20 +36,64 @@ where
 #[derive(Debug, Clone)]
 pub struct OpReceiptConverter<Provider> {
     provider: Provider,
+    /// `[MANTLE]` The token ratios of recent blocks.
+    token_ratios: TokenRatioCache,
 }
 
 impl<Provider> OpReceiptConverter<Provider> {
     /// Creates a new [`OpReceiptConverter`].
-    pub const fn new(provider: Provider) -> Self {
-        Self { provider }
+    pub fn new(provider: Provider) -> Self {
+        Self { provider, token_ratios: TokenRatioCache::new() }
+    }
+
+    /// `[MANTLE]` The token ratios that the transactions of `block` paid, or `None` if this node
+    /// pruned the state or the receipts they are rebuilt from. `inputs` are the receipts to
+    /// convert, which may be only some of the block's.
+    fn token_ratios<N>(
+        &self,
+        inputs: &[ConvertReceiptInput<'_, N>],
+        block: &RecoveredBlock<N::Block>,
+    ) -> Result<Option<Arc<TokenRatios>>, EthApiError>
+    where
+        N: NodePrimitives<Receipt = OpReceipt>,
+        Provider: ReceiptProvider<Receipt = N::Receipt> + StateProviderFactory,
+    {
+        if let Some(ratios) = self.token_ratios.get(block.hash()) {
+            return Ok(Some(ratios));
+        }
+        let parent = block.header().parent_hash();
+        let Some(initial) = mantle_fee::ratio_after_block(&self.provider, parent)? else {
+            return Ok(None);
+        };
+
+        let transaction_count = block.body().transactions().len();
+        let is_full_block = inputs.len() == transaction_count &&
+            inputs.iter().enumerate().all(|(index, input)| input.meta.index == index as u64);
+        let ratios = if is_full_block {
+            TokenRatios::new(initial, inputs.iter().map(|input| input.receipt.logs()))
+        } else {
+            let receipts = self.provider.receipts_by_block(block.hash().into())?;
+            let Some(receipts) = receipts.filter(|all| all.len() == transaction_count) else {
+                return Ok(None);
+            };
+            TokenRatios::new(initial, receipts.iter().map(|receipt| receipt.logs()))
+        };
+
+        let ratios = Arc::new(ratios);
+        self.token_ratios.insert(block.hash(), ratios.clone());
+        Ok(Some(ratios))
     }
 }
 
 impl<Provider, N> ReceiptConverter<N> for OpReceiptConverter<Provider>
 where
     N: NodePrimitives<SignedTx: OpTransaction, Receipt = OpReceipt>,
-    Provider:
-        BlockReader<Block = N::Block> + ChainSpecProvider<ChainSpec: OpHardforks> + Debug + 'static,
+    Provider: BlockReader<Block = N::Block>
+        + ChainSpecProvider<ChainSpec: OpHardforks>
+        + ReceiptProvider<Receipt = N::Receipt>
+        + StateProviderFactory
+        + Debug
+        + 'static,
 {
     type RpcReceipt = OpTransactionReceipt;
     type RpcLog = Log;
@@ -106,15 +154,27 @@ where
         )?
         .map(|parsed| parsed.payload);
 
+        // [MANTLE]
+        let is_mantle = chain_spec.is_mantle();
+        let token_ratios = if is_mantle { self.token_ratios(&inputs, block)? } else { None };
+
         for input in inputs {
             let op_gas_refund = post_exec_payload
                 .as_ref()
                 .and_then(|payload| payload.gas_refund_for_idx(input.meta.index));
 
-            receipts.push(
-                OpReceiptBuilder::new(&chain_spec, input, &mut l1_block_info, op_gas_refund)?
-                    .build(),
-            );
+            // [MANTLE]
+            if let Some(token_ratios) = &token_ratios {
+                l1_block_info.token_ratio = token_ratios.before_tx(input.meta.index as usize);
+            }
+
+            let mut receipt =
+                OpReceiptBuilder::new(&chain_spec, input, &mut l1_block_info, op_gas_refund)?;
+            // [MANTLE] Without the ratio the fee is unknown, not zero.
+            if is_mantle && token_ratios.is_none() {
+                receipt.op_receipt_fields.l1_block_info.l1_fee = None;
+            }
+            receipts.push(receipt.build());
         }
 
         Ok(receipts)
@@ -161,6 +221,9 @@ pub struct OpReceiptFieldsBuilder {
     /* ---------------------------------------- Jovian ----------------------------------------- */
     /// The current DA footprint gas scalar.
     pub da_footprint_gas_scalar: Option<u16>,
+    /* ---------------------------------------- Mantle ----------------------------------------- */
+    /// `[MANTLE]` The token ratio that scaled the L1 fee.
+    pub token_ratio: Option<u128>,
 }
 
 impl OpReceiptFieldsBuilder {
@@ -182,6 +245,7 @@ impl OpReceiptFieldsBuilder {
             operator_fee_scalar: None,
             operator_fee_constant: None,
             da_footprint_gas_scalar: None,
+            token_ratio: None,
         }
     }
 
@@ -202,6 +266,15 @@ impl OpReceiptFieldsBuilder {
         if tx.as_post_exec().is_some() {
             self.l1_fee = Some(0);
             self.l1_data_gas = Some(0);
+        } else if chain_spec.is_mantle() &&
+            !chain_spec.is_mantle_arsia_active_at_timestamp(timestamp) &&
+            !tx.is_deposit()
+        {
+            // [MANTLE]
+            let (fee, gas) = mantle_fee::l1_fee_before_arsia(l1_block_info, &tx.encoded_2718());
+            let overhead = l1_block_info.l1_fee_overhead.unwrap_or_default();
+            self.l1_fee = Some(fee.saturating_to());
+            self.l1_data_gas = Some(gas.saturating_add(overhead).saturating_to());
         } else {
             let raw_tx = tx.encoded_2718();
 
@@ -243,6 +316,10 @@ impl OpReceiptFieldsBuilder {
 
         self.da_footprint_gas_scalar = l1_block_info.da_footprint_gas_scalar;
 
+        // [MANTLE] Zero off Mantle, where receipts have no token ratio.
+        self.token_ratio = (!l1_block_info.token_ratio.is_zero())
+            .then(|| l1_block_info.token_ratio.saturating_to());
+
         Ok(self)
     }
 
@@ -282,6 +359,7 @@ impl OpReceiptFieldsBuilder {
             operator_fee_scalar,
             operator_fee_constant,
             da_footprint_gas_scalar,
+            token_ratio,
         } = self;
 
         OpTransactionReceiptFields {
@@ -296,8 +374,7 @@ impl OpReceiptFieldsBuilder {
                 operator_fee_scalar,
                 operator_fee_constant,
                 da_footprint_gas_scalar,
-                // EVM2-TODO: Mantle's token ratio is not carried through op-evm2 yet.
-                token_ratio: None,
+                token_ratio,
             },
             op_gas_refund,
             deposit_nonce,
@@ -346,8 +423,12 @@ impl OpReceiptBuilder {
             mapped_receipt.into_with_bloom()
         });
 
+        // [MANTLE] A deposit pays no L1 fee and has no DA footprint. Mantle's op-geth leaves these
+        // fields out of its receipt, where OP reports the block's parameters.
+        let omit_l1_fields = chain_spec.is_mantle() && tx_signed.is_deposit();
+
         // From Jovian, the blob gas used field holds the transaction's DA footprint.
-        if chain_spec.is_jovian_active_at_timestamp(timestamp) {
+        if chain_spec.is_jovian_active_at_timestamp(timestamp) && !omit_l1_fields {
             // Estimate the transaction's DA footprint from its encoded size and footprint scalar.
             // It is zero for a deposit or post-exec transaction, so the receipts of a block sum to
             // the header's `blobGasUsed`.
@@ -380,10 +461,12 @@ impl OpReceiptBuilder {
             core_receipt.contract_address = Some(core_receipt.from.create(deposit_nonce));
         }
 
-        let op_receipt_fields = OpReceiptFieldsBuilder::new(timestamp, block_number)
-            .l1_block_info(chain_spec, tx_signed, l1_block_info)?
-            .op_gas_refund(op_gas_refund)
-            .build();
+        let mut op_receipt_fields = OpReceiptFieldsBuilder::new(timestamp, block_number);
+        if !omit_l1_fields {
+            op_receipt_fields =
+                op_receipt_fields.l1_block_info(chain_spec, tx_signed, l1_block_info)?;
+        }
+        let op_receipt_fields = op_receipt_fields.op_gas_refund(op_gas_refund).build();
 
         Ok(Self { core_receipt, op_receipt_fields })
     }
@@ -404,5 +487,8 @@ impl OpReceiptBuilder {
     }
 }
 
+// [MANTLE]
+#[cfg(test)]
+mod mantle_tests;
 #[cfg(test)]
 mod tests;
