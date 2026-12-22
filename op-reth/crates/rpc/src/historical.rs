@@ -1095,11 +1095,12 @@ mod tests {
     /// Runs `fut` on a current-thread runtime and returns the number of WARN events emitted.
     fn warns_during<F: Future<Output = ()>>(fut: F) -> usize {
         let warns = Arc::new(AtomicUsize::new(0));
+        // While only one dispatcher is alive, tracing-core caches a callsite's interest from
+        // whichever thread registers it first. A concurrent test without a subscriber can
+        // then register a shared `warn!` as "never" for every thread, including this one.
+        // A second live dispatcher makes every registration consult `WarnCounter` too.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         tracing::subscriber::with_default(WarnCounter { warns: warns.clone() }, || {
-            // Interest is cached per callsite across threads. A test without a subscriber
-            // can register a shared callsite as "never" while this one is being installed;
-            // rebuild so the cache includes this subscriber.
-            tracing::callsite::rebuild_interest_cache();
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
