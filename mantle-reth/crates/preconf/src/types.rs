@@ -264,16 +264,18 @@ pub enum PreconfError {
         limit: u64,
     },
     /// The preconf tx's estimated data-availability (DA) footprint would
-    /// push the in-flight block past a configured DA limit (per-tx,
-    /// per-block, or the post-Jovian footprint-gas bound). Rejected
-    /// **before** touching the builder — a preconf tx over the DA budget
-    /// would make the sealed block DA-invalid and get rejected by op-node,
-    /// silently breaking the commitment (a DA consensus constraint).
+    /// push the in-flight block past a DA limit (per-tx, per-block, or the
+    /// post-Jovian footprint-gas bound). Rejected **before** touching the
+    /// builder, so the tx is never applied to a block that limit forbids.
     ///
-    /// Unlike [`Self::BlockGasBudgetExceeded`] (an operator-hardening
-    /// budget bypassed by `Replay`-sourced entries), the DA limit is a
-    /// consensus constraint enforced for **all** sources. The commitment ends
-    /// here; a resubmit in a later slot (with DA headroom) is a fresh one.
+    /// The per-tx and per-block byte limits are runtime sequencer policy
+    /// (`OpDAConfig`, adjustable with `miner_setMaxDASize`): a block over them
+    /// is still valid. Only the post-Jovian footprint bound is a consensus
+    /// rule, past which the sealed block fails validation. Unlike
+    /// [`Self::BlockGasBudgetExceeded`] (an operator-hardening budget bypassed
+    /// by `Replay`-sourced entries), every DA limit is enforced for **all**
+    /// sources. The commitment ends here; a resubmit in a later slot (with DA
+    /// headroom) is a fresh one.
     #[error("preconf tx exceeds DA limit: tx DA {tx_da} bytes, {used} already used, limit {limit}")]
     DaLimitExceeded {
         /// DA bytes already committed to the in-flight block.
