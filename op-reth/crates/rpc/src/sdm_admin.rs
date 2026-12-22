@@ -34,8 +34,7 @@ pub struct SdmStatus {
     pub activation_time: Option<u64>,
 }
 
-#[cfg_attr(not(test), rpc(server, namespace = "admin"))]
-#[cfg_attr(test, rpc(server, client, namespace = "admin"))]
+#[rpc(server, namespace = "admin")]
 pub trait SdmAdminApi {
     /// Toggle local `PostExec` production. Starts disabled on process boot.
     #[method(name = "setOperatorSdmOptIn")]

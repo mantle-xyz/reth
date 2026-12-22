@@ -81,6 +81,9 @@ jsonrpsee-core.workspace = true
 jsonrpsee-types.workspace = true
 jsonrpsee.workspace = true
 serde_json.workspace = true
+# [MANTLE] For historical forwarding.
+parking_lot.workspace = true
+schnellru.workspace = true
 
 # misc
 eyre.workspace = true

@@ -52,8 +52,7 @@ pub struct ProofsSyncStatus {
     latest: Option<u64>,
 }
 
-#[cfg_attr(not(test), rpc(server, namespace = "debug"))]
-#[cfg_attr(test, rpc(server, client, namespace = "debug"))]
+#[rpc(server, namespace = "debug")]
 pub trait DebugApiOverride<Attributes> {
     /// Executes a payload and returns the execution witness.
     #[method(name = "executePayload")]
@@ -340,9 +339,13 @@ mod tests {
     async fn decoded_block(param: serde_json::Value) -> BlockId {
         let seen = Arc::<Mutex<Option<BlockId>>>::default();
         let module = RecordingDebugApi { seen: seen.clone() }.into_rpc();
-        let _: ExecutionWitness = module
-            .call("debug_executionWitness", [param])
-            .await
+        // reth's in-tree `RpcModule` has no typed `call`.
+        let request = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "debug_executionWitness", "params": [param],
+        });
+        let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        serde_json::from_value::<ExecutionWitness>(response["result"].clone())
             .expect("debug_executionWitness should accept the parameter");
         seen.lock().unwrap().expect("handler should have run")
     }

@@ -6,11 +6,11 @@ use alloy_consensus::{
 use alloy_genesis::Genesis;
 use alloy_op_hardforks::{ForkCondition, OpChainHardforks, OpHardfork, OpHardforks};
 use alloy_primitives::{Address, Bytes, Signature, U256, hex};
-use op_alloy_consensus::{OpTypedTransaction, SDMGasEntry, build_post_exec_tx};
+use op_alloy_consensus::{OpTypedTransaction, SDMGasEntry, TxDeposit, build_post_exec_tx};
 use op_alloy_network::eip2718::Decodable2718;
 use reth_optimism_chainspec::{OP_MAINNET, OpChainSpecBuilder};
 use reth_optimism_primitives::{OpPrimitives, OpTransactionSigned};
-use reth_primitives_traits::{Recovered, SealedBlock};
+use reth_primitives_traits::Recovered;
 use std::sync::Arc;
 
 /// OP Mainnet transaction at index 0 in block 124665056.
@@ -48,19 +48,25 @@ const TX_META_TX_1_OP_MAINNET_BLOCK_124665056: OpTransactionReceiptFields =
             operator_fee_scalar: None,
             operator_fee_constant: None,
             da_footprint_gas_scalar: None,
+            token_ratio: None,
         },
         op_gas_refund: None,
         deposit_nonce: None,
         deposit_receipt_version: None,
     };
 
+/// `[MANTLE]` The Ecotone L1 info deposit with OP's encoding `raw`. That does not decode here,
+/// because Mantle's deposit encoding has two more fields, so this takes its input, the last 164
+/// bytes.
+fn l1_info_deposit(raw: &[u8]) -> OpTransactionSigned {
+    TxDeposit { input: Bytes::copy_from_slice(&raw[raw.len() - 164..]), ..Default::default() }
+        .into()
+}
+
 #[test]
 fn op_receipt_fields_from_block_and_tx() {
     // rig
-    let tx_0 = OpTransactionSigned::decode_2718(
-        &mut TX_SET_L1_BLOCK_OP_MAINNET_BLOCK_124665056.as_slice(),
-    )
-    .unwrap();
+    let tx_0 = l1_info_deposit(&TX_SET_L1_BLOCK_OP_MAINNET_BLOCK_124665056);
 
     let tx_1 =
         OpTransactionSigned::decode_2718(&mut TX_1_OP_MAINNET_BLOCK_124665056.as_slice()).unwrap();
@@ -92,6 +98,7 @@ fn op_receipt_fields_from_block_and_tx() {
         operator_fee_scalar,
         operator_fee_constant,
         da_footprint_gas_scalar,
+        token_ratio: _,
     } = receipt_meta.l1_block_info;
 
     assert_eq!(
@@ -143,24 +150,22 @@ fn op_receipt_fields_from_block_and_tx() {
 
 #[test]
 fn convert_receipts_extracts_post_exec_gas_refund_from_embedded_payload() {
-    let tx_0 = OpTransactionSigned::decode_2718(
-        &mut TX_SET_L1_BLOCK_OP_MAINNET_BLOCK_124665056.as_slice(),
-    )
-    .unwrap();
+    let tx_0 = l1_info_deposit(&TX_SET_L1_BLOCK_OP_MAINNET_BLOCK_124665056);
     let tx_1 =
         OpTransactionSigned::decode_2718(&mut TX_1_OP_MAINNET_BLOCK_124665056.as_slice()).unwrap();
     let post_exec = OpTransactionSigned::PostExec(
         build_post_exec_tx(124665056, vec![SDMGasEntry { index: 1, gas_refund: 77 }]).seal_slow(),
     );
 
-    let block = SealedBlock::new_unhashed(Block::<OpTransactionSigned> {
+    let block = Block::<OpTransactionSigned> {
         header: Header {
             number: 124665056,
             timestamp: BLOCK_124665056_TIMESTAMP,
             ..Default::default()
         },
         body: BlockBody { transactions: vec![tx_0, tx_1.clone(), post_exec], ..Default::default() },
-    });
+    };
+    let block = RecoveredBlock::new_unhashed(block, vec![Address::ZERO; 3]);
 
     let interop_active = Arc::new(
         OpChainSpecBuilder::default()
@@ -250,7 +255,7 @@ fn base_receipt_gas_fields() {
     let system = hex!(
         "7ef8f8a0389e292420bcbf9330741f72074e39562a09ff5a00fd22e4e9eee7e34b81bca494deaddeaddeaddeaddeaddeaddeaddeaddead00019442000000000000000000000000000000000000158080830f424080b8a4440a5e20000008dd00101c120000000000000004000000006721035b00000000014189960000000000000000000000000000000000000000000000000000000349b4dcdc000000000000000000000000000000000000000000000000000000004ef9325cc5991ce750960f636ca2ffbb6e209bb3ba91412f21dd78c14ff154d1930f1f9a0000000000000000000000005050f69a9786f081509234f1a7f4684b5e5b76c9"
     );
-    let tx_0 = OpTransactionSigned::decode_2718(&mut &system[..]).unwrap();
+    let tx_0 = l1_info_deposit(&system);
 
     let block: alloy_consensus::Block<OpTransactionSigned> = Block {
         body: BlockBody { transactions: vec![tx_0], ..Default::default() },
@@ -281,6 +286,7 @@ fn base_receipt_gas_fields() {
         operator_fee_scalar,
         operator_fee_constant,
         da_footprint_gas_scalar,
+        token_ratio: _,
     } = receipt_meta.l1_block_info;
 
     assert_eq!(l1_gas_price, Some(14121491676), "incorrect l1 base fee (former gas price)");
@@ -573,6 +579,8 @@ fn deposit_receipt_contract_address(
         value: U256::ZERO,
         gas_limit: 1_000_000,
         is_system_transaction: false,
+        eth_value: U256::ZERO,
+        eth_tx_value: None,
         // init code: PUSH1 0x42, PUSH1 0, MSTORE, PUSH1 32, PUSH1 0, RETURN
         input: Bytes::from_static(&hex!("604260005260206000f3")),
     };
@@ -735,6 +743,7 @@ fn post_exec_receipt_zeroes_tx_scoped_l1_fee_fields() {
         operator_fee_scalar,
         operator_fee_constant,
         da_footprint_gas_scalar,
+        token_ratio: _,
     } = post_exec_fields.l1_block_info;
 
     // Transaction-scoped: a post-exec transaction is charged nothing.
