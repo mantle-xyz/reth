@@ -744,55 +744,52 @@ mod tests {
 
             let mut module = RpcModule::new(());
             module
-                .register_async_method(
-                    "interop_checkAccessList",
-                    move |_params, _ctx, _| async move {
-                        match check {
-                            Verdict::Valid => Ok(()),
-                            Verdict::Invalid => Err(ErrorObjectOwned::owned(
-                                SuperchainDAError::ConflictingData as i32,
-                                "conflicting data",
-                                None::<()>,
-                            )),
-                            // Generic -32602 rejection (e.g. malformed entry). Not a
-                            // SuperchainDAError code, not -320602; must count as a definitive
-                            // rejection and surface its message.
-                            Verdict::GenericRejection => Err(ErrorObjectOwned::owned(
-                                -32602,
-                                "failed to parse access entry",
-                                None::<()>,
-                            )),
-                            Verdict::InternalError => {
-                                Err(ErrorObjectOwned::owned(-32603, "internal error", None::<()>))
-                            }
-                            // Out-of-sync soft failures: node lacks the data yet.
-                            Verdict::OutOfSyncFutureData => {
-                                Err(ErrorObjectOwned::owned(-321401, "future data", None::<()>))
-                            }
-                            Verdict::OutOfSyncUninitialized => {
-                                Err(ErrorObjectOwned::owned(-320400, "uninitialized", None::<()>))
-                            }
-                            Verdict::OutOfSyncOutOfScope => {
-                                Err(ErrorObjectOwned::owned(-321100, "out of scope", None::<()>))
-                            }
-                            // The filter emits the dedicated failsafe code -320602. The message is
-                            // intentionally unrelated to "failsafe" to prove detection is by code,
-                            // not by message text.
-                            Verdict::Failsafe => {
-                                Err(ErrorObjectOwned::owned(-320602, "rejected", None::<()>))
-                            }
-                            Verdict::Slow => {
-                                tokio::time::sleep(Duration::from_secs(60)).await;
-                                Ok(())
-                            }
+                .register_async_method("interop_checkAccessList", move |_params, _ctx| async move {
+                    match check {
+                        Verdict::Valid => Ok(()),
+                        Verdict::Invalid => Err(ErrorObjectOwned::owned(
+                            SuperchainDAError::ConflictingData as i32,
+                            "conflicting data",
+                            None::<()>,
+                        )),
+                        // Generic -32602 rejection (e.g. malformed entry). Not a
+                        // SuperchainDAError code, not -320602; must count as a definitive
+                        // rejection and surface its message.
+                        Verdict::GenericRejection => Err(ErrorObjectOwned::owned(
+                            -32602,
+                            "failed to parse access entry",
+                            None::<()>,
+                        )),
+                        Verdict::InternalError => {
+                            Err(ErrorObjectOwned::owned(-32603, "internal error", None::<()>))
                         }
-                    },
-                )
+                        // Out-of-sync soft failures: node lacks the data yet.
+                        Verdict::OutOfSyncFutureData => {
+                            Err(ErrorObjectOwned::owned(-321401, "future data", None::<()>))
+                        }
+                        Verdict::OutOfSyncUninitialized => {
+                            Err(ErrorObjectOwned::owned(-320400, "uninitialized", None::<()>))
+                        }
+                        Verdict::OutOfSyncOutOfScope => {
+                            Err(ErrorObjectOwned::owned(-321100, "out of scope", None::<()>))
+                        }
+                        // The filter emits the dedicated failsafe code -320602. The message is
+                        // intentionally unrelated to "failsafe" to prove detection is by code,
+                        // not by message text.
+                        Verdict::Failsafe => {
+                            Err(ErrorObjectOwned::owned(-320602, "rejected", None::<()>))
+                        }
+                        Verdict::Slow => {
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                            Ok(())
+                        }
+                    }
+                })
                 .unwrap();
             module
                 .register_async_method(
                     "admin_getFailsafeEnabled",
-                    move |_params, _ctx, _| async move {
+                    move |_params, _ctx| async move {
                         match failsafe {
                             Failsafe::Reply(v) => Ok(v),
                             Failsafe::Error => {

@@ -1095,7 +1095,7 @@ mod tests {
             let addr = server.local_addr().unwrap();
             let mut module = RpcModule::new(calls);
             module
-                .register_method("interop_checkAccessList", move |_params, calls, _| {
+                .register_method("interop_checkAccessList", move |_params, calls| {
                     calls.fetch_add(1, Ordering::SeqCst);
                     on_check();
                     if accept {
@@ -1110,7 +1110,7 @@ mod tests {
                 })
                 .unwrap();
             module
-                .register_method("admin_getFailsafeEnabled", |_params, _, _| {
+                .register_method("admin_getFailsafeEnabled", |_params, _| {
                     Ok::<bool, jsonrpsee::types::ErrorObjectOwned>(false)
                 })
                 .unwrap();
@@ -1412,7 +1412,7 @@ mod tests {
             let url = format!("http://{}", server.local_addr().unwrap());
             let mut module = RpcModule::new(());
             module
-                .register_method("interop_checkAccessList", move |params, _, _| {
+                .register_method("interop_checkAccessList", move |params, _| {
                     let (_, _, descriptor): (
                         serde_json::Value,
                         serde_json::Value,
@@ -1433,7 +1433,7 @@ mod tests {
                 })
                 .unwrap();
             module
-                .register_method("admin_getFailsafeEnabled", |_, _, _| {
+                .register_method("admin_getFailsafeEnabled", |_, _| {
                     Ok::<_, ErrorObjectOwned>(false)
                 })
                 .unwrap();

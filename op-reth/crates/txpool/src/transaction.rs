@@ -347,7 +347,10 @@ mod tests {
             value: U256::ZERO,
             gas_limit: 0,
             is_system_transaction: false,
+            // [MANTLE]
+            eth_value: U256::ZERO,
             input: Default::default(),
+            eth_tx_value: None,
         };
         let signed_tx: OpTransactionSigned = deposit_tx.into();
         let signed_recovered = Recovered::new_unchecked(signed_tx, signer);
