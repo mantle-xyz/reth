@@ -75,6 +75,9 @@ op-alloy-consensus = { workspace = true, optional = true }
 dirs-next.workspace = true
 tempfile.workspace = true
 metrics-exporter-prometheus.workspace = true
+# [MANTLE] re-execute's final state check tests.
+evm2.workspace = true
+reth-provider = { workspace = true, features = ["test-utils"] }
 
 [build-dependencies]
 reth-optimism-chainspec = { workspace = true, features = ["std", "superchain-configs"] }

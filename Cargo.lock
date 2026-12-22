@@ -9387,6 +9387,7 @@ dependencies = [
  "alloy-primitives",
  "clap",
  "dirs-next",
+ "evm2",
  "eyre",
  "futures-util",
  "mantle-reth-chainspec",
