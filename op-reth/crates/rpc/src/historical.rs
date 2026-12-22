@@ -1096,6 +1096,10 @@ mod tests {
     fn warns_during<F: Future<Output = ()>>(fut: F) -> usize {
         let warns = Arc::new(AtomicUsize::new(0));
         tracing::subscriber::with_default(WarnCounter { warns: warns.clone() }, || {
+            // Interest is cached per callsite across threads. A test without a subscriber
+            // can register a shared callsite as "never" while this one is being installed;
+            // rebuild so the cache includes this subscriber.
+            tracing::callsite::rebuild_interest_cache();
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
