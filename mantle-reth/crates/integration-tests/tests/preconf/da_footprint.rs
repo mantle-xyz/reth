@@ -1,10 +1,13 @@
-//! DA-footprint gate on the preconf apply path.
+//! DA gate on the preconf apply path.
 //!
 //! The preconf builder applies preconf txs against the same in-flight
-//! `State<DB>` that gets sealed. If a preconf tx's data-availability
-//! footprint would push the block past a configured DA limit, the sealed
-//! block would be DA-invalid and op-node would reject it — silently
-//! dropping a transaction whose receipt has gone out. The builder
+//! `State<DB>` that gets sealed, so a preconf tx whose data-availability
+//! footprint would push the block past a DA limit must not be applied: past
+//! the configured per-tx or per-block byte limits (`OpDAConfig`, runtime
+//! sequencer policy) the block would exceed what the operator allows, and
+//! past the post-Jovian footprint bound (a consensus rule) the sealed block
+//! fails validation. Either way a transaction whose receipt has gone
+//! out would not land as promised. The builder
 //! therefore runs a DA pre-check (`payload_builder::preconf_da_check`)
 //! before applying, mirroring the pool best-tx path's
 //! `ExecutionInfo::is_tx_over_limits` DA logic.
