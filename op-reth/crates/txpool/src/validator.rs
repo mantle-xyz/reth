@@ -5,7 +5,10 @@ use crate::{
 };
 use alloy_consensus::{BlockHeader, Transaction};
 use alloy_primitives::U256;
-use op_evm2::{L1BlockInfo, OpSpecId};
+use op_evm2::{
+    L1BlockInfo, OpSpecId,
+    constants::{GAS_ORACLE_CONTRACT, TOKEN_RATIO_SLOT},
+};
 use parking_lot::RwLock;
 use reth_chainspec::ChainSpecProvider;
 use reth_evm::ConfigureEvm;
@@ -15,7 +18,9 @@ use reth_primitives_traits::{
     Block, BlockBody, BlockTy, GotExpected, SealedBlock,
     transaction::error::InvalidTransactionError,
 };
-use reth_storage_api::{AccountInfoReader, BlockReaderIdExt, StateProviderFactory};
+use reth_storage_api::{
+    AccountInfoReader, BlockReaderIdExt, StateProviderFactory, errors::ProviderResult,
+};
 use reth_transaction_pool::{
     EthPoolTransaction, EthTransactionValidator, TransactionOrigin, TransactionValidationOutcome,
     TransactionValidator, error::InvalidPoolTransactionError, validate::ValidTransaction,
@@ -24,6 +29,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
+use tracing::warn;
 
 /// The timeout for cross-chain transaction validation against the interop filter.
 pub(crate) const CHECK_ACCESS_LIST_TIMEOUT_SECS: u64 = 7200;
@@ -34,7 +40,10 @@ pub(crate) const CHECK_ACCESS_LIST_TIMEOUT_SECS: u64 = 7200;
 /// consumes some gas, so a non-deposit transaction can never use the full block gas limit.
 /// Mirrors op-geth's `l1InfoGasOverhead` (`core/txpool/validation.go`) so the tx-pool does not
 /// admit transactions that could never be included.
-pub(crate) const L1_INFO_GAS_OVERHEAD: u64 = 70_000;
+///
+/// `[MANTLE]` Mantle's op-geth reserves 1,000,000, the gas limit of the L1-info deposit; upstream
+/// reserves 70,000.
+pub(crate) const L1_INFO_GAS_OVERHEAD: u64 = 1_000_000;
 
 /// Contains the Gas Limit configuration for the OP builder (`miner_setGasLimit`).
 ///
@@ -208,13 +217,29 @@ where
     {
         self.block_info.timestamp.store(header.timestamp(), Ordering::Relaxed);
 
-        if let Some(Ok(l1_block_info)) = tx.map(reth_optimism_evm::extract_l1_info_from_tx) {
+        if let Some(Ok(mut l1_block_info)) = tx.map(reth_optimism_evm::extract_l1_info_from_tx) {
+            // [MANTLE] Set before the parameters are published, so that no transaction is priced
+            // with a zero ratio in between.
+            l1_block_info.token_ratio = self.token_ratio();
             *self.block_info.l1_block_info.write() = l1_block_info;
         }
 
         if self.chain_spec().is_interop_active_at_timestamp(header.timestamp()) {
             self.fork_tracker.interop.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// `[MANTLE]` The token ratio that scales the L1 data fee, read from the latest state of the
+    /// `GasOracle` contract, because the L1 info calldata does not carry it. Zero off Mantle.
+    fn token_ratio(&self) -> U256 {
+        if !self.chain_spec().is_mantle() {
+            return U256::ZERO;
+        }
+        let read = self
+            .client()
+            .latest()
+            .and_then(|state| state.storage(GAS_ORACLE_CONTRACT, TOKEN_RATIO_SLOT.into()));
+        token_ratio_or_last(read, self.block_info.l1_block_info.read().token_ratio)
     }
 
     /// Validates a single transaction.
@@ -560,6 +585,22 @@ fn operator_fee_addition(
         U256::ZERO
     }
 }
+
+/// `[MANTLE]` The token ratio that was `read` from the state, or the `last` one if the read failed:
+/// a zero ratio would reserve no L1 data fee. An unset slot is a zero ratio, as in the EVM.
+fn token_ratio_or_last(read: ProviderResult<Option<U256>>, last: U256) -> U256 {
+    match read {
+        Ok(ratio) => ratio.unwrap_or_default(),
+        Err(err) => {
+            warn!(target: "txpool", %err, "failed to read the token ratio, keeping the last one");
+            last
+        }
+    }
+}
+
+// [MANTLE]
+#[cfg(test)]
+mod mantle_tests;
 
 #[cfg(test)]
 mod tests {
