@@ -46,7 +46,7 @@ use reth_optimism_primitives::{DepositReceipt, OpPrimitives};
 use reth_optimism_rpc::{
     SequencerClient,
     eth::{OpEthApiBuilder, ext::OpEthExtApi},
-    historical::{HistoricalRpc, HistoricalRpcClient},
+    historical::{HistoricalRpc, HistoricalRpcClient, HistoricalRpcLimits},
     miner::{MinerApiExtServer, OpMinerExtApi},
     witness::{DebugExecutionWitnessApiServer, OpDebugPostExecApiServer, OpDebugWitnessApi},
 };
@@ -745,6 +745,16 @@ where
         let eth_config =
             EthConfigHandler::new(ctx.node.provider().clone(), ctx.node.evm_config().clone());
 
+        // [MANTLE] Forwarding runs ahead of the handlers that enforce these for local answers.
+        let historical_limits = HistoricalRpcLimits {
+            max_response_bytes: ctx
+                .config
+                .rpc
+                .rpc_max_response_size
+                .get()
+                .saturating_mul(1024 * 1024) as usize,
+            max_logs_per_response: ctx.config.rpc.rpc_max_logs_per_response.0.map(|n| n as usize),
+        };
         let maybe_pre_bedrock_historical_rpc = historical_rpc
             .and_then(|historical_rpc| {
                 let chain_spec = ctx.node.provider().chain_spec();
@@ -759,7 +769,7 @@ where
             .map(|(historical_rpc, bedrock_block)| -> eyre::Result<_> {
                 info!(target: "reth::cli", %bedrock_block, ?historical_rpc, "Using historical RPC endpoint pre bedrock");
                 let provider = ctx.node.provider().clone();
-                let client = HistoricalRpcClient::new(&historical_rpc)?;
+                let client = HistoricalRpcClient::new(&historical_rpc, historical_limits)?;
                 let layer = HistoricalRpc::new(provider, client, bedrock_block);
                 Ok(layer)
             })
