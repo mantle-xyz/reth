@@ -669,6 +669,10 @@ fn extract_block_id_for_method(method: &str, params: &Params<'_>) -> Option<Bloc
         "eth_simulateV1" => parse_block_id_from_params(params, 1),
         "eth_getStorageAt" | "eth_getProof" => parse_block_id_from_params(params, 2),
         // [MANTLE] The block is optional and defaults to the latest, so only an explicit block
+        // before the cutoff is forwarded. op-geth serves it from `v1.6.2-rc0`, the minimum
+        // version required of the historical endpoint.
+        "eth_getStorageValues" => parse_block_id_from_params(params, 1),
+        // [MANTLE] The block is optional and defaults to the latest, so only an explicit block
         // before the cutoff is forwarded. op-geth answers it with its own pre-Arsia error.
         "eth_estimateTotalFee" => parse_block_id_from_params(params, 1),
         // [MANTLE] The block is only given as RLP; its header carries the number.
@@ -676,6 +680,34 @@ fn extract_block_id_for_method(method: &str, params: &Params<'_>) -> Option<Bloc
             let rlp_block: Bytes = params.sequence().next().ok()?;
             decode_block_number(&rlp_block).map(BlockId::number)
         }
+        // [MANTLE] Debug methods op-geth serves that read an old block or its state. Locally
+        // `debug_intermediateRoots` and `debug_executionWitness` would execute the block under
+        // reth's rules, and the others are stubs answering `null`. Each block parameter is parsed
+        // as a type both reth and op-geth accept.
+        "debug_storageRangeAt" | "debug_intermediateRoots" | "debug_getModifiedAccountsByHash" => {
+            parse_block_hash_from_params(params, 0).map(BlockId::from)
+        }
+        // [MANTLE] Routed by the first block of the range, like `eth_getLogs` (and
+        // `debug_getModifiedAccountsByHash` by its first hash above); op-geth also takes the first
+        // block alone, meaning the accounts that block modified. A range that starts before the
+        // cutoff and ends at or after it is forwarded whole: op-geth answers for the whole range
+        // if it has the end block, and otherwise returns `end block ... not found`. The local
+        // handlers are stubs answering `null`, so this is no worse.
+        "debug_getModifiedAccountsByNumber" => {
+            params.sequence().next::<u64>().ok().map(BlockId::number)
+        }
+        "debug_printBlock" => params.sequence().next::<u64>().ok().map(BlockId::number),
+        // [MANTLE] op-geth takes a number or tag here, not a block hash. `earliest` stays local:
+        // op-geth reads it as block -5 here and answers `block #-5 not found`.
+        "debug_dumpBlock" | "debug_accountRange" => {
+            match params.sequence().next::<BlockNumberOrTag>().ok()? {
+                BlockNumberOrTag::Earliest => None,
+                block => Some(BlockId::from(block)),
+            }
+        }
+        // [MANTLE] A number, tag or block hash; op-geth takes all three from `v1.6.2-rc0`, the
+        // minimum version required of the historical endpoint.
+        "debug_executionWitness" => parse_block_id_from_params(params, 0),
         // [MANTLE] Log queries and log filters are routed by the first block of their range.
         "eth_getLogs" | "eth_newFilter" => {
             let filter: Filter = params.one().ok()?;
@@ -695,6 +727,13 @@ fn parse_block_id_from_params(params: &Params<'_>, position: usize) -> Option<Bl
     let values: Vec<serde_json::Value> = params.parse().ok()?;
     let val = values.into_iter().nth(position)?;
     serde_json::from_value::<BlockId>(val).ok()
+}
+
+/// `[MANTLE]` Parses a block hash from the given parameters at the specified position.
+fn parse_block_hash_from_params(params: &Params<'_>, position: usize) -> Option<B256> {
+    let values: Vec<serde_json::Value> = params.parse().ok()?;
+    let val = values.into_iter().nth(position)?;
+    serde_json::from_value::<B256>(val).ok()
 }
 
 /// `[MANTLE]` Decodes the number of an RLP-encoded block from its header, without decoding the
