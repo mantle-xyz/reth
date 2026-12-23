@@ -48,8 +48,20 @@ const HISTORICAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// [MANTLE] Requests forwarded to the historical endpoint at once. A forwarded answer is held in
 /// memory whole, so this times the response limit bounds what forwarding can occupy; further
-/// requests wait for a slot.
+/// requests wait for a slot. Transaction and receipt lookups by hash take no slot, see
+/// [`takes_forwarding_slot`].
 const MAX_CONCURRENT_HISTORICAL_REQUESTS: usize = 8;
+
+/// [MANTLE] Whether a forwarded request waits for one of the
+/// [`MAX_CONCURRENT_HISTORICAL_REQUESTS`] slots.
+///
+/// A transaction is polled by hash until it lands, and every poll is forwarded because the node
+/// does not have it yet. Queued behind slow range queries, a receipt poll right after sending
+/// would wait for them. Both answers are a single transaction; flooding them is the gateway's
+/// to limit.
+fn takes_forwarding_slot(method: &str) -> bool {
+    !matches!(method, "eth_getTransactionByHash" | "eth_getTransactionReceipt")
+}
 
 /// [MANTLE] The node's own RPC limits, applied to forwarded answers. Forwarding runs in RPC
 /// middleware, ahead of the handlers that enforce these limits for local answers.
@@ -354,8 +366,10 @@ where
                 return this.inner.batch(req).await;
             }
 
-            // the entire response is checked above so we can assume that these don't exceed
-            let mut batch_rp = BatchResponseBuilder::new_with_limit(usize::MAX);
+            // [MANTLE] Bounded like a local batch. Each call's answer is bounded on its own, but
+            // they accumulate here after the call has released its forwarding slot.
+            let mut batch_rp =
+                BatchResponseBuilder::new_with_limit(historical.client.limits().max_response_bytes);
             let mut got_notification = false;
 
             for batch_entry in req {
@@ -607,7 +621,11 @@ where
 
         // [MANTLE] Hold a slot for the whole exchange, stitching included; see
         // `MAX_CONCURRENT_HISTORICAL_REQUESTS`.
-        let _permit = self.permits.acquire().await.ok()?;
+        let _permit = if takes_forwarding_slot(req.method_name()) {
+            Some(self.permits.acquire().await.ok()?)
+        } else {
+            None
+        };
 
         let params = req.params();
         let params_str = params.as_str().unwrap_or("[]");
@@ -1751,5 +1769,127 @@ mod tests {
                 .unwrap();
         assert_eq!(response.as_error_code(), Some(jsonrpsee_types::error::INTERNAL_ERROR_CODE));
         accept.abort();
+    }
+
+    /// [MANTLE] A receipt poll for a transaction the node does not have yet is forwarded at once,
+    /// even with every forwarding slot held by slow range queries; other methods still wait.
+    #[tokio::test]
+    async fn receipt_poll_does_not_wait_behind_slow_log_queries() {
+        let server = jsonrpsee::server::Server::builder().build("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let mut module = jsonrpsee::RpcModule::new(());
+        module
+            .register_async_method("eth_getLogs", |_, _, _| async {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                json!([])
+            })
+            .unwrap();
+        module.register_method("eth_getTransactionReceipt", |_, _, _| json!(null)).unwrap();
+        module.register_method("eth_getTransactionByHash", |_, _, _| json!(null)).unwrap();
+        module.register_method("eth_getBlockByNumber", |_, _, _| json!(null)).unwrap();
+        let handle = server.start(module);
+        let historical = Arc::new(HistoricalRpcInner::new(
+            NoopProvider::default(),
+            HistoricalRpcClient::new(&url, HistoricalRpcLimits::default()).unwrap(),
+            105235063,
+        ));
+        let slow: Vec<_> = (0..MAX_CONCURRENT_HISTORICAL_REQUESTS)
+            .map(|_| {
+                let historical = historical.clone();
+                tokio::spawn(async move {
+                    let req =
+                        owned_request("eth_getLogs", r#"[{"fromBlock": "0x1", "toBlock": "0x2"}]"#);
+                    historical.maybe_forward_request(&req).await.unwrap().is_success()
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        for (method, byte) in
+            [("eth_getTransactionReceipt", 0x33), ("eth_getTransactionByHash", 0x34)]
+        {
+            let req = owned_request(method, &json!([B256::from([byte; 32])]).to_string());
+            let started = Instant::now();
+            assert!(historical.maybe_forward_request(&req).await.is_none(), "{method}");
+            assert!(started.elapsed() < Duration::from_secs(1), "{method} waited");
+        }
+        // Everything else still queues for a slot.
+        let block = owned_request("eth_getBlockByNumber", r#"["0x64", false]"#);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(500),
+                historical.maybe_forward_request(&block)
+            )
+            .await
+            .is_err(),
+            "a block query must wait while every slot is held"
+        );
+
+        for task in slow {
+            assert!(task.await.unwrap());
+        }
+        handle.stop().unwrap();
+        handle.stopped().await;
+    }
+
+    /// [MANTLE] A batch with forwarded calls is bounded by the node's response limit as a whole,
+    /// not only per call, and fails with the error a local batch over the limit gets.
+    #[tokio::test]
+    async fn forwarded_batch_is_bounded_as_a_whole() {
+        let history = jsonrpsee::server::Server::builder().build("127.0.0.1:0").await.unwrap();
+        let history_url = format!("http://{}", history.local_addr().unwrap());
+        let mut module = jsonrpsee::RpcModule::new(());
+        module.register_method("eth_getBlockByNumber", |_, _, _| "a".repeat(600)).unwrap();
+        let history_handle = history.start(module);
+
+        let limits = HistoricalRpcLimits { max_response_bytes: 1024, ..Default::default() };
+        let middleware =
+            jsonrpsee_core::middleware::RpcServiceBuilder::new().layer(HistoricalRpc {
+                inner: Arc::new(HistoricalRpcInner::new(
+                    NoopProvider::default(),
+                    HistoricalRpcClient::new(&history_url, limits).unwrap(),
+                    105235063,
+                )),
+            });
+        let node = jsonrpsee::server::Server::builder()
+            .set_rpc_middleware(middleware)
+            .build("127.0.0.1:0")
+            .await
+            .unwrap();
+        let node_url = format!("http://{}", node.local_addr().unwrap());
+        let node_handle = node.start(jsonrpsee::RpcModule::new(()));
+
+        let call = |id: u64| json!({"jsonrpc": "2.0", "id": id, "method": "eth_getBlockByNumber", "params": ["0x64", false]});
+        let post = |body: serde_json::Value| {
+            let url = node_url.clone();
+            async move {
+                reqwest::Client::new()
+                    .post(url)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(body.to_string())
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // One forwarded answer fits; three of them together do not.
+        let one: serde_json::Value = serde_json::from_str(&post(json!([call(1)])).await).unwrap();
+        assert_eq!(one[0]["result"], json!("a".repeat(600)));
+        let three: serde_json::Value =
+            serde_json::from_str(&post(json!([call(1), call(2), call(3)])).await).unwrap();
+        assert_eq!(
+            three["error"]["code"],
+            json!(jsonrpsee_types::error::TOO_BIG_BATCH_RESPONSE_CODE),
+            "{three}"
+        );
+
+        node_handle.stop().unwrap();
+        node_handle.stopped().await;
+        history_handle.stop().unwrap();
+        history_handle.stopped().await;
     }
 }
