@@ -196,8 +196,9 @@ impl<N: NodePrimitives> StorageRootProvider for MemoryOverlayStateProviderRef<'_
 }
 
 impl<N: NodePrimitives> StateProofProvider for MemoryOverlayStateProviderRef<'_, N> {
-    /// EVM2-TODO: reth v2.12 dropped the trie input from `proof`, so the in-memory blocks cannot be
-    /// layered onto the historical proof. Refuse instead of returning a proof that misses them.
+    /// `[MANTLE]` Unsupported on in-memory blocks, like [`Self::multiproof_v2`]: reth v2.12 dropped
+    /// the trie input from `proof` too, and a proof that misses them would be wrong. Only op-reth's
+    /// own flashblocks consumer (`--flashblocks-url`) gets here, which Mantle's nodes do not run.
     fn proof(&self, address: Address, slots: &[B256]) -> ProviderResult<AccountProof> {
         if !self.in_memory.is_empty() {
             return Err(ProviderError::UnsupportedProvider);
@@ -216,7 +217,7 @@ impl<N: NodePrimitives> StateProofProvider for MemoryOverlayStateProviderRef<'_,
         Err(ProviderError::UnsupportedProvider)
     }
 
-    /// EVM2-TODO: same limitation as [`Self::proof`].
+    /// `[MANTLE]` Unsupported on in-memory blocks, like [`Self::proof`].
     fn witness(
         &self,
         target: HashedPostState,

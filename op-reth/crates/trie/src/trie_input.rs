@@ -1,8 +1,8 @@
-//! The unsorted trie input that reth removed in v2.12.
+//! `[MANTLE]` The unsorted trie input that reth removed in v2.12.
 //!
-//! EVM2-TODO: vendored from `reth-trie-common` v2.11.0 (`crates/trie/common/src/input.rs`) so that the
-//! proofs storage keeps building on reth v2.12.1, where only [`TrieInputSorted`] is left. Port the
-//! proofs storage to [`TrieInputSorted`] and drop this module.
+//! Vendored from `reth-trie-common` v2.11.0 (`crates/trie/common/src/input.rs`): the proofs storage
+//! is OP's and still built on it, while reth v2.12.1 only has [`TrieInputSorted`]. Drop this module
+//! when a re-sync brings OP's own port of the proofs storage.
 
 use std::sync::Arc;
 use reth_trie_common::{
