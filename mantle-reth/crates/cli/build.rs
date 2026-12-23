@@ -2,7 +2,7 @@
 
 use std::{
     env, fs,
-    path::{MAIN_SEPARATOR, PathBuf},
+    path::{Path, PathBuf},
     process::Command,
 };
 
@@ -74,14 +74,30 @@ fn main() {
     println!("cargo:rustc-env=MANTLE_GIT_SHA_SHORT={sha_short}");
     println!("cargo:rustc-env=MANTLE_GIT_SHA={sha}");
 
-    // Build profile from OUT_DIR (same trick as reth-node-core)
+    // OUT_DIR is `<target>/<profile>/build/..`; the levels below `build` depend on the cargo
+    // version.
     let out_dir = env::var("OUT_DIR").unwrap_or_default();
-    let profile = out_dir.rsplit(MAIN_SEPARATOR).nth(3).unwrap_or("unknown");
+    let profile = Path::new(&out_dir)
+        .ancestors()
+        .find(|dir| dir.ends_with("build"))
+        .and_then(|build| build.parent()?.file_name()?.to_str())
+        .unwrap_or("unknown");
     println!("cargo:rustc-env=MANTLE_BUILD_PROFILE={profile}");
+
+    // Since v2.12 reth stamps these into its own binary only, not into reth-node-core.
+    let timestamp = run("date", &["-u", "+%Y-%m-%dT%H:%M:%SZ"]).unwrap_or_default();
+    println!("cargo:rustc-env=MANTLE_BUILD_TIMESTAMP={timestamp}");
+    let features = env::var("CARGO_CFG_FEATURE").unwrap_or_default();
+    println!("cargo:rustc-env=MANTLE_BUILD_FEATURES={features}");
+    println!("cargo:rustc-env=MANTLE_BUILD_TARGET={}", env::var("TARGET").unwrap_or_default());
 }
 
 fn run_git(args: &[&str]) -> Option<String> {
-    Command::new("git")
+    run("git", args)
+}
+
+fn run(program: &str, args: &[&str]) -> Option<String> {
+    Command::new(program)
         .args(args)
         .output()
         .ok()

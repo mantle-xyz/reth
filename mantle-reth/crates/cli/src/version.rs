@@ -5,9 +5,7 @@
 //! Call [`init_mantle_version`] **before** `Cli::parse()` so the clap
 //! `--version` flag and startup log use the Mantle values.
 
-use reth_node_core::version::{
-    RethCliVersionConsts, default_reth_version_metadata, try_init_version_metadata,
-};
+use reth_node_core::version::{RethCliVersionConsts, try_init_version_metadata};
 use std::borrow::Cow;
 
 /// The human-readable client name used in `--version` and P2P handshake.
@@ -22,8 +20,8 @@ pub fn init_mantle_version() {
     let sha = env!("MANTLE_GIT_SHA_SHORT");
     let full_sha = env!("MANTLE_GIT_SHA");
     let profile = env!("MANTLE_BUILD_PROFILE");
-
-    let defaults = default_reth_version_metadata();
+    let timestamp = env!("MANTLE_BUILD_TIMESTAMP");
+    let features = env!("MANTLE_BUILD_FEATURES");
 
     let _ = try_init_version_metadata(RethCliVersionConsts {
         name_client: Cow::Borrowed(MANTLE_CLIENT_NAME),
@@ -32,10 +30,9 @@ pub fn init_mantle_version() {
         long_version: Cow::Owned(format!(
             "Version: {version}\n\
              Commit SHA: {sha}\n\
-             Build Timestamp: {}\n\
-             Build Features: {}\n\
+             Build Timestamp: {timestamp}\n\
+             Build Features: {features}\n\
              Build Profile: {profile}",
-            defaults.vergen_build_timestamp, defaults.vergen_cargo_features,
         )),
         p2p_client_version: Cow::Owned(format!(
             "mantle-reth/{version}-{sha}/{}-{}",
@@ -45,6 +42,9 @@ pub fn init_mantle_version() {
         extra_data: Cow::Owned(format!("mantle-reth/{version}/{}", std::env::consts::OS,)),
         vergen_git_sha: Cow::Borrowed(sha),
         vergen_git_sha_long: Cow::Borrowed(full_sha),
-        ..defaults
+        vergen_build_timestamp: Cow::Borrowed(timestamp),
+        vergen_cargo_target_triple: Cow::Borrowed(env!("MANTLE_BUILD_TARGET")),
+        vergen_cargo_features: Cow::Borrowed(features),
+        build_profile_name: Cow::Borrowed(profile),
     });
 }
