@@ -55,10 +55,10 @@ const MAX_CONCURRENT_HISTORICAL_REQUESTS: usize = 8;
 /// [MANTLE] Whether a forwarded request waits for one of the
 /// [`MAX_CONCURRENT_HISTORICAL_REQUESTS`] slots.
 ///
-/// A transaction is polled by hash until it lands, and every poll is forwarded because the node
-/// does not have it yet. Queued behind slow range queries, a receipt poll right after sending
-/// would wait for them. Both answers are a single transaction; flooding them is the gateway's
-/// to limit.
+/// A transaction is polled by hash until it lands. The node does not have it yet, so the first
+/// poll is forwarded, and again once [`MISSING_TRANSACTION_TTL`] has passed. Queued behind slow
+/// range queries, a receipt poll right after sending would wait for them. Both answers are a
+/// single transaction; flooding them is the gateway's to limit.
 fn takes_forwarding_slot(method: &str) -> bool {
     !matches!(method, "eth_getTransactionByHash" | "eth_getTransactionReceipt")
 }
