@@ -2,13 +2,12 @@
 
 use crate::sequencer::Error;
 use alloy_consensus::Header;
-use alloy_eips::{BlockId, BlockNumberOrTag, eip1898::LenientBlockNumberOrTag};
+use alloy_eips::{BlockId, BlockNumberOrTag};
 use alloy_json_rpc::{RpcRecv, RpcSend};
 use alloy_primitives::{B256, BlockNumber, Bytes, U64};
 use alloy_rlp::Decodable;
 use alloy_rpc_client::RpcClient;
-use alloy_rpc_types_eth::{Filter, StateContext};
-use alloy_rpc_types_trace::filter::{TraceFilter, TraceFilterBlockOption};
+use alloy_rpc_types_eth::Filter;
 use alloy_transport::TransportErrorKind;
 use jsonrpsee_core::{
     middleware::{Batch, BatchEntry, Notification, RpcServiceT},
@@ -296,9 +295,8 @@ where
             // [MANTLE] The trace and Otterscan methods that take a transaction hash
             // (`trace_transaction`, `trace_get`, `trace_replayTransaction`,
             // `trace_transactionOpcodeGas`, `ots_traceTransaction`, `ots_getTransactionError`,
-            // `ots_getInternalOperations`) are deliberately not listed: op-geth does not serve
-            // them, and for a hash unknown locally its error falls back to the local `null` / `[]`
-            // anyway, after an extra round trip and a warning.
+            // `ots_getInternalOperations`) are deliberately not listed: only methods op-geth
+            // serves are forwarded (see `extract_block_id_for_method`).
             // [MANTLE] Fee history is routed by the earliest block of its range.
             "eth_feeHistory" => {
                 self.should_forward_fee_history(req).then_some(ForwardReason::PreBedrock)
@@ -630,6 +628,12 @@ enum ParseError {
 }
 
 /// Extracts the block ID from request parameters based on the method name
+///
+/// `[MANTLE]` Only methods the historical endpoint (op-geth) serves are listed. The others, e.g.
+/// `trace_*`, `debug_traceCallMany`, `eth_callMany` and `ots_*`, are answered locally even for a
+/// block before the cutoff (a node without that block returns an error) rather than sent to an
+/// endpoint that can only answer "method not found". `MANTLE_CHANGES.md` lists what is and is not
+/// forwarded, and the op-geth version the list was checked against.
 fn extract_block_id_for_method(method: &str, params: &Params<'_>) -> Option<BlockId> {
     match method {
         "eth_getBlockByNumber" |
@@ -663,47 +667,14 @@ fn extract_block_id_for_method(method: &str, params: &Params<'_>) -> Option<Bloc
         // [MANTLE] Simulation runs on top of the given block's state, like `eth_call`.
         "eth_simulateV1" => parse_block_id_from_params(params, 1),
         "eth_getStorageAt" | "eth_getProof" => parse_block_id_from_params(params, 2),
-        // [MANTLE] Everything below is forwarded before the cutoff whether or not the endpoint
-        // serves the method; an endpoint without it answers "method not found", which reaches
-        // the caller unchanged.
-        "trace_block" | "trace_replayBlockTransactions" | "trace_blockOpcodeGas" => {
-            parse_block_id_from_params(params, 0)
-        }
         // [MANTLE] The block is optional and defaults to the latest, so only an explicit block
-        // before the cutoff is forwarded.
-        "trace_callMany" | "eth_estimateTotalFee" | "ots_hasCode" => {
-            parse_block_id_from_params(params, 1)
-        }
-        "trace_call" | "trace_rawTransaction" => parse_block_id_from_params(params, 2),
-        // [MANTLE] Routed by the first block of the range, like `eth_getLogs`. A filter with both
-        // a block hash and a range is left to the local handler, which rejects it.
-        "trace_filter" => {
-            let filter: TraceFilter = params.one().ok()?;
-            match filter.block_option().ok()? {
-                TraceFilterBlockOption::Range { from_block, .. } => from_block.map(BlockId::number),
-                TraceFilterBlockOption::AtBlockHash(hash) => Some(BlockId::from(hash)),
-            }
-        }
-        // [MANTLE] The block is in the optional state context, and defaults to the latest.
-        "debug_traceCallMany" | "eth_callMany" => {
-            let values: Vec<serde_json::Value> = params.parse().ok()?;
-            let context = values.into_iter().nth(1)?;
-            serde_json::from_value::<StateContext>(context).ok()?.block_number
-        }
+        // before the cutoff is forwarded. op-geth answers it with its own pre-Arsia error.
+        "eth_estimateTotalFee" => parse_block_id_from_params(params, 1),
         // [MANTLE] The block is only given as RLP; its header carries the number.
         "debug_traceBlock" => {
             let rlp_block: Bytes = params.sequence().next().ok()?;
             decode_block_number(&rlp_block).map(BlockId::number)
         }
-        // [MANTLE] Otterscan also accepts decimal block numbers.
-        "ots_getBlockDetails" |
-        "ots_getHeaderByNumber" |
-        "erigon_getHeaderByNumber" |
-        "ots_getBlockTransactions" => {
-            let block: LenientBlockNumberOrTag = params.sequence().next().ok()?;
-            Some(BlockNumberOrTag::from(block).into())
-        }
-        "ots_getBlockDetailsByHash" => parse_block_id_from_params(params, 0),
         // [MANTLE] Log queries and log filters are routed by the first block of their range.
         "eth_getLogs" | "eth_newFilter" => {
             let filter: Filter = params.one().ok()?;

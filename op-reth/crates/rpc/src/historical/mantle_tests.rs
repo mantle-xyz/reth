@@ -1,7 +1,7 @@
 //! `[MANTLE]` Which requests historical forwarding sends to the endpoint, with Mantle mainnet's
-//! cutoff. The cases from before the `trace_*`, `*_callMany`, raw `debug_traceBlock` and `ots_*`
-//! routes also run over HTTP and WS in `mantle-reth-integration-tests`'s `historical_rpc.rs`; the
-//! newer ones are covered only here.
+//! cutoff. The cases from before the raw `debug_traceBlock` and `eth_estimateTotalFee` routes also
+//! run over HTTP and WS in `mantle-reth-integration-tests`'s `historical_rpc.rs`; the newer ones
+//! are covered only here.
 
 use super::{HistoricalRpcClient, HistoricalRpcInner, decode_block_number};
 use alloy_consensus::{Block, BlockBody, Header, SignableTransaction, TxLegacy};
@@ -140,111 +140,59 @@ fn keeps_trace_and_otterscan_transaction_methods_local() {
     }
 }
 
-/// The block of a trace, call bundle, raw block or Otterscan request decides where it goes,
-/// whether or not the historical endpoint serves the method.
+/// `eth_estimateTotalFee` is routed by its optional block, which defaults to the latest.
 #[test]
-fn routes_other_block_methods_by_their_block() {
+fn routes_estimate_total_fee_by_its_block() {
     let historical = historical(Asserter::new());
     let old_hash = Header { number: CUTOFF - 1, ..Default::default() }.hash_slow();
-    let local_hash = Header { number: CUTOFF, ..Default::default() }.hash_slow();
     let call = json!({ "to": Address::ZERO });
-    let raw_tx = "0x00";
-    let mut cases = vec![
-        ("trace_filter", json!([{ "fromBlock": OLD, "toBlock": OLD }]), true),
-        ("trace_filter", json!([{ "fromBlock": OLD, "toBlock": LOCAL }]), true),
-        ("trace_filter", json!([{ "fromBlock": OLD }]), true),
-        ("trace_filter", json!([{ "fromBlock": LOCAL, "toBlock": LOCAL }]), false),
-        ("trace_filter", json!([{ "toBlock": OLD }]), false),
-        ("trace_filter", json!([{}]), false),
-        ("trace_filter", json!([{ "blockHash": old_hash }]), true),
-        ("trace_filter", json!([{ "blockHash": local_hash }]), false),
-        ("trace_filter", json!([{ "blockHash": B256::ZERO }]), true),
-        // Rejected locally as invalid, so not forwarded either.
-        ("trace_filter", json!([{ "fromBlock": OLD, "unknown": 1 }]), false),
-        ("trace_filter", json!([{ "fromBlock": OLD, "blockHash": old_hash }]), false),
-        ("trace_filter", json!([{ "toBlock": OLD, "blockHash": old_hash }]), false),
-    ];
-    for method in ["trace_block", "trace_replayBlockTransactions", "trace_blockOpcodeGas"] {
-        let rest =
-            if method == "trace_replayBlockTransactions" { json!(["trace"]) } else { json!([]) };
-        for (block, forwarded) in
-            [(json!(OLD), true), (json!(LOCAL), false), (json!("latest"), false)]
-        {
-            let mut params = vec![block];
-            params.extend(rest.as_array().unwrap().iter().cloned());
-            cases.push((method, Value::Array(params), forwarded));
-        }
-        cases.push((method, json!([old_hash]), true));
-        cases.push((method, json!([local_hash]), false));
-    }
-    // The block is optional and defaults to the latest.
-    for (method, leading) in [
-        ("trace_call", vec![call.clone(), json!(["trace"])]),
-        ("trace_callMany", vec![json!([[call.clone(), ["trace"]]])]),
-        ("trace_rawTransaction", vec![json!(raw_tx), json!(["trace"])]),
-        ("eth_estimateTotalFee", vec![call.clone()]),
-        ("ots_hasCode", vec![json!(Address::ZERO)]),
+    for (block, forwarded) in [
+        (Some(json!(OLD)), true),
+        (Some(json!(old_hash)), true),
+        // Unknown here, so the endpoint may have it.
+        (Some(json!(B256::ZERO)), true),
+        (Some(json!(LOCAL)), false),
+        (Some(json!("latest")), false),
+        (Some(Value::Null), false),
+        (None, false),
     ] {
-        for (block, forwarded) in [
-            (Some(json!(OLD)), true),
-            (Some(json!(old_hash)), true),
-            (Some(json!(LOCAL)), false),
-            (Some(json!("latest")), false),
-            (Some(Value::Null), false),
-            (None, false),
-        ] {
-            let mut params = leading.clone();
-            params.extend(block);
-            cases.push((method, Value::Array(params), forwarded));
-        }
+        let mut params = vec![call.clone()];
+        params.extend(block);
+        let params = Value::Array(params);
+        let request = request("eth_estimateTotalFee", &params);
+        assert_eq!(historical.should_forward_request(&request), forwarded, "{params}");
     }
-    // The block is in the state context, which is optional and defaults to the latest.
-    for method in ["debug_traceCallMany", "eth_callMany"] {
-        let bundles = json!([{ "transactions": [call.clone()] }]);
-        for (context, forwarded) in [
-            (Some(json!({ "blockNumber": OLD })), true),
-            (Some(json!({ "blockNumber": OLD, "transactionIndex": 1 })), true),
-            (Some(json!({ "blockNumber": old_hash })), true),
-            (Some(json!({ "blockNumber": LOCAL })), false),
-            (Some(json!({ "blockNumber": "latest" })), false),
-            (Some(json!({})), false),
-            (Some(Value::Null), false),
-            (None, false),
-        ] {
-            let mut params = vec![bundles.clone()];
-            params.extend(context);
-            cases.push((method, Value::Array(params), forwarded));
-        }
-    }
-    // Otterscan takes block numbers as quantities or decimals.
-    for method in [
-        "ots_getBlockDetails",
-        "ots_getHeaderByNumber",
-        "erigon_getHeaderByNumber",
-        "ots_getBlockTransactions",
+}
+
+/// Methods op-geth does not serve stay local even for a block before the cutoff: the endpoint
+/// could only answer "method not found".
+#[test]
+fn keeps_methods_the_endpoint_does_not_serve_local() {
+    let historical = historical(Asserter::new());
+    let old_hash = Header { number: CUTOFF - 1, ..Default::default() }.hash_slow();
+    let call = json!({ "to": Address::ZERO });
+    let bundles = json!([{ "transactions": [call.clone()] }]);
+    for (method, params) in [
+        ("trace_block", json!([OLD])),
+        ("trace_block", json!([old_hash])),
+        ("trace_replayBlockTransactions", json!([OLD, ["trace"]])),
+        ("trace_blockOpcodeGas", json!([OLD])),
+        ("trace_call", json!([call, ["trace"], OLD])),
+        ("trace_callMany", json!([[[call, ["trace"]]], OLD])),
+        ("trace_rawTransaction", json!(["0x00", ["trace"], OLD])),
+        ("trace_filter", json!([{ "fromBlock": OLD, "toBlock": OLD }])),
+        ("trace_filter", json!([{ "blockHash": old_hash }])),
+        ("debug_traceCallMany", json!([bundles, { "blockNumber": OLD }])),
+        ("eth_callMany", json!([bundles, { "blockNumber": OLD }])),
+        ("ots_getBlockDetails", json!([OLD])),
+        ("ots_getBlockDetailsByHash", json!([old_hash])),
+        ("ots_getHeaderByNumber", json!([OLD])),
+        ("erigon_getHeaderByNumber", json!([OLD])),
+        ("ots_getBlockTransactions", json!([OLD, 0, 25])),
+        ("ots_hasCode", json!([Address::ZERO, OLD])),
     ] {
-        let rest = if method == "ots_getBlockTransactions" { json!([0, 25]) } else { json!([]) };
-        for (block, forwarded) in [
-            (json!(OLD), true),
-            (json!(CUTOFF - 1), true),
-            (json!((CUTOFF - 1).to_string()), true),
-            (json!(LOCAL), false),
-            (json!(CUTOFF), false),
-            (json!("latest"), false),
-        ] {
-            let mut params = vec![block];
-            params.extend(rest.as_array().unwrap().iter().cloned());
-            cases.push((method, Value::Array(params), forwarded));
-        }
-    }
-    cases.extend([
-        ("ots_getBlockDetailsByHash", json!([old_hash]), true),
-        ("ots_getBlockDetailsByHash", json!([local_hash]), false),
-        ("ots_getBlockDetailsByHash", json!([B256::ZERO]), true),
-    ]);
-    for (method, params, forwarded) in cases {
         let request = request(method, &params);
-        assert_eq!(historical.should_forward_request(&request), forwarded, "{method} {params}");
+        assert!(!historical.should_forward_request(&request), "{method} {params}");
     }
 }
 
@@ -287,23 +235,22 @@ fn routes_raw_blocks_by_their_header() {
     assert_eq!(decode_block_number(&rlp_block(CUTOFF - 1)), Some(CUTOFF - 1));
 }
 
-/// An endpoint without the method answers "method not found", which reaches the caller as is.
+/// An error from the endpoint reaches the caller as is, e.g. op-geth refusing
+/// `eth_estimateTotalFee` before Arsia.
 #[tokio::test]
-async fn unsupported_methods_return_the_endpoint_error() {
+async fn endpoint_errors_reach_the_caller() {
+    let message = "eth_estimateTotalFee is not supported for pre-Arsia blocks";
     let asserter = Asserter::new();
     asserter.push_failure(alloy_json_rpc::ErrorPayload {
-        code: -32601,
-        message: "the method trace_block does not exist/is not available".into(),
+        code: -32000,
+        message: message.into(),
         data: None,
     });
-    let request = request("trace_block", &json!([OLD]));
+    let request = request("eth_estimateTotalFee", &json!([{ "to": Address::ZERO }, OLD]));
     let response = historical(asserter).maybe_forward_request(&request).await.unwrap();
     let response: Value = serde_json::from_str(&response.to_json()).unwrap();
-    assert_eq!(response["error"]["code"], -32601);
-    assert_eq!(
-        response["error"]["message"],
-        "the method trace_block does not exist/is not available"
-    );
+    assert_eq!(response["error"]["code"], -32000);
+    assert_eq!(response["error"]["message"], message);
 }
 
 /// Fee ratios keep every digit the endpoint wrote.
