@@ -165,3 +165,30 @@ fn default_rpc_identity_contains_name_sha_and_arch_os() {
     );
     assert_eq!(metadata.p2p_client_version, expected);
 }
+
+#[test]
+fn build_profile_is_read_from_both_cargo_layouts() {
+    let repo = repository();
+    for out_dir in [
+        "target/maxperf/build/mantle-reth-cli-0123456789abcdef/out",
+        "target/maxperf/build/mantle-reth-cli/0123456789abcdef/out",
+    ] {
+        let (success, output) = run_build_script(repo.path(), &[("OUT_DIR", out_dir)]);
+        assert!(success, "{output}");
+        assert_eq!(value(&output, "MANTLE_BUILD_PROFILE"), "maxperf", "{out_dir}");
+    }
+}
+
+#[test]
+fn build_details_are_those_of_this_build() {
+    mantle_reth_cli::version::init_mantle_version();
+    let metadata = reth_node_core::version::version_metadata();
+    for detail in [
+        &metadata.vergen_build_timestamp,
+        &metadata.vergen_cargo_features,
+        &metadata.vergen_cargo_target_triple,
+        &metadata.build_profile_name,
+    ] {
+        assert!(!detail.is_empty() && detail != "unknown", "{metadata:?}");
+    }
+}
