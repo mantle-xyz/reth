@@ -489,6 +489,6 @@ impl OpReceiptBuilder {
 
 // [MANTLE]
 #[cfg(test)]
-mod mantle_tests;
+pub(super) mod mantle_tests;
 #[cfg(test)]
 mod tests;

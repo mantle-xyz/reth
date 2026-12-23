@@ -45,6 +45,8 @@ reth-optimism-primitives = { workspace = true, features = ["reth-codec", "serde-
 reth-optimism-chainspec.workspace = true
 reth-optimism-forks.workspace = true
 reth-optimism-trie.workspace = true
+# [MANTLE] For the balance check of `eth_estimateGas`.
+mantle-reth-eth-api.workspace = true
 
 # ethereum
 alloy-eips.workspace = true
@@ -100,6 +102,7 @@ strum.workspace = true
 
 [dev-dependencies]
 mantle-reth-chainspec.workspace = true
+reth-network-api.workspace = true
 alloy-op-hardforks.workspace = true
 alloy-genesis.workspace = true
 reth-optimism-chainspec = { workspace = true, features = ["superchain-configs"] }

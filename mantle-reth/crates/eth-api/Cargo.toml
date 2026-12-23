@@ -29,9 +29,7 @@ reth-trie-db.workspace = true
 # alloy / op
 alloy-primitives.workspace = true
 alloy-consensus.workspace = true
-alloy-op-evm.workspace = true
-op-revm.workspace = true
-revm.workspace = true
+op-evm2.workspace = true
 
 # misc
 eyre.workspace = true
