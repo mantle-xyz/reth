@@ -632,8 +632,9 @@ enum ParseError {
 /// `[MANTLE]` Only methods the historical endpoint (op-geth) serves are listed. The others, e.g.
 /// `trace_*`, `debug_traceCallMany`, `eth_callMany` and `ots_*`, are answered locally even for a
 /// block before the cutoff (a node without that block returns an error) rather than sent to an
-/// endpoint that can only answer "method not found". `MANTLE_CHANGES.md` lists what is and is not
-/// forwarded, and the op-geth version the list was checked against.
+/// endpoint that can only answer "method not found". The list is checked against the minimum
+/// op-geth version required of the historical endpoint, `v1.6.2-rc0` (the methods are also
+/// present in `v1.6.3`); `MANTLE_CHANGES.md` lists what is and is not forwarded.
 fn extract_block_id_for_method(method: &str, params: &Params<'_>) -> Option<BlockId> {
     match method {
         "eth_getBlockByNumber" |

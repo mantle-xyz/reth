@@ -119,8 +119,10 @@ fn routes_transactions_by_their_block() {
     }
 }
 
-/// The trace and Otterscan methods that take a transaction hash stay local: the endpoint does
-/// not serve them, and its error would fall back to the local answer anyway.
+/// The trace and Otterscan methods that take a transaction hash stay local because the endpoint
+/// does not serve them. Only a hash unknown locally would fall back to the local answer on the
+/// endpoint's error; a known transaction before the cutoff would get its "method not found"
+/// (-32601) back if these were forwarded.
 #[test]
 fn keeps_trace_and_otterscan_transaction_methods_local() {
     let historical = historical(Asserter::new());
