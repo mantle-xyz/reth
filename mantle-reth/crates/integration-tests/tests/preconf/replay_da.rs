@@ -1,11 +1,14 @@
-//! DA-footprint gate on the preconf replay (reorg-reinject) path.
+//! DA gate on the preconf replay (reorg-reinject) path.
 //!
-//! The node makes a best effort to land a preconf `success`, yet the DA-footprint gate
-//! is a consensus constraint that also applies to replayed entries (unlike
-//! the preconf gas budget, which Replay bypasses). So a committed tx that a
-//! reorg reverts and re-injects can still fail to land if the block it
-//! replays into is short on DA headroom — the commitment loses to the DA
-//! constraint. These tests pin that tradeoff down.
+//! The node makes a best effort to land a preconf `success`, yet the DA gate
+//! also applies to replayed entries (unlike the preconf gas budget, which
+//! Replay bypasses). It covers the configured per-tx and per-block DA byte
+//! limits, which are runtime sequencer policy (`OpDAConfig`,
+//! `miner_setMaxDASize`), and the post-Jovian footprint bound, which is a
+//! consensus rule. So a committed tx that a reorg reverts and re-injects can
+//! still fail to land if the block it replays into is short on DA headroom,
+//! or if a byte limit was tightened in the meantime — the commitment loses to
+//! the limit. These tests pin that tradeoff down, using a tight byte limit.
 //!
 //! A real reorg can't be driven here (reth's `debug_setHead` is a no-op
 //! stub), but its observable end equals the restart path: the tx re-enters
