@@ -8,6 +8,6 @@ format_code_in_doc_comments = true
 doc_comment_code_block_width = 100
 format_macro_matchers = true
 
-# Vendored from paradigmxyz/reth and only made a workspace member so its regression tests run in
+# Vendored from paradigmxyz/reth and only made workspace members so their regression tests run in
 # CI; keep upstream formatting so backports stay diffable against upstream.
-ignore = ["patches/reth-provider"]
+ignore = ["patches/reth-provider", "patches/reth-transaction-pool"]

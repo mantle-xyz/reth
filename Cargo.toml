@@ -71,6 +71,7 @@ members = [
   "patches/reth-tasks/",
   "patches/reth-cli-runner/",
   "patches/reth-provider/",
+  "patches/reth-transaction-pool/",
 
   # Optimism ecosystem crates (from mantle-xyz/mantle-v2, git dependency)
   # (no longer workspace members — referenced via git dep)
