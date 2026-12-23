@@ -26,11 +26,11 @@ impl<H: alloy_consensus::BlockHeader> reth_rpc_eth_api::helpers::pending_block::
     /// UPSTREAM-MIRROR(copy): reth@rev:28a437c
     /// `reth_rpc_eth_api::helpers::pending_block::NextBlockEnvAttributes::build_pending_env`
     ///
-    /// Copies upstream pending-environment defaults for the OP attribute type, except that
-    /// `parent_beacon_block_root` carries the parent's actual root where upstream zeroes it. The
-    /// 12 s timestamp default is Ethereum's slot time; op-reth's RPC reaches this through
-    /// `OpPendingEnvBuilder`, which supplies a `time` override of one block time when the request
-    /// sets none.
+    /// Copies upstream pending-environment defaults for the OP attribute type. `[MANTLE]` That
+    /// includes the zero `parent_beacon_block_root`, where OP carries the parent's: op-geth's
+    /// `eth_simulateV1` starts from the zero hash too. The 12 s timestamp default is Ethereum's
+    /// slot time; op-reth's RPC reaches this through `OpPendingEnvBuilder`, which supplies a
+    /// `time` override of one block time when the request sets none.
     fn build_pending_env(
         parent: &crate::SealedHeader<H>,
         block_overrides: Option<&alloy_rpc_types_eth::BlockOverrides>,
@@ -44,7 +44,7 @@ impl<H: alloy_consensus::BlockHeader> reth_rpc_eth_api::helpers::pending_block::
             suggested_fee_recipient: parent.beneficiary(),
             prev_randao: B256::random(),
             gas_limit: parent.gas_limit(),
-            parent_beacon_block_root: parent.parent_beacon_block_root(),
+            parent_beacon_block_root: parent.parent_beacon_block_root().map(|_| B256::ZERO),
             extra_data: parent.extra_data().clone(),
         };
 
@@ -74,6 +74,9 @@ impl From<OpFlashblockPayloadBase> for OpNextBlockEnvAttributes {
         }
     }
 }
+
+#[cfg(all(test, feature = "rpc"))]
+mod mantle_tests;
 
 #[cfg(all(test, feature = "rpc"))]
 mod tests {

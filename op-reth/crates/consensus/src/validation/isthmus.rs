@@ -131,7 +131,7 @@ mod test {
     use alloy_consensus::Header;
     use alloy_primitives::{B256, U256, keccak256};
     use core::str::FromStr;
-    use reth_chain_state::{ExecutedBlock, test_utils::TestBlockBuilder};
+    use reth_chain_state::{ExecutedBlock, InMemoryState, test_utils::TestBlockBuilder};
     use reth_db_common::init::init_genesis;
     use reth_optimism_chainspec::OpChainSpecBuilder;
     use reth_optimism_node::OpNode;
@@ -366,9 +366,10 @@ mod test {
             .unwrap();
         provider_rw.commit().unwrap();
 
-        let overlay_manager = OverlayManager::default();
+        let (in_memory_state, mut in_memory_state_writer) = InMemoryState::new();
+        let overlay_manager = OverlayManager::new(in_memory_state);
         for block in &blocks[5..=7] {
-            overlay_manager.insert_block(block.clone());
+            in_memory_state_writer.insert_executed(block.clone());
         }
         let state_provider_factory = OverlayStateProviderFactory::new(
             factory,
