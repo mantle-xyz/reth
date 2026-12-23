@@ -5459,11 +5459,10 @@ name = "mantle-reth-eth-api"
 version = "0.1.0"
 dependencies = [
  "alloy-consensus",
- "alloy-op-evm",
  "alloy-primitives",
  "eyre",
  "mantle-reth-chainspec",
- "op-revm",
+ "op-evm2",
  "reth-db",
  "reth-db-api",
  "reth-engine-primitives",
@@ -5475,7 +5474,6 @@ dependencies = [
  "reth-trie",
  "reth-trie-common",
  "reth-trie-db",
- "revm",
  "thiserror 2.0.21",
  "tracing",
 ]

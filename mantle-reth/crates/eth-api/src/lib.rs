@@ -6,7 +6,7 @@
 pub mod debug;
 
 use alloy_primitives::U256;
-use op_revm::L1BlockInfo;
+use op_evm2::{L1BlockInfo, env::spec_by_timestamp_after_bedrock};
 use reth_optimism_forks::OpHardforks;
 
 /// Error when caller's balance is insufficient for gas + L1 + operator + value.
@@ -63,7 +63,7 @@ pub fn mantle_arsia_check_funds(
         return Ok(());
     }
 
-    let spec_id = alloy_op_evm::spec_by_timestamp_after_bedrock(check.chain_spec, check.timestamp);
+    let spec_id = spec_by_timestamp_after_bedrock(check.chain_spec, check.timestamp);
 
     // Geth's `Ones += 80` does not affect Arsia/Fjord, which prices `FastLzSize`.
     // Price the proxy envelope's compressed size unchanged for parity.
