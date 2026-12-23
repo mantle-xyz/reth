@@ -1,7 +1,7 @@
 //! `[MANTLE]` Which requests historical forwarding sends to the endpoint, with Mantle mainnet's
-//! cutoff. The cases from before the raw `debug_traceBlock` and `eth_estimateTotalFee` routes also
-//! run over HTTP and WS in `mantle-reth-integration-tests`'s `historical_rpc.rs`; the newer ones
-//! are covered only here.
+//! cutoff. The cases from before the raw `debug_traceBlock`, `eth_estimateTotalFee` and debug
+//! state routes also run over HTTP and WS in `mantle-reth-integration-tests`'s
+//! `historical_rpc.rs`; the newer ones are covered only here.
 
 use super::{HistoricalRpcClient, HistoricalRpcInner, decode_block_number};
 use alloy_consensus::{Block, BlockBody, Header, SignableTransaction, TxLegacy};
@@ -196,6 +196,126 @@ fn keeps_methods_the_endpoint_does_not_serve_local() {
         let request = request(method, &params);
         assert!(!historical.should_forward_request(&request), "{method} {params}");
     }
+}
+
+/// The debug methods that read an old block or its state, and `eth_getStorageValues`, are routed
+/// by their block, given as the type both reth and op-geth accept.
+#[test]
+fn routes_debug_state_methods_by_their_block() {
+    let historical = historical(Asserter::new());
+    let old_hash = Header { number: CUTOFF - 1, ..Default::default() }.hash_slow();
+    let local_hash = Header { number: CUTOFF, ..Default::default() }.hash_slow();
+    let mut cases = Vec::new();
+    // By block hash; a hash unknown here may be known to the endpoint.
+    for (method, rest) in [
+        ("debug_storageRangeAt", json!([0, Address::ZERO, B256::ZERO, 10])),
+        ("debug_intermediateRoots", json!([])),
+        ("debug_intermediateRoots", json!([{ "tracer": "callTracer" }])),
+        ("debug_getModifiedAccountsByHash", json!([])),
+        ("debug_getModifiedAccountsByHash", json!([local_hash])),
+    ] {
+        for (block, forwarded) in [
+            (json!(old_hash), true),
+            (json!(B256::ZERO), true),
+            (json!(local_hash), false),
+            // Not a hash, which reth rejects.
+            (json!(OLD), false),
+            (json!("latest"), false),
+        ] {
+            let mut params = vec![block];
+            params.extend(rest.as_array().unwrap().iter().cloned());
+            cases.push((method, Value::Array(params), forwarded));
+        }
+    }
+    // By block number, as a JSON number.
+    for (method, rest) in [
+        ("debug_getModifiedAccountsByNumber", json!([])),
+        ("debug_getModifiedAccountsByNumber", json!([CUTOFF + 1])),
+        ("debug_printBlock", json!([])),
+    ] {
+        for (block, forwarded) in [
+            (json!(CUTOFF - 1), true),
+            (json!(0), true),
+            (json!(CUTOFF), false),
+            // A quantity, which reth rejects.
+            (json!(OLD), false),
+            (json!("latest"), false),
+        ] {
+            let mut params = vec![block];
+            params.extend(rest.as_array().unwrap().iter().cloned());
+            cases.push((method, Value::Array(params), forwarded));
+        }
+    }
+    // By block number or tag, not hash.
+    for (method, rest) in [
+        ("debug_dumpBlock", json!([])),
+        ("debug_accountRange", json!(["0x", 10, true, true, false])),
+    ] {
+        for (block, forwarded) in [
+            (json!(OLD), true),
+            // op-geth reads `earliest` as block -5 here and cannot answer it.
+            (json!("earliest"), false),
+            (json!(LOCAL), false),
+            (json!("latest"), false),
+            (json!(old_hash), false),
+        ] {
+            let mut params = vec![block];
+            params.extend(rest.as_array().unwrap().iter().cloned());
+            cases.push((method, Value::Array(params), forwarded));
+        }
+    }
+    // By block number, tag or hash.
+    cases.extend([
+        ("debug_executionWitness", json!([OLD]), true),
+        ("debug_executionWitness", json!([old_hash]), true),
+        ("debug_executionWitness", json!([B256::ZERO]), true),
+        ("debug_executionWitness", json!([LOCAL]), false),
+        ("debug_executionWitness", json!([local_hash]), false),
+        ("debug_executionWitness", json!(["latest"]), false),
+    ]);
+    // By the optional block after the storage requests; a missing block means the latest.
+    let slots = json!({ Address::ZERO.to_string(): [B256::ZERO] });
+    cases.extend([
+        ("eth_getStorageValues", json!([slots, OLD]), true),
+        ("eth_getStorageValues", json!([slots, old_hash]), true),
+        ("eth_getStorageValues", json!([slots, B256::ZERO]), true),
+        ("eth_getStorageValues", json!([slots, { "blockNumber": OLD }]), true),
+        ("eth_getStorageValues", json!([slots, LOCAL]), false),
+        ("eth_getStorageValues", json!([slots, local_hash]), false),
+        ("eth_getStorageValues", json!([slots, "latest"]), false),
+        ("eth_getStorageValues", json!([slots, null]), false),
+        ("eth_getStorageValues", json!([slots]), false),
+    ]);
+    // A missing block parameter is left to the local handler to reject.
+    for method in [
+        "debug_storageRangeAt",
+        "debug_intermediateRoots",
+        "debug_getModifiedAccountsByHash",
+        "debug_getModifiedAccountsByNumber",
+        "debug_printBlock",
+        "debug_dumpBlock",
+        "debug_accountRange",
+        "debug_executionWitness",
+    ] {
+        cases.push((method, json!([]), false));
+    }
+    for (method, params, forwarded) in cases {
+        let request = request(method, &params);
+        assert_eq!(historical.should_forward_request(&request), forwarded, "{method} {params}");
+    }
+}
+
+/// For a block hash unknown here, an endpoint error falls back to the local answer.
+#[tokio::test]
+async fn unknown_block_hashes_fall_back_on_endpoint_errors() {
+    let asserter = Asserter::new();
+    asserter.push_failure(alloy_json_rpc::ErrorPayload {
+        code: -32000,
+        message: "block not found".into(),
+        data: None,
+    });
+    let request = request("debug_intermediateRoots", &json!([B256::ZERO]));
+    assert!(historical(asserter).maybe_forward_request(&request).await.is_none());
 }
 
 /// `debug_traceBlock` takes the block as RLP, so its number comes from the decoded header.
