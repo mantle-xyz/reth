@@ -48,8 +48,7 @@ pub const OP_ENGINE_CAPABILITIES: &[&str] = &[
 ///
 /// This follows the Optimism specs that can be found at:
 /// <https://specs.optimism.io/protocol/exec-engine.html#engine-api>
-#[cfg_attr(not(feature = "client"), rpc(server, namespace = "engine"), server_bounds(Engine::PayloadAttributes: jsonrpsee::core::DeserializeOwned))]
-#[cfg_attr(feature = "client", rpc(server, client, namespace = "engine", client_bounds(Engine::PayloadAttributes: jsonrpsee::core::Serialize + Clone), server_bounds(Engine::PayloadAttributes: jsonrpsee::core::DeserializeOwned)))]
+#[rpc(server, namespace = "engine", server_bounds(Engine::PayloadAttributes: jsonrpsee::core::DeserializeOwned))]
 /// UPSTREAM-MIRROR(set): reth@rev:28a437c `reth_rpc_api::EngineApi`
 ///
 /// Re-declares the engine RPC surface rather than extending upstream's trait. A method added
@@ -293,7 +292,7 @@ where
             parent_beacon_block_root,
         ));
 
-        Ok(self.inner.new_payload_v3_metered(payload).await?)
+        self.inner.new_payload_v3_metered(payload).await
     }
 
     async fn new_payload_v4(
@@ -311,7 +310,7 @@ where
             execution_requests,
         ));
 
-        Ok(self.inner.new_payload_v4_metered(payload).await?)
+        self.inner.new_payload_v4_metered(payload).await
     }
 
     async fn fork_choice_updated_v1(

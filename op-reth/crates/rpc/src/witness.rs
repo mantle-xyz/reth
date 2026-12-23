@@ -27,8 +27,7 @@ use reth_rpc_server_types::{ToRpcResult, result::internal_rpc_err};
 ///
 /// Vendored from `reth_rpc_api::DebugExecutionWitnessApi`, which was removed upstream in
 /// paradigmxyz/reth#24284.
-#[cfg_attr(not(feature = "client"), rpc(server, namespace = "debug"))]
-#[cfg_attr(feature = "client", rpc(server, client, namespace = "debug"))]
+#[rpc(server, namespace = "debug")]
 pub trait DebugExecutionWitnessApi<Attributes> {
     /// Re-executes a payload built on top of the given parent block and returns the resulting
     /// execution witness.
