@@ -39,3 +39,6 @@ tracing.workspace = true
 [dev-dependencies]
 reth-optimism-chainspec.workspace = true
 mantle-reth-chainspec.workspace = true
+# The chainspecs pull in `OpPrimitives`, whose types must implement `Compact` once `reth-db`
+# enables `reth-primitives-traits/reth-codec`. Enabled here so the crate tests on its own.
+reth-optimism-primitives = { workspace = true, features = ["reth-codec"] }
