@@ -32,12 +32,8 @@ reth-rpc-server-types.workspace = true
 # alloy / op-alloy
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
-alloy-op-evm.workspace = true
 alloy-primitives.workspace = true
 alloy-rpc-types-eth.workspace = true
-op-revm.workspace = true
-revm.workspace = true
-revm-inspectors.workspace = true
 
 # rpc
 jsonrpsee = { workspace = true, features = ["server", "macros"] }
