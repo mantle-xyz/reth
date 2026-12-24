@@ -99,6 +99,7 @@ pub use rpc::{
 mod state;
 pub use state::{FlashblocksState, MAX_QUEUED_SLICES};
 
+mod slice_state;
 mod state_builder;
 pub use state_builder::{ExecutedPendingTransaction, PendingStateBuilder};
 
