@@ -204,12 +204,21 @@ where
             let entry = self.state_overrides.entry(address).or_default();
             let original = account.original_info.as_ref();
             if account.is_contract_changed() {
-                let code = info
-                    .code
-                    .clone()
-                    .or_else(|| pre.bytecode(&info.code_hash))
-                    .map(|code| code.original_bytes())
-                    .unwrap_or_default();
+                let code = if info.code_hash == KECCAK256_EMPTY {
+                    Bytes::new()
+                } else {
+                    // Refuse rather than serve a predeploy without its code.
+                    info.code
+                        .clone()
+                        .or_else(|| pre.bytecode(&info.code_hash))
+                        .map(|code| code.original_bytes())
+                        .ok_or_else(|| {
+                            ExecutionError::EvmEnv(format!(
+                                "pre-execution changes gave {address} code {} that the bundle does not hold",
+                                info.code_hash
+                            ))
+                        })?
+                };
                 entry.code = Some(code);
             }
             if original.map(|o| o.balance) != Some(info.balance) {
@@ -450,6 +459,13 @@ where
 
 /// Folds one account's post-transaction state into the pending overrides.
 fn write_account_override(overrides: &mut StateOverride, changes: &AccountChanges<'_>) {
+    // evm2 reports every account the transaction loaded. One it only read changes nothing:
+    // writing it would, for an account absent before and after, materialise an empty account in
+    // pending calls (an override with `state` always creates the account), which for example
+    // turns an EIP-7702 authority into an existing one and changes its refund.
+    if !changes.is_changed() {
+        return;
+    }
     let address = changes.address;
     let entry = overrides.entry(address).or_default();
     let Some(current) = changes.current else {
@@ -1206,6 +1222,9 @@ mod tests {
         );
     }
 
+    /// On Mantle, Jovian activates with Arsia, so a pre-Jovian block is a pre-Arsia one, which
+    /// op-evm2's executor refuses at pre-execution (`MantlePreArsiaBlock`): production never
+    /// reaches this path. The bare EVM still runs it under the OP spec, which is what this pins.
     #[test]
     fn flashblock_tx_has_no_blob_gas_used_when_jovian_inactive() {
         let mut db = funded_sender_db(Address::ZERO);
@@ -1587,5 +1606,57 @@ mod tests {
             ours.inner.logs.iter().map(|log| &log.inner).collect::<Vec<_>>(),
             theirs.inner.logs.iter().collect::<Vec<_>>()
         );
+    }
+
+    /// An account a transaction only reads, absent before and after, leaves no override entry.
+    #[test]
+    fn an_account_only_read_leaves_no_override() {
+        let absent = Address::repeat_byte(0xab);
+        let reader = Address::repeat_byte(0xc0);
+        let mut db = funded_sender_db(Address::ZERO);
+        // PUSH20 absent BALANCE POP STOP
+        let mut code = vec![0x73];
+        code.extend_from_slice(absent.as_slice());
+        code.extend([0x31, 0x50, 0x00]);
+        let code = Bytecode::new_raw(code.into());
+        db.insert_account_info(
+            &reader,
+            AccountInfo { code_hash: code.hash_slow(), code: Some(code), ..Default::default() },
+        );
+        let mut builder = builder_over(chain_spec(), &mut db, test_header(POST_ARSIA_TIMESTAMP));
+        let executed = builder
+            .execute_transaction(
+                0,
+                legacy_tx(0, TxKind::Call(reader), 100_000, U256::ZERO, Bytes::new()),
+            )
+            .expect("call");
+        let read = changes_of(&executed.state, absent);
+        assert!(read.current.is_none() && !read.is_changed(), "loaded, absent, unchanged");
+
+        let (_, _, overrides) = builder.finish();
+        assert!(!overrides.contains_key(&absent), "{:?}", overrides.get(&absent));
+        assert!(!overrides.contains_key(&reader), "called, not changed");
+        assert!(overrides.contains_key(&Address::ZERO), "the sender changed");
+    }
+
+    /// Pre-execution that changes an account's code to bytecode the bundle does not hold is
+    /// refused instead of written as empty code.
+    #[test]
+    fn pre_execution_code_missing_from_the_bundle_is_refused() {
+        use evm2::block::bundle_state::{AccountStatus, BundleAccount};
+
+        let address = Address::repeat_byte(0x5a);
+        let mut pre = BundleState::default();
+        // As `BlockState` stores it: no code in the account, only its hash.
+        let info =
+            AccountInfo { code_hash: B256::repeat_byte(0x11), code: None, ..Default::default() };
+        pre.state.insert(
+            address,
+            BundleAccount::new(None, Some(info), Default::default(), AccountStatus::InMemoryChange),
+        );
+        let mut db = InMemoryDB::default();
+        let mut builder = builder_over(chain_spec(), &mut db, test_header(POST_ARSIA_TIMESTAMP));
+        let err = builder.write_pre_execution_overrides(&pre).expect_err("missing bytecode");
+        assert!(err.to_string().contains("does not hold"), "{err}");
     }
 }
