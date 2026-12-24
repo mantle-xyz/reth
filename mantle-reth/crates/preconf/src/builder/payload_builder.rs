@@ -43,7 +43,7 @@ use reth_evm::{
     },
 };
 use reth_execution_types::{BlockExecutionOutput, BlockExecutionResult, ChangedAccount};
-use reth_optimism_evm::{ConfigurePostExecEvm, OpNextBlockEnvAttributes};
+use reth_optimism_evm::{ConfigurePostExecEvm, OpNextBlockEnvAttributes, PostExecMode};
 use reth_optimism_forks::OpHardforks;
 use reth_optimism_node::OpBuiltPayload;
 use reth_optimism_payload_builder::{
@@ -2036,7 +2036,8 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
     ///
     ///    On every path, a [`PreconfSource::Replay`] entry runs only while this build's parent is
     ///    on the canonical chain; otherwise the build abandons itself (`ReplayParentCheck`).
-    /// 5. **Stage 4** — SDM post-exec refund tx (only when `ctx.sdm_production_enabled()`).
+    /// 5. **Stage 4** — SDM post-exec refund tx (only when `post_exec_mode` is `Produce`; the mode
+    ///    is read once, at Stage 1, and shared with the block-size budget).
     /// 6. **Stage 5** — `builder.finish` → seal + wrap into `OpBuiltPayload`.
     ///
     /// Both preconf-tx and best-tx apply into the same in-flight state,
@@ -2112,7 +2113,15 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
         let state_provider_for_db = self.client.state_by_block_hash(parent_hash)?;
         let state_db = StateProviderDatabase::new(state_provider_for_db.into_evm_state_provider());
         // ── Stage 1: pre-execution changes ─────────────────────────────
-        let mut builder = ctx.block_builder(state_db)?;
+        // Snapshot the post-exec mode once for the whole build. The operator opt-in behind
+        // `sdm_production_enabled` can change at runtime (admin RPC); reading it again for the
+        // size budget or for the Stage 4 append could disagree with the mode the EVM was built
+        // in, leaving a block whose refunded state has no matching post-exec transaction (or
+        // the other way round). `Verify` (a derivation build re-executing the post-exec
+        // transaction the attributes carry) and `Disabled` both mean "do not produce".
+        let post_exec_mode = ctx.post_exec_mode()?;
+        let produce_post_exec = matches!(post_exec_mode, PostExecMode::Produce);
+        let mut builder = ctx.block_builder_with_mode(state_db, post_exec_mode)?;
         builder.apply_pre_execution_changes().map_err(|err| {
             warn!(
                 target: "mantle::preconf::payload_builder",
@@ -2177,7 +2186,7 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
                 ctx.chain_spec.is_mantle(),
                 ctx.chain_spec.is_osaka_active_at_timestamp(ctx.attributes().timestamp()),
                 ctx.parent().number().saturating_add(1),
-                ctx.sdm_production_enabled(),
+                produce_post_exec,
             ),
         )?;
 
@@ -2732,7 +2741,7 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
         // `take_post_exec_entries` collects entries from ALL prior applies
         // uniformly (sequencer / pool / preconf) — preconf-tx contributions
         // are automatically included, no special handling needed.
-        if ctx.sdm_production_enabled() {
+        if produce_post_exec {
             let block_number = builder.evm_env().block_env().number.saturating_to();
             let entries = builder.executor_mut().take_post_exec_entries();
             try_include_post_exec_tx::<OpTransactionSigned, _>(block_number, entries, |tx| {
