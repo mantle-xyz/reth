@@ -524,6 +524,7 @@ mod tests {
     use alloy_primitives::{Address, Bytes, Signature, TxKind, U256, address, bytes, uint};
     use alloy_rpc_types_engine::PayloadId;
     use evm2::{
+        block::BlockExecutor,
         bytecode::Bytecode,
         evm::{
             AccountInfo, DynDatabase, EmptyDB, InMemoryDB, StorageOverlay, StorageSlot, Tracked,
@@ -1286,6 +1287,305 @@ mod tests {
         assert_eq!(
             nonce_after_cached, 1,
             "cached replay must commit state so later fresh txs see the advanced nonce"
+        );
+    }
+
+    // ---- R5: the per-transaction route against op-evm2's block executor ----
+
+    fn builder_with_l1(
+        spec: Arc<OpChainSpec>,
+        db: &mut InMemoryDB,
+        header: Header,
+        l1_block_info: L1BlockInfo,
+    ) -> PendingStateBuilder<EvmFor<'_, OpEvmConfig>, Arc<OpChainSpec>> {
+        let evm_config = OpEvmConfig::optimism(Arc::clone(&spec));
+        let evm_env = evm_config.evm_env(&header).expect("failed to create evm env");
+        let evm = evm_config.evm_with_env(db, evm_env);
+        PendingStateBuilder::new(
+            spec,
+            evm,
+            BlockState::default(),
+            Block { header, body: BlockBody::<OpTxEnvelope>::default() },
+            None,
+            l1_block_info,
+            StateOverride::default(),
+        )
+    }
+
+    /// An oracle whose code sets the token ratio to `ratio`.
+    fn db_with_token_ratio_setter(ratio: u8, initial: u64, sender_nonce: u64) -> InMemoryDB {
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            &Address::ZERO,
+            AccountInfo {
+                balance: U256::from(1_000_000_000_000_000_000u128),
+                nonce: sender_nonce,
+                ..Default::default()
+            },
+        );
+        // PUSH1 ratio PUSH1 0 SSTORE STOP
+        let code = Bytecode::new_raw(Bytes::from(vec![0x60, ratio, 0x60, 0x00, 0x55, 0x00]));
+        db.insert_account_info(
+            &GAS_ORACLE_CONTRACT,
+            AccountInfo { code_hash: code.hash_slow(), code: Some(code), ..Default::default() },
+        );
+        db.insert_account_storage(&GAS_ORACLE_CONTRACT, &TOKEN_RATIO_SLOT, &U256::from(initial));
+        db
+    }
+
+    fn l1_attributes() -> L1BlockInfo {
+        L1BlockInfo {
+            l1_base_fee: U256::from(30_000_000_000u64),
+            l1_base_fee_scalar: U256::from(5_000u64),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn token_ratio_is_read_before_each_transaction() {
+        let (r1, r2) = (2u8, 4u8);
+        let transfer = || {
+            legacy_tx(
+                1,
+                TxKind::Call(Address::repeat_byte(0x0e)),
+                21_000,
+                U256::from(1),
+                Bytes::new(),
+            )
+        };
+        let header = test_header(POST_ARSIA_TIMESTAMP);
+
+        let mut db = db_with_token_ratio_setter(r2, r1.into(), 0);
+        let mut builder = builder_with_l1(chain_spec(), &mut db, header.clone(), l1_attributes());
+        let update = builder
+            .execute_transaction(
+                0,
+                legacy_tx(0, TxKind::Call(GAS_ORACLE_CONTRACT), 100_000, U256::ZERO, Bytes::new()),
+            )
+            .expect("oracle update");
+        let after = builder.execute_transaction(1, transfer()).expect("transfer");
+        // The update is charged at the old ratio, the next transaction at the new one.
+        assert_eq!(update.receipt.l1_block_info.token_ratio, Some(r1.into()));
+        assert_eq!(after.receipt.l1_block_info.token_ratio, Some(r2.into()));
+
+        // The same transfer while the ratio is still r1 pays a smaller L1 fee.
+        let mut db = db_with_token_ratio_setter(r2, r1.into(), 1);
+        let mut builder = builder_with_l1(chain_spec(), &mut db, header, l1_attributes());
+        let at_r1 = builder.execute_transaction(0, transfer()).expect("transfer at r1");
+        assert_eq!(at_r1.receipt.l1_block_info.token_ratio, Some(r1.into()));
+        let fee = |receipt: &OpTransactionReceipt| receipt.l1_block_info.l1_fee.expect("l1 fee");
+        assert!(fee(&at_r1.receipt) > 0);
+        assert!(fee(&after.receipt) > fee(&at_r1.receipt), "the L1 fee follows the new ratio");
+    }
+
+    #[test]
+    fn da_footprint_matches_the_executor() {
+        let header = test_header(POST_ARSIA_TIMESTAMP);
+        let seeded = || {
+            let mut db = funded_sender_db(Address::ZERO);
+            seed_da_footprint_scalar(&mut db, 100);
+            db
+        };
+
+        let mut db = seeded();
+        let mut builder = builder_over(chain_spec(), &mut db, header.clone());
+        let receipt =
+            builder.execute_transaction(0, create_legacy_tx()).expect("execution").receipt;
+
+        let mut db = seeded();
+        let mut executor = crate::test_utils::executor(&mut db, header);
+        executor.apply_pre_execution_changes().expect("pre-execution");
+        let outcome =
+            executor.execute_transaction_without_commit(&create_legacy_tx()).expect("execution");
+
+        assert!(outcome.da_footprint() > 0);
+        assert_eq!(receipt.inner.blob_gas_used, Some(outcome.da_footprint()));
+    }
+
+    /// Mantle Hoodi chain spec contracts, at their EIP-2935 / EIP-4788 addresses.
+    fn db_with_system_contracts() -> InMemoryDB {
+        let mut db = make_db_with_beacon_roots_contract();
+        let code = Bytecode::new_raw(HISTORY_STORAGE_CODE.clone());
+        db.insert_account_info(
+            &HISTORY_STORAGE_ADDRESS,
+            AccountInfo {
+                code_hash: code.hash_slow(),
+                code: Some(code),
+                nonce: 1,
+                ..Default::default()
+            },
+        );
+        db
+    }
+
+    fn executor_pre_execution(
+        spec: Arc<OpChainSpec>,
+        db: InMemoryDB,
+        header: &Header,
+        ctx: OpBlockExecutionCtx,
+    ) -> BundleState {
+        let mut db = db;
+        let mut executor = crate::test_utils::executor_on(spec, &mut db, header.clone(), ctx);
+        executor.apply_pre_execution_changes().expect("pre-execution");
+        executor.block_state().clone().into_bundle()
+    }
+
+    fn block_ctx(parent_hash: B256, root: B256) -> OpBlockExecutionCtx {
+        OpBlockExecutionCtx {
+            parent_hash,
+            no_user_tx_activation_block: false,
+            parent_beacon_block_root: Some(root),
+            extra_data: Default::default(),
+            post_exec_mode: PostExecMode::Disabled,
+        }
+    }
+
+    #[test]
+    fn pre_execution_matches_the_executor_on_an_ordinary_block() {
+        let mut header = test_header(POST_ARSIA_TIMESTAMP);
+        header.number = 10_000;
+        let (parent_hash, root) = (B256::repeat_byte(0xcd), B256::repeat_byte(0xab));
+
+        let mut slice = SliceState::new(db_with_system_contracts());
+        let pre = pre_execution(&mut slice, chain_spec(), &header, parent_hash, Some(root))
+            .expect("pre-execution");
+        let reference = executor_pre_execution(
+            chain_spec(),
+            db_with_system_contracts(),
+            &header,
+            block_ctx(parent_hash, root),
+        );
+        assert_eq!(
+            crate::test_utils::normalized(pre.clone()),
+            crate::test_utils::normalized(reference)
+        );
+
+        let mut builder = builder_over(chain_spec(), &mut slice.db, header.clone());
+        builder.write_pre_execution_overrides(&pre).expect("pre-execution overrides");
+        let (_, _, overrides) = builder.finish();
+        assert_eq!(
+            overrides.keys().copied().collect::<std::collections::BTreeSet<_>>(),
+            [HISTORY_STORAGE_ADDRESS, BEACON_ROOTS_ADDRESS].into_iter().collect(),
+            "only the two system contracts"
+        );
+        for entry in overrides.values() {
+            assert_eq!(
+                (entry.balance, entry.nonce, &entry.code, &entry.state),
+                (None, None, &None, &None)
+            );
+        }
+        let history = overrides[&HISTORY_STORAGE_ADDRESS].state_diff.clone().unwrap();
+        let history_slot = B256::from(U256::from(9_999 % HISTORY_SERVE_WINDOW as u64));
+        assert_eq!(history, [(history_slot, parent_hash)].into_iter().collect());
+        let beacon = overrides[&BEACON_ROOTS_ADDRESS].state_diff.clone().unwrap();
+        let ts = header.timestamp % BEACON_ROOTS_HISTORY_BUFFER_LENGTH;
+        assert_eq!(
+            beacon,
+            [
+                (B256::from(U256::from(ts)), B256::from(U256::from(header.timestamp))),
+                (B256::from(U256::from(ts + BEACON_ROOTS_HISTORY_BUFFER_LENGTH)), root),
+            ]
+            .into_iter()
+            .collect(),
+            "the EIP-4788 slot holds the base slice's parent beacon block root"
+        );
+        // Mantle never deploys OP Canyon's create2 deployer.
+        let create2_deployer = address!("0x13b0D85CcB8bf860b6b79AF3029fCA081AE9beF2");
+        assert!(pre.account(&create2_deployer).is_none());
+    }
+
+    #[test]
+    fn the_hoodi_activation_block_writes_both_predeploys() {
+        let spec = Arc::clone(&mantle_reth_chainspec::MANTLE_HOODI);
+        let activation = alloy_op_hardforks::MANTLE_HOODI_BVM_UPGRADE_TIMESTAMP
+            .expect("Mantle Hoodi schedules HoodiBvmUpgrade");
+        assert_eq!(activation, 1_794_380_400);
+        let mut header = test_header(activation);
+        header.number = 1_000;
+        let (parent_hash, root) = (B256::repeat_byte(0x01), B256::repeat_byte(0x02));
+
+        let mut slice = SliceState::new(InMemoryDB::default());
+        let pre = pre_execution(&mut slice, Arc::clone(&spec), &header, parent_hash, Some(root))
+            .expect("pre-execution on Hoodi's activation block");
+        let reference = executor_pre_execution(
+            Arc::clone(&spec),
+            InMemoryDB::default(),
+            &header,
+            block_ctx(parent_hash, root),
+        );
+        assert_eq!(
+            crate::test_utils::normalized(pre.clone()),
+            crate::test_utils::normalized(reference.clone())
+        );
+
+        let changed: Vec<(Address, Bytes)> = reference
+            .state
+            .iter()
+            .filter(|(_, account)| account.is_contract_changed())
+            .map(|(address, account)| {
+                let info = account.info.as_ref().expect("a predeploy");
+                let code =
+                    info.code.clone().or_else(|| reference.bytecode(&info.code_hash)).unwrap();
+                (*address, code.original_bytes())
+            })
+            .collect();
+        assert_eq!(changed.len(), 2, "BVM_ETH and LegacyERC20MNT");
+        assert!(changed.iter().any(|(address, _)| *address == op_evm2::constants::BVM_ETH));
+
+        let mut builder = builder_over(Arc::clone(&spec), &mut slice.db, header);
+        builder.write_pre_execution_overrides(&pre).expect("pre-execution overrides");
+        let (_, _, overrides) = builder.finish();
+        let pending = crate::test_utils::pending_with(pre);
+        for (address, code) in changed {
+            assert!(!code.is_empty());
+            assert_eq!(pending.get_code(address), Some(code.clone()), "pending eth_getCode");
+            assert_eq!(overrides[&address].code, Some(code), "pending eth_call");
+        }
+    }
+
+    #[test]
+    fn deposit_receipt_matches_the_executor() {
+        let sender = address!("0x1234567890123456789012345678901234567890");
+        let header = test_header(POST_ARSIA_TIMESTAMP);
+        let with_nonce = || {
+            let mut db = InMemoryDB::default();
+            db.insert_account_info(
+                &sender,
+                AccountInfo { balance: U256::from(10u64.pow(18)), nonce: 5, ..Default::default() },
+            );
+            db
+        };
+
+        let mut db = with_nonce();
+        let mut builder = builder_over(chain_spec(), &mut db, header.clone());
+        let receipt = builder
+            .execute_transaction(0, create_deposit_tx(sender))
+            .expect("deposit")
+            .receipt
+            .inner
+            .inner
+            .receipt
+            .clone();
+
+        let mut db = with_nonce();
+        let mut executor = crate::test_utils::executor(&mut db, header);
+        executor.apply_pre_execution_changes().expect("pre-execution");
+        let outcome = executor
+            .execute_transaction_without_commit(&create_deposit_tx(sender))
+            .expect("deposit");
+        executor.commit_transaction(outcome).expect("commit");
+        let reference = executor.receipts().last().expect("a receipt").clone();
+
+        let (OpReceipt::Deposit(ours), OpReceipt::Deposit(theirs)) = (&receipt, &reference) else {
+            panic!("deposit receipts expected: {receipt:?} / {reference:?}");
+        };
+        assert_eq!(ours.deposit_nonce, Some(5));
+        assert_eq!(ours.deposit_nonce, theirs.deposit_nonce);
+        assert_eq!(ours.deposit_receipt_version, theirs.deposit_receipt_version);
+        assert_eq!(ours.inner.status, theirs.inner.status);
+        assert_eq!(
+            ours.inner.logs.iter().map(|log| &log.inner).collect::<Vec<_>>(),
+            theirs.inner.logs.iter().collect::<Vec<_>>()
         );
     }
 }

@@ -101,6 +101,8 @@ pub use state::{FlashblocksState, MAX_QUEUED_SLICES};
 
 mod slice_state;
 mod state_builder;
+#[cfg(test)]
+mod test_utils;
 pub use state_builder::{ExecutedPendingTransaction, PendingStateBuilder};
 
 mod subscription;

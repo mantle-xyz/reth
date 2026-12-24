@@ -1680,4 +1680,100 @@ mod tests {
         assert_eq!(runs.load(Ordering::SeqCst), 2);
         assert_eq!(restarts.load(Ordering::SeqCst), 1);
     }
+
+    /// `eth_getBalance` on `pending` answers from what `execute_into_builder` records: the
+    /// post-transaction balance of every account the transaction loaded, the fee recipients
+    /// included. A read-only account may be recorded or not; if it is, with its real balance.
+    #[test]
+    fn every_changed_account_s_balance_is_recorded() {
+        use alloy_consensus::{SignableTransaction, TxEip1559};
+        use alloy_primitives::{Sealed, Signature, TxKind};
+        use evm2::{
+            block::BlockState,
+            bytecode::Bytecode,
+            evm::{AccountInfo, DynDatabase},
+        };
+        use op_evm2::L1BlockInfo;
+
+        use crate::test_utils::{SENDER, base_db, chain_spec, flashblock, header};
+
+        let beneficiary = Address::repeat_byte(0xbe);
+        let base_fee_vault =
+            alloy_primitives::address!("0x4200000000000000000000000000000000000019");
+        let reader = Address::repeat_byte(0xc0);
+        let watched = Address::repeat_byte(0x77);
+        let mut db = base_db();
+        // PUSH20 watched BALANCE POP STOP
+        let mut code = vec![0x73];
+        code.extend_from_slice(watched.as_slice());
+        code.extend([0x31, 0x50, 0x00]);
+        db.insert_account_info(
+            &reader,
+            AccountInfo::default().with_code(Bytecode::new_raw(code.into())),
+        );
+        db.insert_account_info(&watched, AccountInfo::default().with_balance(U256::from(777)));
+        let sender_before = db.account_info(&SENDER).unwrap().balance;
+
+        let mut header = header();
+        header.beneficiary = beneficiary;
+        let envelope = OpTxEnvelope::Eip1559(
+            TxEip1559 {
+                chain_id: 5000,
+                nonce: 0,
+                gas_limit: 100_000,
+                max_fee_per_gas: 10_000_000,
+                max_priority_fee_per_gas: 1_000_000,
+                to: TxKind::Call(reader),
+                value: U256::from(5),
+                ..Default::default()
+            }
+            .into_signed(Signature::test_signature()),
+        );
+        let tx_hash = envelope.tx_hash();
+
+        let evm_config = OpEvmConfig::optimism(chain_spec());
+        let evm_env = evm_config.evm_env(&header).expect("evm env");
+        let mut builder = PendingStateBuilder::new(
+            chain_spec(),
+            evm_config.evm_with_env(&mut db, evm_env),
+            BlockState::default(),
+            Block { header: header.clone(), body: BlockBody::<OpTxEnvelope>::default() },
+            None,
+            L1BlockInfo::default(),
+            StateOverride::default(),
+        );
+        let mut pending = PendingBlocksBuilder::new();
+        pending.with_header(Sealed::new_unchecked(header.clone(), B256::ZERO));
+        pending.with_flashblocks([flashblock(&header)]);
+        StateProcessor::<()>::execute_into_builder(
+            &mut builder,
+            &mut pending,
+            0,
+            tx_hash,
+            envelope,
+            SENDER,
+        )
+        .expect("execution");
+        let (cache, _, _) = builder.finish();
+        db.cache.merge(cache);
+        let pending = pending.build().expect("a preview");
+
+        let balance_after = |db: &mut evm2::evm::InMemoryDB, address: Address| {
+            db.get_account(&address).unwrap().map_or(U256::ZERO, |info| info.balance)
+        };
+        for address in [SENDER, reader, beneficiary, base_fee_vault] {
+            assert_eq!(
+                pending.get_balance(address),
+                Some(balance_after(&mut db, address)),
+                "{address}"
+            );
+        }
+        assert!(pending.get_balance(SENDER).unwrap() < sender_before);
+        assert_eq!(pending.get_balance(reader), Some(U256::from(5)));
+        assert!(pending.get_balance(beneficiary).unwrap() > U256::ZERO, "the tip");
+        assert!(pending.get_balance(base_fee_vault).unwrap() > U256::ZERO, "the base fee");
+        if let Some(balance) = pending.get_balance(watched) {
+            assert_eq!(balance, U256::from(777));
+        }
+    }
 }
