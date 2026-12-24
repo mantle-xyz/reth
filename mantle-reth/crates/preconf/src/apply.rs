@@ -393,7 +393,13 @@ impl GethHaltReason for InstrStop {
 mod tests {
     use super::*;
     use alloy_primitives::{B256, Bytes, Log, LogData, address, b256, hex};
-    use evm2::{AnyError, DatabaseError, block::InternalBlockExecutionError};
+    use evm2::{
+        AnyError, DatabaseError,
+        block::{
+            InternalBlockExecutionError, ethereum::execution::map_transaction_error,
+            map_database_error,
+        },
+    };
     use std::any::Any;
 
     /// The result of a transaction that ended with `stop`.
@@ -770,11 +776,276 @@ mod tests {
             InstrStop::PrecompileError,
             InstrStop::OutOfFunds,
             InstrStop::CallTooDeep,
+            // The third frame failure that keeps its gas. `is_frame_revert` counts all three
+            // as reverts; the transaction result does not, and neither does op-geth.
+            InstrStop::NonceOverflow,
         ] {
             let o = exec_outcome(&result(stop, Bytes::from_static(b"output")));
             assert!(!o.status, "halt ⇒ status false");
             assert_eq!(o.reason, stop.geth_halt_reason());
             assert!(o.revert_data.is_empty(), "halt has no revert data");
+        }
+    }
+
+    /// The production result type, the one `apply_preconf_tx` hands to `exec_outcome`, is
+    /// `TxResultExt<op_evm2::OpTxResultExt>`. Building one here keeps `exec_outcome` generic
+    /// over it: a rename or a new bound on the OP extension fails this test at compile time
+    /// rather than on a devnet.
+    #[test]
+    fn exec_outcome_reads_an_op_evm2_result() {
+        let halted: TxResultExt<op_evm2::OpTxResultExt> = TxResultExt {
+            status: false,
+            stop: InstrStop::OutOfGas,
+            output: Bytes::from_static(b"ignored"),
+            ..Default::default()
+        };
+        assert_eq!(
+            exec_outcome(&halted),
+            ExecOutcome {
+                status: false,
+                reason: "out of gas".to_string(),
+                revert_data: Bytes::new()
+            }
+        );
+        let succeeded: TxResultExt<op_evm2::OpTxResultExt> =
+            TxResultExt { status: true, stop: InstrStop::Stop, ..Default::default() };
+        assert!(exec_outcome(&succeeded).status);
+    }
+
+    /// Every stop reason has the text the preconf `reason` field carried before evm2: op-geth's
+    /// `vm.Err*` message where it has one, otherwise the variant's name. This table is the one
+    /// source of the expected texts. `PrecompileError` is one text for every precompile
+    /// failure; the old EVM also had a variant with context, rendered by its `Debug` form.
+    #[test]
+    fn every_halt_maps_to_the_rc2_text() {
+        for (stop, reason) in [
+            (InstrStop::OutOfGas, "out of gas"),
+            (InstrStop::PrecompileOOG, "out of gas"),
+            (InstrStop::MemoryOOG, "out of gas: out of memory"),
+            (InstrStop::MemoryLimitOOG, "out of gas: reach memory limit"),
+            (InstrStop::InvalidOperandOOG, "out of gas: invalid operand"),
+            (InstrStop::ReentrancySentryOOG, "out of gas: not enough gas for reentrancy sentry"),
+            (InstrStop::OpcodeNotFound, "invalid opcode"),
+            (InstrStop::InvalidFEOpcode, "invalid opcode: INVALID"),
+            (InstrStop::InvalidJump, "invalid jump destination"),
+            (InstrStop::StackOverflow, "Out of stack"),
+            (InstrStop::PrecompileError, "precompiled failed"),
+            (InstrStop::OutOfFunds, "insufficient balance for transfer"),
+            // No op-geth text: rendered by name, as before.
+            (InstrStop::StackUnderflow, "StackUnderflow"),
+            (InstrStop::NotActivated, "NotActivated"),
+            (InstrStop::OutOfOffset, "OutOfOffset"),
+            (InstrStop::CreateCollision, "CreateCollision"),
+            (InstrStop::NonceOverflow, "NonceOverflow"),
+            (InstrStop::CreateContractSizeLimit, "CreateContractSizeLimit"),
+            (InstrStop::CreateContractStartingWithEF, "CreateContractStartingWithEF"),
+            (InstrStop::CreateInitCodeSizeLimit, "CreateInitCodeSizeLimit"),
+            (InstrStop::StateChangeDuringStaticCall, "StateChangeDuringStaticCall"),
+            (InstrStop::CallNotAllowedInsideStatic, "CallNotAllowedInsideStatic"),
+            (InstrStop::CallTooDeep, "CallTooDeep"),
+            // evm2 only; the old EVM had no counterpart.
+            (InstrStop::InvalidImmediateEncoding, "InvalidImmediateEncoding"),
+            (InstrStop::FatalExternalError, "FatalExternalError"),
+        ] {
+            assert_eq!(stop.geth_halt_reason(), reason, "{stop:?}");
+        }
+    }
+
+    /// A successful transaction has no reason and no revert data, whichever way it stopped and
+    /// whatever it returned.
+    #[test]
+    fn a_success_never_carries_a_reason() {
+        for stop in [InstrStop::Stop, InstrStop::Return, InstrStop::SelfDestruct] {
+            let o = exec_outcome(&TxResultExt::<()> {
+                status: true,
+                stop,
+                output: Bytes::from_static(b"returned"),
+                ..Default::default()
+            });
+            assert!(o.status, "{stop:?}");
+            assert_eq!(o.reason, "", "{stop:?}");
+            assert!(o.revert_data.is_empty(), "{stop:?}");
+        }
+    }
+
+    /// How a refusal of the EVM is expected to end up.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Expected {
+        /// Ends this commitment with the named admission error.
+        InsufficientFunds,
+        /// Same, for a fee cap under the base fee.
+        BaseFeeTooLow,
+        /// Ends this commitment with the EVM's own message.
+        Other,
+        /// Aborts the build.
+        Fatal,
+    }
+
+    /// The expected outcome for every `HandlerError`. Exhaustive on purpose: `HandlerError` is
+    /// not `#[non_exhaustive]`, so an evm2 upgrade that adds a variant stops compiling here
+    /// until someone decides how preconf treats it.
+    fn expected(error: &HandlerError) -> Expected {
+        match error {
+            HandlerError::InsufficientFunds { .. } => Expected::InsufficientFunds,
+            HandlerError::FeeCapLessThanBaseFee { .. } => Expected::BaseFeeTooLow,
+            HandlerError::External(_) |
+            HandlerError::UnsupportedTransactionType(_) |
+            HandlerError::InvalidNonce { .. } |
+            HandlerError::InvalidChainId { .. } |
+            HandlerError::MissingChainId |
+            HandlerError::IntrinsicGasTooLow { .. } |
+            HandlerError::GasLimitBelowFloor { .. } |
+            HandlerError::IntrinsicGasGreaterThanCap { .. } |
+            HandlerError::RejectCallerWithCode |
+            HandlerError::NonceOverflow |
+            HandlerError::GasLimitMoreThanBlock { .. } |
+            HandlerError::TxGasLimitGreaterThanCap { .. } |
+            HandlerError::CreateInitCodeSizeLimit { .. } |
+            HandlerError::EmptyAuthorizationList |
+            HandlerError::BlobFeeCapLessThanBlobBaseFee { .. } |
+            HandlerError::EmptyBlobs |
+            HandlerError::TooManyBlobs { .. } |
+            HandlerError::BlobVersionNotSupported |
+            HandlerError::PriorityFeeGreaterThanMaxFee => Expected::Other,
+            HandlerError::Database(_) |
+            HandlerError::Fatal(_) |
+            HandlerError::WrongTransactionType { .. } => Expected::Fatal,
+        }
+    }
+
+    /// What `interpret_apply_result` made of a failed execution.
+    fn outcome_of(error: BlockExecutionError) -> Expected {
+        match interpret_apply_result(Err(error), None) {
+            Err(ApplyError::Rejected(BuilderRejected::InsufficientFunds { .. })) => {
+                Expected::InsufficientFunds
+            }
+            Err(ApplyError::Rejected(BuilderRejected::BaseFeeTooLow { .. })) => {
+                Expected::BaseFeeTooLow
+            }
+            Err(ApplyError::Rejected(BuilderRejected::Other(_))) => Expected::Other,
+            Err(ApplyError::Fatal(_)) => Expected::Fatal,
+            Ok(_) => panic!("a failed execution was taken as a success"),
+        }
+    }
+
+    /// Each EVM error that the block executor reports as an invalid transaction ends just that
+    /// commitment, and only the two the admission API names get their own name. The errors go
+    /// through `map_transaction_error`, the wrapping the op-evm2 block executor applies.
+    #[test]
+    fn every_transaction_validation_error_is_rejected() {
+        let u = U256::from;
+        for error in [
+            HandlerError::InvalidNonce { expected: 2, got: 1 },
+            HandlerError::InvalidChainId { expected: 5000, got: 1 },
+            HandlerError::MissingChainId,
+            HandlerError::IntrinsicGasTooLow { required: 21_000, got: 1 },
+            HandlerError::GasLimitBelowFloor { required: 21_000, got: 1 },
+            HandlerError::IntrinsicGasGreaterThanCap { required: 2, cap: 1 },
+            HandlerError::InsufficientFunds { fee: u(2), balance: u(1) },
+            HandlerError::RejectCallerWithCode,
+            HandlerError::NonceOverflow,
+            HandlerError::GasLimitMoreThanBlock { gas_limit: 2, block_gas_limit: u(1) },
+            HandlerError::TxGasLimitGreaterThanCap { gas_limit: 2, cap: 1 },
+            HandlerError::CreateInitCodeSizeLimit { limit: 1, got: 2 },
+            HandlerError::FeeCapLessThanBaseFee { max_fee_per_gas: u(1), base_fee: u(2) },
+            HandlerError::EmptyAuthorizationList,
+            HandlerError::BlobFeeCapLessThanBlobBaseFee {
+                max_fee_per_blob_gas: u(1),
+                blob_base_fee: u(2),
+            },
+            HandlerError::EmptyBlobs,
+            HandlerError::TooManyBlobs { have: 7, max: 6 },
+            HandlerError::BlobVersionNotSupported,
+            HandlerError::PriorityFeeGreaterThanMaxFee,
+            HandlerError::UnsupportedTransactionType(0x03),
+            HandlerError::external(op_evm2::PaymentOverflow),
+        ] {
+            let mapped = map_transaction_error(error.clone(), B256::ZERO);
+            assert!(
+                matches!(
+                    mapped,
+                    BlockExecutionError::Validation(BlockValidationError::InvalidTx { .. })
+                ),
+                "{error:?} is an invalid transaction"
+            );
+            let want = expected(&error);
+            assert_ne!(want, Expected::Fatal, "{error:?}");
+            assert_eq!(outcome_of(mapped), want, "{error:?}");
+        }
+    }
+
+    /// The EVM errors that say nothing about the transaction abort the build. A database error
+    /// that is not marked fatal is a `Validation` error, but not an `InvalidTx`, and is fatal
+    /// all the same.
+    #[test]
+    fn non_validation_evm_errors_are_fatal() {
+        let database =
+            |fatal| HandlerError::Database(DatabaseError::new(AnyError::from("db"), fatal));
+        for error in [
+            HandlerError::Fatal(AnyError::from("precompile failed")),
+            database(true),
+            database(false),
+            HandlerError::WrongTransactionType { expected: 0x02 },
+        ] {
+            assert_eq!(expected(&error), Expected::Fatal, "{error:?}");
+            let mapped = map_transaction_error(error.clone(), B256::ZERO);
+            assert!(
+                !matches!(
+                    mapped,
+                    BlockExecutionError::Validation(BlockValidationError::InvalidTx { .. })
+                ),
+                "{error:?}"
+            );
+            assert_eq!(outcome_of(mapped), Expected::Fatal, "{error:?}");
+        }
+    }
+
+    /// The block executor's own errors abort the build too. The non-fatal database read is
+    /// the one most easily mistaken for a refusal: it is a `Validation` error, just not an
+    /// `InvalidTx`.
+    #[test]
+    fn block_executor_errors_are_fatal() {
+        use op_evm2::{
+            block::{MantlePreArsiaBlock, OpBlockExecutionError},
+            post_exec::RevertToCheckpointError,
+        };
+        let database = |fatal| DatabaseError::new(AnyError::from("db"), fatal);
+        let errors: Vec<BlockExecutionError> = vec![
+            BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
+                transaction_gas_limit: 2,
+                block_available_gas: 1,
+            }
+            .into(),
+            BlockValidationError::TransactionBlobGasMoreThanAvailableBlockBlobGas {
+                transaction_blob_gas: 2,
+                block_available_blob_gas: 1,
+            }
+            .into(),
+            BlockValidationError::BlockGasExceeded.into(),
+            OpBlockExecutionError::TransactionDaFootprintAboveGasLimit {
+                transaction_da_footprint: 2,
+                available_block_da_footprint: 1,
+            }
+            .into(),
+            OpBlockExecutionError::UnexpectedNonDepositTxInForkActivationBlock.into(),
+            OpBlockExecutionError::InvalidPostExecPayload("bad".into()).into(),
+            OpBlockExecutionError::PostExecSettlementUnderflow {
+                address: Address::ZERO,
+                delta: U256::from(1),
+            }
+            .into(),
+            MantlePreArsiaBlock::new(0).into(),
+            BlockExecutionError::other(RevertToCheckpointError::new("checkpoint")),
+            map_database_error(database(true)),
+            map_database_error(database(false)),
+        ];
+        assert!(matches!(
+            errors.last(),
+            Some(BlockExecutionError::Validation(BlockValidationError::Other(_)))
+        ));
+        for error in errors {
+            let shown = error.to_string();
+            assert_eq!(outcome_of(error), Expected::Fatal, "{shown}");
         }
     }
 

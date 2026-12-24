@@ -518,4 +518,270 @@ mod tests {
         info.cumulative_gas_used += 21_000;
         assert_eq!(info.inner.cumulative_gas_used, 42_000, "and writes land on the one tally");
     }
+
+    /// The block's RLP packing target is a strict bound: a transaction that
+    /// leaves the estimate just under it is admitted, one byte more is a full
+    /// block. Searched rather than computed by hand, because the list
+    /// prefixes widen as lengths cross encoding thresholds.
+    #[test]
+    fn the_last_transaction_that_fits_the_packing_target_is_admitted_and_one_byte_more_is_not() {
+        use mantle_reth_block_size::{BLOCK_SIZE_PACKING_TARGET, RawSizeAdmission};
+
+        let mut info = Info::with_block_size(BlockSizeBudget::new(true, true, 42, false));
+        info.block_size.record_transaction(200, false);
+        let hash = B256::repeat_byte(1);
+        let fits = |info: &mut Info, length| {
+            info.pool_rlp_admission(hash, length, false) == RawSizeAdmission::Fits
+        };
+
+        // The largest length that still fits: `low` fits, `high` does not.
+        let (mut low, mut high) = (1, BLOCK_SIZE_PACKING_TARGET);
+        assert!(fits(&mut info, low));
+        assert!(!fits(&mut info, high));
+        while high - low > 1 {
+            let mid = low + (high - low) / 2;
+            if fits(&mut info, mid) {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        assert_eq!(high, low + 1);
+        assert_eq!(info.pool_rlp_admission(hash, low + 1, false), RawSizeAdmission::BlockFull);
+
+        info.block_size.record_transaction(low, false);
+        assert!(info.block_size.estimated_block_rlp_length() < BLOCK_SIZE_PACKING_TARGET);
+    }
+
+    /// The protocol cap (EIP-7934) on the sealed block is not a packing
+    /// target: a block may reach it exactly, and only a byte more is an error.
+    /// The packing target sits a reserve below it so that the transactions the
+    /// build must include whatever happens (deposits, the post-execution
+    /// transaction) still fit.
+    #[test]
+    fn the_sealed_block_may_reach_the_protocol_cap_exactly() {
+        use mantle_reth_block_size::{BLOCK_SIZE_PACKING_TARGET, BLOCK_SIZE_RESERVE};
+
+        let max_rlp_block_size = BLOCK_SIZE_PACKING_TARGET + BLOCK_SIZE_RESERVE;
+        let info = Info::with_block_size(BlockSizeBudget::new(true, true, 42, false));
+        assert!(info.block_size.validate_final_rlp_length(max_rlp_block_size).is_ok());
+        let error = info.block_size.validate_final_rlp_length(max_rlp_block_size + 1).unwrap_err();
+        assert_eq!(error.rlp_length, max_rlp_block_size + 1);
+    }
+
+    /// One op-evm2 block executor carries a preconf block across its slices.
+    /// evm2 has no way to persist the block mid-way: a snapshot of the block
+    /// state is a clone, and the execution output is produced once, by
+    /// `finish`. These tests pin that, and that slices must not be stitched
+    /// together by extending one bundle per slice.
+    mod slice_state_invariants {
+        use alloy_consensus::{Header, SignableTransaction, TxEip1559};
+        use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256};
+        use evm2::{
+            block::{BlockExecutor as _, BundleSource, BundleState},
+            evm::{AccountInfo, CacheDB, DynDatabase, InMemoryDB},
+        };
+        use mantle_reth_chainspec::MANTLE_MAINNET;
+        use op_alloy_consensus::OpTxEnvelope;
+        use op_evm2::{
+            OpBlockExecutionCtx, OpBlockExecutor, OpEvmEnv, PostExecMode,
+            constants::L1_BLOCK_CONTRACT, op_precompiles,
+        };
+
+        const SENDER: Address = Address::repeat_byte(0x10);
+        const RECEIVER: Address = Address::repeat_byte(0x20);
+        /// Writes its calldata into slot 0. Slot 0 starts at 1, slot 1 at 7.
+        const STORE: Address = Address::repeat_byte(0x30);
+        /// `PUSH0 CALLDATALOAD PUSH0 SSTORE STOP`
+        const STORE_CODE: Bytes = alloy_primitives::bytes!("5f355f5500");
+        const BASE_FEE: u64 = 1_000_000;
+        /// Mantle mainnet, after Arsia.
+        const TIMESTAMP: u64 = 1_779_097_608;
+
+        fn parent_state() -> InMemoryDB {
+            let mut db = InMemoryDB::default();
+            let mut l1_block = AccountInfo::empty();
+            l1_block.nonce = 1;
+            db.insert_account_info(&L1_BLOCK_CONTRACT, l1_block);
+            let mut sender = AccountInfo::empty();
+            sender.balance = U256::from(10u128.pow(21));
+            db.insert_account_info(&SENDER, sender);
+            let mut store = AccountInfo::empty();
+            store.nonce = 1;
+            store.code_hash = alloy_primitives::keccak256(&STORE_CODE);
+            store.code = Some(evm2::bytecode::Bytecode::new_legacy(STORE_CODE));
+            db.insert_account_info(&STORE, store);
+            db.insert_account_storage(&STORE, &U256::ZERO, &U256::from(1));
+            db.insert_account_storage(&STORE, &U256::from(1), &U256::from(7));
+            db
+        }
+
+        fn tx(nonce: u64, to: Address, value: u64, slot_0: Option<u64>) -> Recovered {
+            let input = slot_0.map_or_else(Bytes::new, |value| {
+                Bytes::from(B256::from(U256::from(value)).to_vec())
+            });
+            let tx = TxEip1559 {
+                chain_id: MANTLE_MAINNET.chain.id(),
+                nonce,
+                gas_limit: 100_000,
+                max_fee_per_gas: 2 * u128::from(BASE_FEE),
+                to: TxKind::Call(to),
+                value: U256::from(value),
+                input,
+                ..Default::default()
+            };
+            let signed = tx.into_signed(Signature::test_signature());
+            alloy_consensus::transaction::Recovered::new_unchecked(
+                OpTxEnvelope::Eip1559(signed),
+                SENDER,
+            )
+        }
+
+        type Recovered = alloy_consensus::transaction::Recovered<OpTxEnvelope>;
+
+        /// Three slices of one block. The sender's balance and nonce move in
+        /// every slice, and `STORE`'s slot 0 goes 1 → 2 → 3 → 4.
+        fn slices() -> Vec<Vec<Recovered>> {
+            vec![
+                vec![tx(0, STORE, 0, Some(2)), tx(1, RECEIVER, 10, None)],
+                vec![tx(2, STORE, 0, Some(3)), tx(3, RECEIVER, 20, None)],
+                vec![tx(4, STORE, 0, Some(4))],
+            ]
+        }
+
+        fn executor<'a>(db: impl DynDatabase + 'a) -> OpBlockExecutor<'a> {
+            let header = Header {
+                number: 95_483_648,
+                timestamp: TIMESTAMP,
+                gas_limit: 30_000_000,
+                base_fee_per_gas: Some(BASE_FEE),
+                ..Default::default()
+            };
+            let chain = MANTLE_MAINNET.clone();
+            let env = OpEvmEnv::for_block(header, chain.clone(), chain.chain.id());
+            let ctx = OpBlockExecutionCtx {
+                parent_hash: B256::repeat_byte(0xaa),
+                no_user_tx_activation_block: false,
+                parent_beacon_block_root: Some(B256::repeat_byte(0xbb)),
+                extra_data: Bytes::new(),
+                post_exec_mode: PostExecMode::Disabled,
+            };
+            OpBlockExecutor::new(env.into_evm(db, op_precompiles), ctx, chain)
+        }
+
+        /// The reference: one executor, every transaction, nothing read in
+        /// between.
+        fn in_one_go() -> BundleState {
+            let mut executor = executor(CacheDB::new(parent_state()));
+            executor.apply_pre_execution_changes().expect("pre-execution changes apply");
+            for tx in slices().iter().flatten() {
+                executor.execute_transaction(tx).expect("executes");
+            }
+            executor.finish().expect("finishes").state
+        }
+
+        /// The accounts a bundle's single revert block restores, in address
+        /// order: the revert vector is not sorted.
+        fn reverted_accounts(bundle: &BundleState) -> Vec<Address> {
+            let [block] = &bundle.reverts[..] else {
+                panic!("{} revert blocks", bundle.reverts.len())
+            };
+            let mut accounts: Vec<_> = block.iter().map(|(address, _)| *address).collect();
+            accounts.sort();
+            accounts
+        }
+
+        /// What the build does at every slice boundary — read the receipts to
+        /// assemble the slice header — and three snapshots of the block on top
+        /// leave no trace: each snapshot holds one revert block, and the block
+        /// that finishes is the one that was never read. The old EVM could
+        /// persist a block mid-way and gain a revert block per merge; this
+        /// stands in for the test that pinned that.
+        #[test]
+        fn reading_the_block_mid_way_leaves_no_trace() {
+            let mut executor = executor(CacheDB::new(parent_state()));
+            executor.apply_pre_execution_changes().expect("pre-execution changes apply");
+            let mut executed = 0;
+            for slice in slices() {
+                for tx in &slice {
+                    executor.execute_transaction(tx).expect("executes");
+                }
+                executed += slice.len();
+                assert_eq!(executor.receipts().len(), executed);
+                for _ in 0..3 {
+                    let snapshot = executor.block_state().clone().into_bundle();
+                    assert_eq!(snapshot.reverts.len(), 1);
+                }
+            }
+            assert_eq!(executor.finish().expect("finishes").state, in_one_go());
+        }
+
+        /// A block built in slices persists what one execution would: the same
+        /// accounts, contracts and reverts, and one revert block that restores
+        /// every account the block changed. Stands in for the old test that
+        /// showed a lost revert block could not be recovered.
+        #[test]
+        fn a_block_built_in_slices_persists_exactly_one_revert_block() {
+            let reference = in_one_go();
+            let mut executor = executor(CacheDB::new(parent_state()));
+            executor.apply_pre_execution_changes().expect("pre-execution changes apply");
+            for slice in slices() {
+                for tx in &slice {
+                    executor.execute_transaction(tx).expect("executes");
+                }
+            }
+            let sliced = executor.finish().expect("finishes").state;
+
+            assert_eq!(sliced.state, reference.state);
+            assert_eq!(sliced.contracts, reference.contracts);
+            assert_eq!(reverted_accounts(&sliced), reverted_accounts(&reference));
+            let mut changed: Vec<_> = sliced.state.keys().copied().collect();
+            changed.sort();
+            assert_eq!(reverted_accounts(&sliced), changed);
+            for account in [SENDER, RECEIVER, STORE] {
+                assert!(changed.contains(&account), "{account}");
+            }
+        }
+
+        /// The counter-example: upstream flashblocks' way of carrying state
+        /// from slice to slice — a fresh executor per slice over the bundle so
+        /// far, and the slice's bundle appended with `BundleState::extend` —
+        /// ends with a revert block per slice, which is not what one execution
+        /// persists. A preconf block must not be accumulated this way.
+        #[test]
+        fn extending_per_slice_bundles_appends_a_revert_block_per_slice() {
+            let mut accumulated: Option<BundleState> = None;
+            let mut done = 0u64;
+            for slice in slices() {
+                let mut db = CacheDB::new(parent_state());
+                if let Some(prefix) = &accumulated {
+                    db.commit_source(&BundleSource(prefix));
+                }
+                let mut executor = executor(&mut db);
+                if done == 0 {
+                    executor.apply_pre_execution_changes().expect("pre-execution changes apply");
+                } else {
+                    executor.resume_at_tx_index(done).expect("resumes");
+                }
+                for tx in &slice {
+                    executor.execute_transaction(tx).expect("executes");
+                }
+                done += slice.len() as u64;
+                let output = executor.finish().expect("finishes").state;
+                accumulated = Some(match accumulated {
+                    None => output,
+                    Some(mut prefix) => {
+                        prefix.extend(output);
+                        prefix
+                    }
+                });
+            }
+            let extended = accumulated.expect("three slices");
+            let reference = in_one_go();
+
+            assert_eq!(extended.reverts.len(), 3);
+            assert_eq!(reference.reverts.len(), 1);
+            assert_ne!(extended, reference);
+        }
+    }
 }
