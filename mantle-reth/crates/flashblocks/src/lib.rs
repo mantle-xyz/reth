@@ -87,7 +87,7 @@ mod pending_blocks;
 pub use pending_blocks::{PendingBlocks, PendingBlocksBuilder};
 
 mod receipt_builder;
-pub use receipt_builder::{ReceiptBuildError, UnifiedReceiptBuilder};
+pub use receipt_builder::UnifiedReceiptBuilder;
 
 pub mod rpc;
 pub use rpc::{

@@ -11,30 +11,26 @@ use alloy_eips::{
     eip2935::{HISTORY_SERVE_WINDOW, HISTORY_STORAGE_ADDRESS},
     eip4788::BEACON_ROOTS_ADDRESS,
 };
-use alloy_evm::{
-    Database as AlloyDatabase,
-    block::{StateDB, SystemCaller},
-};
-use alloy_primitives::{Address, B256, Bytes, U256};
+use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256};
 use alloy_rpc_types_eth::{TransactionTrait, state::StateOverride};
+use evm2::{
+    TxResultWithState,
+    block::BlockState,
+    evm::{AccountChanges, Cache, PendingState},
+};
 use op_alloy_consensus::OpTxEnvelope;
 use op_alloy_rpc_types::{OpTransactionReceipt, Transaction};
-use op_revm::{
-    L1BlockInfo, OpHaltReason, constants::L1_BLOCK_CONTRACT, estimate_tx_compressed_size,
+use op_evm2::{
+    L1BlockInfo, OpTxResult,
+    constants::{GAS_ORACLE_CONTRACT, L1_BLOCK_CONTRACT, TOKEN_RATIO_SLOT},
+    transaction::encoded_tx_da_footprint,
 };
-use reth_evm::{Evm, FromRecoveredTx};
+use reth_evm::Evm;
+use reth_optimism_evm::{OpRethEvmTypes, OpTxEnv};
 use reth_optimism_forks::OpHardforks;
 use reth_optimism_primitives::{OpPrimitives, OpReceipt};
 use reth_optimism_rpc::OpReceiptBuilder;
 use reth_rpc_convert::transaction::ConvertReceiptInput;
-use revm::{
-    Database, DatabaseCommit,
-    context::{
-        Block as _,
-        result::{ExecutionResult, ResultAndState},
-    },
-    state::{Account, EvmState},
-};
 
 use crate::{ExecutionError, PendingBlocks, StateProcessorError, UnifiedReceiptBuilder};
 
@@ -48,10 +44,10 @@ pub struct ExecutedPendingTransaction {
     pub rpc_transaction: Transaction,
     /// The receipt of the transaction.
     pub receipt: OpTransactionReceipt,
-    /// The updated EVM state.
-    pub state: EvmState,
+    /// The state changes of the transaction, as the EVM produced them (never rebuilt, D5).
+    pub state: PendingState,
     /// The execution result of the transaction.
-    pub result: ExecutionResult<OpHaltReason>,
+    pub result: OpTxResult,
     /// Per-transaction EVM execution time, if known.
     pub execution_time_us: Option<u128>,
 }
@@ -59,18 +55,22 @@ pub struct ExecutedPendingTransaction {
 #[derive(Debug)]
 struct CachedTransactionExecution {
     receipt: OpTransactionReceipt,
-    state: EvmState,
-    result: ExecutionResult<OpHaltReason>,
+    state: PendingState,
+    result: OpTxResult,
     execution_time_us: Option<u128>,
 }
 
 /// Executes or fetches cached values for transactions in a flashblock.
-#[derive(Debug)]
+///
+/// One op-evm2 EVM per slice, executing transaction by transaction: `evm` borrows the
+/// carried `CacheDB` of the slice state, and `block` is the carried `BlockState`, moved in
+/// and handed back by [`Self::finish`]. Every commit goes to both.
 pub struct PendingStateBuilder<E, ChainSpec> {
     cumulative_gas_used: u64,
     next_log_index: usize,
 
     evm: E,
+    block: BlockState,
     pending_block: Block<OpTxEnvelope, Header>,
     l1_block_info: L1BlockInfo,
     receipt_builder: UnifiedReceiptBuilder<ChainSpec>,
@@ -80,17 +80,22 @@ pub struct PendingStateBuilder<E, ChainSpec> {
     state_overrides: StateOverride,
 }
 
-impl<E, ChainSpec, DB> PendingStateBuilder<E, ChainSpec>
+impl<E, ChainSpec> std::fmt::Debug for PendingStateBuilder<E, ChainSpec> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingStateBuilder").finish_non_exhaustive()
+    }
+}
+
+impl<E, ChainSpec> PendingStateBuilder<E, ChainSpec>
 where
-    E: Evm<DB = DB, HaltReason = OpHaltReason>,
-    DB: Database + DatabaseCommit,
-    E::Tx: FromRecoveredTx<OpTxEnvelope>,
+    E: Evm<EvmTypes = OpRethEvmTypes, Transaction = OpTxEnv>,
     ChainSpec: OpHardforks + reth_chainspec::EthChainSpec + Clone,
 {
     /// Creates a new pending state builder.
     pub fn new(
         chain_spec: ChainSpec,
         evm: E,
+        block: BlockState,
         pending_block: Block<OpTxEnvelope, Header>,
         prev_pending_blocks: Option<Arc<PendingBlocks>>,
         l1_block_info: L1BlockInfo,
@@ -99,6 +104,7 @@ where
         Self {
             pending_block,
             evm,
+            block,
             cumulative_gas_used: 0,
             next_log_index: 0,
             prev_pending_blocks,
@@ -109,14 +115,10 @@ where
         }
     }
 
-    /// Consumes the builder and returns the database and state overrides.
-    pub fn into_db_and_state_overrides(self) -> (DB, StateOverride) {
-        (self.evm.into_db(), self.state_overrides)
-    }
-
-    /// Returns a mutable reference to the underlying database.
-    pub fn db_mut(&mut self) -> &mut DB {
-        self.evm.db_mut()
+    /// Consumes the builder: the EVM's accepted writes (to merge into the carried `CacheDB`),
+    /// the block state and the state overrides.
+    pub fn finish(mut self) -> (Cache, BlockState, StateOverride) {
+        (self.evm.take_state_cache(), self.block, self.state_overrides)
     }
 
     /// Seeds block-level offsets when appending transactions to an already-executed block.
@@ -176,33 +178,15 @@ where
         }
     }
 
-    /// Applies EIP-4788 and EIP-2935 pre-execution changes to the EVM.
+    /// Copies the slots the EIP-2935 / EIP-4788 system calls wrote into the pending overrides.
     ///
-    /// Must be called once per block, before executing any transactions, so cached
-    /// execution results match what the validator computes. Mantle disables OP
-    /// Canyon's create2-deployer force-deploy, so that step is absent here.
-    pub fn apply_pre_execution_changes(
-        &mut self,
-        parent_hash: B256,
-        parent_beacon_block_root: Option<B256>,
-    ) -> Result<(), StateProcessorError>
-    where
-        DB: AlloyDatabase + StateDB,
-        ChainSpec: Clone,
-    {
+    /// The calls themselves run once per block on an op-evm2 executor before this builder
+    /// exists (`apply_pre_execution_changes`, which also skips OP Canyon's create2-deployer on
+    /// Mantle); their writes are already in the carried state this EVM reads.
+    pub fn write_system_call_overrides(&mut self) -> Result<(), StateProcessorError> {
         let spec = self.receipt_builder.chain_spec();
-        let mut system_caller = SystemCaller::new(spec.clone());
-        system_caller
-            .apply_blockhashes_contract_call(parent_hash, &mut self.evm)
-            .map_err(|e| ExecutionError::EvmEnv(e.to_string()))?;
-        system_caller
-            .apply_beacon_root_contract_call(parent_beacon_block_root, &mut self.evm)
-            .map_err(|e| ExecutionError::EvmEnv(e.to_string()))?;
-
-        // `SystemCaller` commits straight to the database; read the slots back so the
-        // pending overrides carry them too.
-        let number: u64 = self.evm.block().number().saturating_to();
-        let timestamp: u64 = self.evm.block().timestamp().saturating_to();
+        let number: u64 = self.pending_block.number;
+        let timestamp: u64 = self.pending_block.timestamp;
         let mut slots = Vec::new();
         if number != 0 && spec.is_prague_active_at_timestamp(timestamp) {
             let slot = (number - 1) % HISTORY_SERVE_WINDOW as u64;
@@ -219,8 +203,8 @@ where
         for (address, slot) in slots {
             let value = self
                 .evm
-                .db_mut()
-                .storage(address, slot)
+                .state_db_mut()
+                .get_storage(&address, &slot)
                 .map_err(|e| ExecutionError::EvmEnv(e.to_string()))?;
             write_storage_override(
                 &mut self.state_overrides,
@@ -230,6 +214,14 @@ where
         }
 
         Ok(())
+    }
+
+    /// Commits a transaction's state changes to the EVM and the carried block state.
+    fn commit(&mut self, state: &PendingState) {
+        for changes in state.account_changes() {
+            self.block.commit_account_changes(changes, None);
+        }
+        self.evm.commit_state(state);
     }
 
     /// Builds transaction result from cached receipt and state data.
@@ -272,12 +264,8 @@ where
             .ok_or(ExecutionError::GasOverflow)?;
         self.next_log_index += receipt.inner.logs().len();
 
-        for address in state.keys() {
-            self.evm.db_mut().basic(*address).map_err(|err| {
-                StateProcessorError::Execution(ExecutionError::EvmEnv(err.to_string()))
-            })?;
-        }
-        self.evm.db_mut().commit(state.clone());
+        // The cached `PendingState` is the EVM's own (D5): commit it as is, no reload needed.
+        self.commit(&state);
 
         Ok(ExecutedPendingTransaction {
             rpc_transaction,
@@ -292,19 +280,13 @@ where
         &mut self,
         tx_env: &Recovered<OpTxEnvelope>,
     ) -> Result<u64, StateProcessorError> {
-        let encoded =
-            estimate_tx_compressed_size(tx_env.encoded_2718().as_ref()).saturating_div(1_000_000);
+        let db = self.evm.state_db_mut();
+        let da_footprint_gas_scalar = L1BlockInfo::fetch_da_footprint_gas_scalar(|slot| {
+            db.get_storage(&L1_BLOCK_CONTRACT, &slot)
+        })
+        .map_err(|err| StateProcessorError::Execution(ExecutionError::EvmEnv(err.to_string())))?;
 
-        // Preload the L1 block contract; fetching the scalar panics on a cold cache.
-        self.evm.db_mut().basic(L1_BLOCK_CONTRACT).map_err(|err| {
-            StateProcessorError::Execution(ExecutionError::EvmEnv(err.to_string()))
-        })?;
-
-        let da_footprint_gas_scalar = L1BlockInfo::fetch_da_footprint_gas_scalar(self.evm.db_mut())
-            .map_err(|err| StateProcessorError::Execution(ExecutionError::EvmEnv(err.to_string())))?
-            .into();
-
-        Ok(encoded.saturating_mul(da_footprint_gas_scalar))
+        Ok(encoded_tx_da_footprint(tx_env.encoded_2718().as_ref(), da_footprint_gas_scalar.into()))
     }
 
     /// Executes the transaction through the EVM and builds the result from scratch.
@@ -323,34 +305,33 @@ where
         if self.chain_spec.is_mantle() && !is_deposit {
             self.l1_block_info.token_ratio = self
                 .evm
-                .db_mut()
-                .storage(
-                    op_revm::constants::GAS_ORACLE_CONTRACT,
-                    op_revm::constants::TOKEN_RATIO_SLOT,
-                )
+                .state_db_mut()
+                .get_storage(&GAS_ORACLE_CONTRACT, &TOKEN_RATIO_SLOT)
                 .map_err(|err| ExecutionError::RpcReceiptBuild(err.to_string()))?;
         }
-        self.l1_block_info.clear_tx_l1_cost();
 
-        let da_footprint_used = if self
-            .chain_spec
-            .is_jovian_active_at_timestamp(self.evm.block().timestamp().saturating_to()) &&
-            !is_deposit
-        {
-            Some(self.jovian_da_footprint_estimation(&transaction)?)
-        } else {
-            None
-        };
+        let da_footprint_used =
+            if self.chain_spec.is_jovian_active_at_timestamp(self.pending_block.timestamp) &&
+                !is_deposit
+            {
+                Some(self.jovian_da_footprint_estimation(&transaction)?)
+            } else {
+                None
+            };
 
+        let evm_tx = Recovered::new_unchecked(
+            OpTxEnv::from(transaction.inner().clone()),
+            transaction.signer(),
+        );
         let start = Instant::now();
-        let transact_result = self.evm.transact(&transaction);
+        let transact_result = self.evm.transact(&evm_tx);
         let elapsed_us = start.elapsed().as_micros();
 
         match transact_result {
-            Ok(ResultAndState { state, result }) => {
+            Ok(TxResultWithState { result, pending_state: state, .. }) => {
                 let gas_used = result.tx_gas_used();
-                for (addr, acc) in &state {
-                    write_account_override(&mut self.state_overrides, *addr, acc);
+                for changes in state.account_changes() {
+                    write_account_override(&mut self.state_overrides, &changes);
                 }
 
                 self.cumulative_gas_used = self
@@ -359,12 +340,11 @@ where
                     .ok_or(ExecutionError::GasOverflow)?;
 
                 let receipt = self.receipt_builder.build(
-                    &mut self.evm,
                     &transaction,
                     &result,
                     self.cumulative_gas_used,
                     self.pending_block.timestamp,
-                )?;
+                );
 
                 let meta = TransactionMeta {
                     tx_hash,
@@ -433,7 +413,7 @@ where
                     deposit_nonce,
                     deposit_receipt_version,
                 };
-                self.evm.db_mut().commit(state.clone());
+                self.commit(&state);
 
                 Ok(ExecutedPendingTransaction {
                     rpc_transaction,
@@ -454,28 +434,32 @@ where
 }
 
 /// Folds one account's post-transaction state into the pending overrides.
-fn write_account_override(overrides: &mut StateOverride, address: Address, account: &Account) {
+fn write_account_override(overrides: &mut StateOverride, changes: &AccountChanges<'_>) {
+    let address = changes.address;
     let entry = overrides.entry(address).or_default();
-    if account.is_selfdestructed() {
-        // revm zeroes only the balance here; nonce, code and storage are still
-        // the pre-destruction values and must not reach the overrides.
+    let Some(current) = changes.current else {
+        // Deleted by the transaction (EIP-6780 same-transaction destruction, or EIP-161).
         entry.balance = Some(U256::ZERO);
         entry.nonce = Some(0);
         entry.code = Some(Bytes::new());
         entry.state = Some(Default::default());
         entry.state_diff = None;
         return;
-    }
-    entry.balance = Some(account.info.balance);
-    entry.nonce = Some(account.info.nonce);
+    };
+    entry.balance = Some(current.balance);
+    entry.nonce = Some(current.nonce);
     // Only code this transaction changed goes in. Every pending call hashes and
     // analyses each override's code, so carrying merely-called contracts makes a
     // call's cost grow with the bytecode the overlay touched. Unchanged code is
     // read from the canonical parent, or kept from an earlier transaction's write.
-    if account.info.code_hash != account.original_info().code_hash {
+    let original_code_hash = changes.original.map_or(KECCAK256_EMPTY, |info| info.code_hash);
+    if current.code_hash != original_code_hash {
         // Overrides must carry the unpadded original, for the reason
         // `PendingBlocks::get_code` gives.
-        let code = account.info.code.clone().map(|code| code.original_bytes());
+        let code = changes
+            .code
+            .map(|(_, code)| code.original_bytes())
+            .or_else(|| current.code.as_ref().map(|code| code.original_bytes()));
         // After a destruction the explicit empty code must survive: dropping it
         // would let the replaced storage sit under the pre-destruction code.
         entry.code = match code {
@@ -484,13 +468,18 @@ fn write_account_override(overrides: &mut StateOverride, address: Address, accou
             code => code,
         };
     }
+    if changes.storage.wiped {
+        // The account's earlier storage is gone: replace it rather than patch it.
+        entry.state = Some(Default::default());
+        entry.state_diff = None;
+    }
     write_storage_override(
         overrides,
         address,
-        account
+        changes
             .storage
-            .iter()
-            .map(|(&key, slot)| (B256::from(key), B256::from(slot.present_value))),
+            .changed_slots()
+            .map(|(&key, slot)| (B256::from(key), B256::from(slot.current))),
     );
 }
 

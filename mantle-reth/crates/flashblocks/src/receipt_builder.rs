@@ -2,18 +2,9 @@
 
 use alloy_consensus::{Eip658Value, Receipt, transaction::Recovered};
 use op_alloy_consensus::{OpDepositReceipt, OpTxEnvelope, OpTxType};
-use reth_evm::Evm;
+use op_evm2::OpTxResult;
 use reth_optimism_forks::OpHardforks;
 use reth_optimism_primitives::OpReceipt;
-use revm::{Database, context::result::ExecutionResult};
-
-/// Error type for receipt building operations.
-#[derive(Debug, thiserror::Error)]
-pub enum ReceiptBuildError {
-    /// Failed to load the deposit sender's account from the database.
-    #[error("failed to load deposit account")]
-    DepositAccountLoad,
-}
 
 /// A receipt builder that handles both deposit and non-deposit transactions
 /// without requiring error handling at the call site.
@@ -37,59 +28,46 @@ impl<C> UnifiedReceiptBuilder<C> {
 impl<C: OpHardforks> UnifiedReceiptBuilder<C> {
     /// Builds a receipt for any transaction type, handling deposit receipts internally.
     ///
-    /// # Errors
-    /// Returns [`ReceiptBuildError`] if the deposit sender's account cannot be
-    /// loaded from the database.
-    pub fn build<E>(
+    /// The deposit nonce is the sender's nonce before the deposit, which the EVM reports in
+    /// the result (`OpTxResultExt::deposit_nonce`); rc2 read it from the database before commit.
+    pub fn build(
         &self,
-        evm: &mut E,
         transaction: &Recovered<OpTxEnvelope>,
-        result: &ExecutionResult<E::HaltReason>,
+        result: &OpTxResult,
         cumulative_gas_used: u64,
         timestamp: u64,
-    ) -> Result<OpReceipt, ReceiptBuildError>
-    where
-        E: Evm,
-        E::DB: Database,
-    {
+    ) -> OpReceipt {
         let tx_type = transaction.tx_type();
 
         let receipt = Receipt {
             status: Eip658Value::Eip658(result.is_success()),
             cumulative_gas_used,
-            logs: result.logs().to_vec(),
+            logs: result.logs.clone(),
         };
 
         if tx_type == OpTxType::Deposit {
-            let deposit_nonce = if self.chain_spec.is_regolith_active_at_timestamp(timestamp) {
-                Some(
-                    evm.db_mut()
-                        .basic(transaction.signer())
-                        .map_err(|_| ReceiptBuildError::DepositAccountLoad)?
-                        .map(|acc| acc.nonce)
-                        .unwrap_or_default(),
-                )
-            } else {
-                None
-            };
+            let deposit_nonce = self
+                .chain_spec
+                .is_regolith_active_at_timestamp(timestamp)
+                .then(|| result.ext.deposit_nonce.unwrap_or_default());
 
             // Always `None` on Mantle: MNT is the native gas token and ETH is an
             // ERC-20, so deposit receipts do not follow OP Canyon's
             // `deposit_receipt_version` semantics. Mirrors `alloy-op-evm`.
-            Ok(OpReceipt::Deposit(OpDepositReceipt {
+            OpReceipt::Deposit(OpDepositReceipt {
                 inner: receipt,
                 deposit_nonce,
                 deposit_receipt_version: None,
-            }))
+            })
         } else {
-            Ok(match tx_type {
+            match tx_type {
                 OpTxType::Legacy => OpReceipt::Legacy(receipt),
                 OpTxType::Eip2930 => OpReceipt::Eip2930(receipt),
                 OpTxType::Eip1559 => OpReceipt::Eip1559(receipt),
                 OpTxType::Eip7702 => OpReceipt::Eip7702(receipt),
                 OpTxType::PostExec => OpReceipt::PostExec(receipt),
                 OpTxType::Deposit => unreachable!(),
-            })
+            }
         }
     }
 }
