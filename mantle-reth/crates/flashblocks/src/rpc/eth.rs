@@ -36,7 +36,7 @@
 //! `eth_getAccount`, `eth_getAccountInfo`. `eth_getStorageValues` in
 //! particular can therefore disagree with `eth_getStorageAt` on the same slot.
 //!
-//! [`BundleState`]: reth_revm::db::BundleState
+//! [`BundleState`]: evm2::block::BundleState
 //! [`PendingBlocks`]: crate::PendingBlocks
 
 use std::{sync::Arc, time::Duration};
@@ -50,23 +50,21 @@ use alloy_rpc_types_eth::{
 };
 use alloy_serde::JsonStorageKey;
 use arc_swap::Guard;
-use jsonrpsee::{
-    core::{RpcResult, async_trait},
-    proc_macros::rpc,
-};
+use jsonrpsee::{core::RpcResult, proc_macros::rpc};
 use jsonrpsee_types::{ErrorObjectOwned, error::INVALID_PARAMS_CODE};
 use op_alloy_network::Optimism;
 use reth_chain_state::CanonStateNotification;
 use reth_chainspec::ChainSpecProvider;
 use reth_execution_types::BlockReceipts;
 use reth_optimism_forks::OpHardforks;
+use reth_optimism_rpc::OpEthApiError;
 use reth_primitives_traits::NodePrimitives;
 use reth_provider::{
     BlockHashReader, BlockIdReader, BlockNumReader, BlockReaderIdExt, CanonStateSubscriptions,
 };
 use reth_rpc::eth::{EthFilter, filter::EthFilterError};
 use reth_rpc_eth_api::{
-    EthApiTypes, EthFilterApiServer, FromEthApiError, RpcReceipt,
+    EthApiTypes, EthFilterApiServer, RpcReceipt,
     helpers::{EthBlocks, EthCall, EthState, EthTransactions, FullEthApi, LoadPendingBlock},
 };
 use reth_rpc_eth_types::EthApiError;
@@ -171,8 +169,7 @@ impl<'de> serde::Deserialize<'de> for BlockNumberOrTagExt {
 ///
 /// Payloads and results cross the boundary as [`serde_json::Value`] so the trait
 /// carries no network-specific generics, matching `MantleEthApiExt`.
-#[cfg_attr(not(test), rpc(server, namespace = "eth"))]
-#[cfg_attr(test, rpc(server, client, namespace = "eth"))]
+#[rpc(server, namespace = "eth")]
 pub trait EthApiOverride {
     /// Returns block by number, with flashblock support for pending blocks.
     #[method(name = "getBlockByNumber")]
@@ -308,11 +305,14 @@ fn from_value<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> RpcRe
     })
 }
 
-#[async_trait]
 impl<Eth, FB> EthApiOverrideServer for EthApiExt<Eth, FB>
 where
-    Eth: FullEthApi<NetworkTypes = Optimism> + LoadPendingBlock + Clone + Send + Sync + 'static,
-    Eth::Error: FromEthApiError,
+    Eth: FullEthApi<NetworkTypes = Optimism, Error = OpEthApiError>
+        + LoadPendingBlock
+        + Clone
+        + Send
+        + Sync
+        + 'static,
     Eth::Primitives: NodePrimitives<BlockHeader = Header>,
     Eth::Provider: ChainSpecProvider<ChainSpec: OpHardforks> + BlockReaderIdExt,
     FB: FlashblocksAPI + Send + Sync + 'static,
@@ -332,8 +332,9 @@ where
             return to_value(pending.get_latest_block(full)).map(Some);
         }
 
-        let block =
-            EthBlocks::rpc_block(&self.eth_api, number.into(), full).await.map_err(Into::into)?;
+        let block = EthBlocks::rpc_block(&self.eth_api, number.into(), full)
+            .await
+            .map_err(ErrorObjectOwned::from)?;
         block.map(to_value).transpose()
     }
 
@@ -555,8 +556,8 @@ where
         block_overrides: Option<Box<BlockOverrides>>,
     ) -> RpcResult<U256> {
         debug!(message = "rpc::estimate_gas", block_number = ?block_number);
-        // reth#28690: hold a blocking IO permit like the standard eth_estimateGas handler.
-        let _permit = self.eth_api.acquire_owned_blocking_io().await;
+        // No permit here: upstream's `estimate_gas_at` takes its own, and so does each read of
+        // the pending path. Holding one around them deadlocks once every permit is held so.
         let transaction: op_alloy_rpc_types::OpTransactionRequest = from_value(transaction)?;
         let block_id = block_number.unwrap_or_default();
         if block_id.is_pending() {
@@ -566,14 +567,8 @@ where
             if let Some(context) = context {
                 Metrics::rpc_estimate_gas().increment(1);
                 let overrides = context.overrides(overrides, block_overrides);
-                let at = context.base_block;
                 let api = super::PendingEthApi::new(self.eth_api.clone(), context);
-                let estimate =
-                    EthCall::estimate_gas_at(&api, transaction.clone(), at, overrides.clone())
-                        .await?;
-                api.check_estimate_funds(transaction.as_ref().clone(), estimate, overrides.state)
-                    .await?;
-                return Ok(estimate);
+                return api.estimate_gas(transaction, overrides).await.map_err(Into::into);
             }
         }
         EthCall::estimate_gas_at(

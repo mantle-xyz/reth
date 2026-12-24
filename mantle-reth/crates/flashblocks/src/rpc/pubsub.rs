@@ -6,9 +6,7 @@ use alloy_primitives::B256;
 use alloy_rpc_types_eth::{Filter, Log, pubsub::Params};
 use futures::stream;
 use jsonrpsee::{
-    PendingSubscriptionSink, SubscriptionSink,
-    core::{SubscriptionResult, async_trait},
-    proc_macros::rpc,
+    PendingSubscriptionSink, SubscriptionSink, core::SubscriptionResult, proc_macros::rpc,
     server::SubscriptionMessage,
 };
 use jsonrpsee_types::{ErrorObjectOwned, error::INVALID_PARAMS_CODE};
@@ -171,7 +169,6 @@ impl<Eth, FB> EthPubSub<Eth, FB> {
     }
 }
 
-#[async_trait]
 impl<Eth, FB> EthPubSubApiServer for EthPubSub<Eth, FB>
 where
     Eth: RpcNodeCore + EthApiTypes + Clone + Send + Sync + 'static,

@@ -8,23 +8,31 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use alloy_consensus::Header;
 use alloy_eips::BlockId;
-use alloy_primitives::{B256, U256};
+use alloy_primitives::{Address, B256, U256};
 use alloy_rpc_types_eth::{
-    BlockOverrides,
+    BlockOverrides, TransactionRequest,
     state::{AccountOverride, EvmOverrides, StateOverride},
 };
-use reth_evm::EvmEnvFor;
+use evm2::evm::{CacheDB, Db, DynDatabase};
+use op_evm2::{
+    L1BlockInfo,
+    constants::{GAS_ORACLE_CONTRACT, TOKEN_RATIO_SLOT},
+};
+use reth_chainspec::ChainSpecProvider;
+use reth_evm::{EvmEnvFor, database::StateProviderDatabase};
+use reth_optimism_forks::OpHardforks;
+use reth_optimism_rpc::{OpEthApiError, eth::mantle_estimate};
 use reth_primitives_traits::{Block, BlockTy, NodePrimitives, RecoveredBlock, SealedHeader};
-use reth_revm::database::StateProviderDatabase;
 use reth_rpc_eth_api::{
-    EthApiTypes, RpcNodeCore, RpcNodeCoreExt, RpcTxReq,
+    EthApiTypes, FromEthApiError, RpcNodeCore, RpcNodeCoreExt, RpcTxReq,
     helpers::{
         Call, EthCall, LoadBlock, LoadPendingBlock, LoadState, SpawnBlocking,
         estimate::EstimateCall, pending_block::PendingEnvBuilder,
     },
 };
 use reth_rpc_eth_types::{
-    EthApiSettings, EthStateCache, PendingBlock, StateCacheDb, builder::config::PendingBlockKind,
+    EthApiError, EthApiSettings, EthStateCache, PendingBlock, StateCacheDb,
+    builder::config::PendingBlockKind, cache::db::apply_state_overrides,
 };
 use reth_storage_api::{EvmStateProvider, StateProvider as _};
 use reth_tasks::{
@@ -45,7 +53,7 @@ pub struct PendingExecutionContext {
     /// Cumulative state changes from the canonical parent through the preview tip.
     pub state: StateOverride,
     /// L1 attributes for the preview tip, used by Mantle estimation fee checks.
-    pub l1_block_info: op_revm::L1BlockInfo,
+    pub l1_block_info: L1BlockInfo,
     /// Published parent hashes for preview blocks, as used by consumer replay.
     pub block_hashes: BTreeMap<u64, B256>,
 }
@@ -140,113 +148,131 @@ impl<Eth> PendingEthApi<Eth> {
 
 impl<Eth: EthCall> PendingEthApi<Eth>
 where
-    <Eth::Provider as reth_chainspec::ChainSpecProvider>::ChainSpec:
-        reth_optimism_forks::OpHardforks,
+    <Eth::Provider as ChainSpecProvider>::ChainSpec: OpHardforks,
 {
     /// Reads fee attributes and the current token ratio from the captured preview state.
-    pub async fn l1_block_info(&self) -> Result<op_revm::L1BlockInfo, Eth::Error> {
-        use alloy_evm::overrides::apply_state_overrides;
-        use reth_rpc_eth_api::FromEthApiError;
-        use reth_rpc_eth_types::EthApiError;
-        use revm::Database;
+    ///
+    /// Takes one blocking IO permit for the read and frees it when the read ends, so the
+    /// read counts against `--rpc.max-blocking-io-requests` without a caller holding a
+    /// permit around it.
+    pub async fn l1_block_info(&self) -> Result<L1BlockInfo, Eth::Error> {
+        Ok(self.read_preview(None).await?.0)
+    }
 
+    /// One blocking read of the preview: its L1 attributes with the token ratio, and
+    /// `caller`'s balance (zero without a caller), both on the canonical parent plus the
+    /// preview's writes.
+    async fn read_preview(
+        &self,
+        caller: Option<Address>,
+    ) -> Result<(L1BlockInfo, U256), Eth::Error> {
+        let permit = self
+            .inner
+            .acquire_owned_blocking_io()
+            .await
+            .map_err(|_| Eth::Error::from_eth_err(EthApiError::InternalEthError))?;
         let context = Arc::clone(&self.context);
         self.inner
             .spawn_with_state_at_block(context.base_block, move |_, mut db| {
+                let _permit = permit;
                 apply_state_overrides(context.state.clone(), &mut db)
+                    .map_err(EthApiError::from)
                     .map_err(Eth::Error::from_eth_err)?;
                 let mut info = context.l1_block_info.clone();
                 info.token_ratio = db
-                    .storage(
-                        op_revm::constants::GAS_ORACLE_CONTRACT,
-                        op_revm::constants::TOKEN_RATIO_SLOT,
-                    )
+                    .get_storage(&GAS_ORACLE_CONTRACT, &TOKEN_RATIO_SLOT)
                     .map_err(EthApiError::from)
                     .map_err(Eth::Error::from_eth_err)?;
-                Ok(info)
-            })
-            .await
-    }
-
-    /// Retains Mantle's post-estimation L1/operator fee check using preview state.
-    pub async fn check_estimate_funds(
-        &self,
-        request: alloy_rpc_types_eth::TransactionRequest,
-        estimate: U256,
-        overrides: Option<StateOverride>,
-    ) -> Result<(), Eth::Error> {
-        use alloy_consensus::{SignableTransaction, TxEip1559};
-        use alloy_eips::Encodable2718;
-        use alloy_evm::overrides::apply_state_overrides;
-        use reth_chainspec::ChainSpecProvider;
-        use reth_optimism_forks::OpHardforks;
-        use reth_rpc_eth_api::FromEthApiError;
-        use reth_rpc_eth_types::EthApiError;
-        use revm::Database;
-
-        let fee_cap = request.max_fee_per_gas.or(request.gas_price).unwrap_or_default();
-        let Some(from) = request.from.filter(|_| fee_cap != 0) else { return Ok(()) };
-        let context = Arc::clone(&self.context);
-        self.inner
-            .spawn_with_state_at_block(context.base_block, move |this, mut db| {
-                let chain_spec = this.provider().chain_spec();
-                if !chain_spec.is_mantle() ||
-                    !chain_spec.is_mantle_arsia_active_at_timestamp(context.header.timestamp)
-                {
-                    return Ok(());
-                }
-                apply_state_overrides(overrides.unwrap_or_default(), &mut db)
-                    .map_err(Eth::Error::from_eth_err)?;
-                let balance = db
-                    .basic(from)
-                    .map_err(EthApiError::from)
-                    .map_err(Eth::Error::from_eth_err)?
-                    .map(|account| account.balance)
-                    .unwrap_or_default();
-                let mut l1_info = context.l1_block_info.clone();
-                l1_info.token_ratio = db
-                    .storage(
-                        op_revm::constants::GAS_ORACLE_CONTRACT,
-                        op_revm::constants::TOKEN_RATIO_SLOT,
-                    )
-                    .map_err(EthApiError::from)
-                    .map_err(Eth::Error::from_eth_err)?;
-                let gas_limit = u64::try_from(estimate).unwrap_or(u64::MAX);
-                // Same unsigned fee envelope as OpEthApi's Arsia funds check.
-                let envelope = TxEip1559 {
-                    chain_id: 0,
-                    nonce: request.nonce.unwrap_or_default(),
-                    gas_limit,
-                    max_fee_per_gas: fee_cap,
-                    max_priority_fee_per_gas: request
-                        .gas_price
-                        .or(request.max_priority_fee_per_gas)
+                let balance = match caller {
+                    Some(caller) => db
+                        .get_account(&caller)
+                        .map_err(EthApiError::from)
+                        .map_err(Eth::Error::from_eth_err)?
+                        .map(|account| account.balance)
                         .unwrap_or_default(),
-                    to: alloy_primitives::TxKind::Create,
-                    value: request.value.unwrap_or_default(),
-                    input: request.input.input().cloned().unwrap_or_default(),
-                    ..Default::default()
-                }
-                .into_signed(alloy_primitives::Signature::new(U256::ZERO, U256::ZERO, false))
-                .encoded_2718();
-                mantle_reth_eth_api::mantle_arsia_check_funds(
-                    &mantle_reth_eth_api::ArsiaFundsCheck {
-                        gas_limit,
-                        fee_cap: U256::from(fee_cap),
-                        value: request.value.unwrap_or_default(),
-                        from_balance: balance,
-                        l1_block_info: &l1_info,
-                        tx_envelope: &envelope,
-                        chain_spec: chain_spec.as_ref(),
-                        timestamp: context.header.timestamp,
-                    },
-                )
-                .map_err(|error| {
-                    Eth::Error::from_eth_err(EthApiError::InvalidParams(error.to_string()))
-                })
+                    None => U256::ZERO,
+                };
+                Ok((info, balance))
             })
             .await
     }
+}
+
+impl<Eth> PendingEthApi<Eth>
+where
+    Eth: EthCall + EthApiTypes<Error = OpEthApiError>,
+    Eth::Primitives: NodePrimitives<BlockHeader = Header>,
+    <Eth::Provider as ChainSpecProvider>::ChainSpec: OpHardforks,
+{
+    /// `eth_estimateGas` on the preview, with the same checks around upstream's estimate as
+    /// `latest` (`reth_optimism_rpc::eth::mantle_estimate`, #318): the gas the caller can buy
+    /// at the fee cap bounds the search, running out of gas at that bound reads as op-geth's
+    /// `gas required exceeds allowance`, and the estimate must leave the balance enough for
+    /// the L1 data fee and the operator fee. The funds come from the preview, not from the
+    /// canonical parent the call executes on.
+    ///
+    /// Holds no blocking IO permit across the estimate: the read below takes its own, and so
+    /// does upstream's `estimate_gas_at`. Holding one around both deadlocks once every
+    /// permit is held that way.
+    pub async fn estimate_gas(
+        &self,
+        mut request: RpcTxReq<Eth::NetworkTypes>,
+        overrides: EvmOverrides,
+    ) -> Result<U256, OpEthApiError>
+    where
+        RpcTxReq<Eth::NetworkTypes>: AsRef<TransactionRequest> + AsMut<TransactionRequest>,
+    {
+        let (mut funds, mut allowance) = (None, None);
+        if let Some(fee_cap) = mantle_estimate::fee_cap(request.as_ref()) {
+            let caller = request.as_ref().from.unwrap_or_default();
+            let (l1_block_info, balance) = self.read_preview(Some(caller)).await?;
+            // A balance the request overrides wins, as for `latest`; the merged overrides
+            // also carry the preview's own balance for an account the preview changed.
+            let balance = overrides
+                .state
+                .as_ref()
+                .and_then(|state| state.get(&caller)?.balance)
+                .unwrap_or(balance);
+            let chain_spec = self.inner.provider().chain_spec();
+            let read = preview_funds(&self.context, caller, balance, l1_block_info, &*chain_spec);
+            allowance = Some(read.gas_allowance(request.as_ref(), fee_cap)?);
+            funds = Some((read, fee_cap));
+        }
+        mantle_estimate::limit_gas(request.as_mut(), allowance, self.call_gas_limit());
+
+        let at = self.context.base_block;
+        let estimate = EthCall::estimate_gas_at(self, request.clone(), at, overrides)
+            .await
+            .map_err(mantle_estimate::out_of_gas_as_op_geth)?;
+
+        if let Some((funds, fee_cap)) = funds {
+            let chain_spec = self.inner.provider().chain_spec();
+            funds.check_estimate(
+                request.as_ref(),
+                fee_cap,
+                estimate.saturating_to(),
+                &*chain_spec,
+            )?;
+        }
+        Ok(estimate)
+    }
+}
+
+/// What `latest` reads from its block, taken from the preview instead: the preview header's
+/// gas limit, and its L1 attributes (with the preview's token ratio) once Arsia is active at
+/// its timestamp.
+fn preview_funds(
+    context: &PendingExecutionContext,
+    caller: Address,
+    balance: U256,
+    l1_block_info: L1BlockInfo,
+    chain_spec: &impl OpHardforks,
+) -> mantle_estimate::Funds {
+    let timestamp = context.header.timestamp;
+    let l1_fees = chain_spec
+        .is_mantle_arsia_active_at_timestamp(timestamp)
+        .then_some((l1_block_info, timestamp));
+    mantle_estimate::Funds::new(caller, balance, Some(context.header.gas_limit), l1_fees)
 }
 
 impl<Eth: EthApiTypes> EthApiTypes for PendingEthApi<Eth> {
@@ -381,10 +407,11 @@ where
     {
         let at = at.into();
         let at = if at == self.context.header.hash().into() { self.context.base_block } else { at };
+        // No permit here: upstream's callers (`transact_call_at`, `simulate_v1`, ...) take one
+        // before calling this, so taking another would nest.
         self.spawn_blocking_io_with_state(at, move |this, state| {
-            let db = revm::database::State::builder()
-                .with_database(StateProviderDatabase::new(state.into_evm_state_provider()))
-                .build();
+            let db =
+                CacheDB::new(Db::new(StateProviderDatabase::new(state.into_evm_state_provider())));
             f(this, db)
         })
     }
@@ -401,7 +428,8 @@ where
         state: S,
         overrides: EvmOverrides,
     ) -> Result<U256, Self::Error> {
-        // Keep Mantle's gas estimator, including its fee-cap based allowance checks.
+        // The inner estimator is `OpEthApi`'s, which keeps upstream's (#318). The checks
+        // #318 runs around it for `latest` run around this call in `Self::estimate_gas`.
         self.inner.estimate_gas_with(env, request, state, overrides)
     }
 }
