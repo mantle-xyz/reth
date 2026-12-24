@@ -33,12 +33,11 @@ use alloy_rpc_types_eth::{
     EIP1186AccountProofResponse, TransactionRequest, simulate::SimulatePayload,
 };
 use alloy_serde::JsonStorageKey;
-use async_trait::async_trait;
 use jsonrpsee::{core::RpcResult, proc_macros::rpc, types::ErrorObject};
 use mantle_reth_flashblocks::{
     Metrics, PendingEthApi, PendingStateOverrides, rpc::CanonicalQueryAnchor,
 };
-use op_revm::constants::{GAS_ORACLE_CONTRACT, TOKEN_RATIO_SLOT};
+use op_evm2::constants::{GAS_ORACLE_CONTRACT, TOKEN_RATIO_SLOT};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_errors::RethError;
 use reth_optimism_evm::extract_l1_info;
@@ -62,8 +61,7 @@ use tracing::debug;
 // ─── RPC trait ───────────────────────────────────────────────────────────────
 
 /// Extension trait for the `eth_` namespace providing Mantle-specific RPC methods.
-#[cfg_attr(not(test), rpc(server, namespace = "eth"))]
-#[cfg_attr(test, rpc(server, client, namespace = "eth"))]
+#[rpc(server, namespace = "eth")]
 pub trait MantleEthApiExt {
     // eth_getBlockRange is retired and is not exposed over RPC.
 
@@ -284,7 +282,6 @@ fn first_arsia_boundary_crossing(
     None
 }
 
-#[async_trait]
 impl<Provider, EthApi> MantleEthApiExtServer for MantleRpcExt<Provider, EthApi>
 where
     Provider: BlockIdReader
@@ -593,7 +590,7 @@ where
                             header_base_fee,
                             chain_id,
                         )?;
-                        let spec_id = alloy_op_evm::spec_by_timestamp_after_bedrock(
+                        let spec_id = reth_optimism_evm::spec_by_timestamp_after_bedrock(
                             chain_spec.as_ref(),
                             timestamp,
                         );
@@ -1002,7 +999,7 @@ mod tests {
         assert_eq!(
             test_l1_block_info().calculate_tx_l1_cost_for_estimate(
                 &envelope,
-                op_revm::OpSpecId::ARSIA,
+                op_evm2::OpSpecId::ARSIA,
                 80,
             ),
             U256::from(720_000_030_000_000u64)
@@ -1024,7 +1021,7 @@ mod tests {
         assert_eq!(
             test_l1_block_info().calculate_tx_l1_cost_for_estimate(
                 &envelope,
-                op_revm::OpSpecId::ARSIA,
+                op_evm2::OpSpecId::ARSIA,
                 80,
             ),
             U256::from(720_000_030_000_000u64)
@@ -1054,7 +1051,7 @@ mod tests {
         assert_eq!(
             test_l1_block_info().calculate_tx_l1_cost_for_estimate(
                 &envelope,
-                op_revm::OpSpecId::ARSIA,
+                op_evm2::OpSpecId::ARSIA,
                 80,
             ),
             U256::from(2_620_464_589_185_000u64)
@@ -1087,7 +1084,7 @@ mod tests {
         assert_eq!(
             test_l1_block_info().calculate_tx_l1_cost_for_estimate(
                 &envelope,
-                op_revm::OpSpecId::ARSIA,
+                op_evm2::OpSpecId::ARSIA,
                 80,
             ),
             U256::from(2_843_308_198_470_000u64)
@@ -1117,7 +1114,7 @@ mod tests {
         assert_eq!(
             test_l1_block_info().calculate_tx_l1_cost_for_estimate(
                 &envelope,
-                op_revm::OpSpecId::ARSIA,
+                op_evm2::OpSpecId::ARSIA,
                 80,
             ),
             U256::from(1_939_888_160_826_000u64)
@@ -1193,7 +1190,7 @@ mod tests {
         let signed = decoded.as_eip1559().expect("EIP-1559 envelope");
         assert_eq!(signed.tx().access_list, access_list);
 
-        let spec_id = op_revm::OpSpecId::ARSIA;
+        let spec_id = op_evm2::OpSpecId::ARSIA;
         let l1_info = test_l1_block_info();
         let without_list_cost =
             l1_info.calculate_tx_l1_cost_for_estimate(&without_list, spec_id, 80);
@@ -1244,7 +1241,7 @@ mod tests {
         assert_eq!(signed.tx().access_list, access_list);
         assert_eq!(signed.tx().authorization_list, authorization_list);
 
-        let spec_id = op_revm::OpSpecId::ARSIA;
+        let spec_id = op_evm2::OpSpecId::ARSIA;
         let l1_info = test_l1_block_info();
         let without_authorization_cost =
             l1_info.calculate_tx_l1_cost_for_estimate(&without_authorization, spec_id, 80);
@@ -1360,8 +1357,8 @@ mod tests {
 
     // ─── L1 data fee: deterministic tests with exact expected values ────
 
-    fn test_l1_block_info() -> op_revm::L1BlockInfo {
-        op_revm::L1BlockInfo {
+    fn test_l1_block_info() -> op_evm2::L1BlockInfo {
+        op_evm2::L1BlockInfo {
             l1_base_fee: U256::from(30_000_000_000u64),
             l1_base_fee_scalar: U256::from(5000u64),
             l1_blob_base_fee: Some(U256::from(1_000_000u64)),
@@ -1373,7 +1370,7 @@ mod tests {
 
     #[test]
     fn l1_cost_empty_calldata_hits_min_tx_size_floor() {
-        let spec_id = op_revm::OpSpecId::ARSIA;
+        let spec_id = op_evm2::OpSpecId::ARSIA;
         let request = TransactionRequest {
             to: Some(TxKind::Call(Default::default())),
             value: Some(U256::from(1)),
@@ -1395,7 +1392,7 @@ mod tests {
     fn l1_cost_empty_input_returns_zero() {
         let cost = test_l1_block_info().calculate_tx_l1_cost_for_estimate(
             &[],
-            op_revm::OpSpecId::ARSIA,
+            op_evm2::OpSpecId::ARSIA,
             80,
         );
         assert_eq!(cost, U256::ZERO);
@@ -1403,7 +1400,7 @@ mod tests {
 
     #[test]
     fn l1_cost_large_calldata_exceeds_min_tx_size() {
-        let spec_id = op_revm::OpSpecId::ARSIA;
+        let spec_id = op_evm2::OpSpecId::ARSIA;
         // High-entropy data defeats FastLZ compression → exceeds MinTxSizeScaled
         let data: Vec<u8> =
             (0u16..4096).map(|i| (i.wrapping_mul(31).wrapping_add(7)) as u8).collect();
@@ -1421,7 +1418,7 @@ mod tests {
 
     #[test]
     fn l1_cost_regression_full_envelope_vs_calldata_only() {
-        let spec_id = op_revm::OpSpecId::ARSIA;
+        let spec_id = op_evm2::OpSpecId::ARSIA;
         let request =
             TransactionRequest { to: Some(TxKind::Call(Default::default())), ..Default::default() };
         let envelope =
@@ -1520,7 +1517,7 @@ mod tests {
         //   slot 3 baseFeeScalar     = 169019  (bytes 16..20)
         //          blobBaseFeeScalar = 4544124 (bytes 20..24)
         //   slot 7 l1_blob_base_fee  = 0x0344616e
-        let info = |token_ratio: u64| op_revm::L1BlockInfo {
+        let info = |token_ratio: u64| op_evm2::L1BlockInfo {
             l1_base_fee: U256::from(0x411e_5766u64),
             l1_base_fee_scalar: U256::from(169_019u64),
             l1_blob_base_fee: Some(U256::from(0x0344_616eu64)),
@@ -1541,7 +1538,7 @@ mod tests {
         let envelope_gas = U256::from(capped_gas_for_l1_envelope(request.gas));
         let envelope = test_unsigned_tx_envelope(&request, envelope_gas, Some(0), 0x3569128);
 
-        let spec_id = op_revm::OpSpecId::ARSIA;
+        let spec_id = op_evm2::OpSpecId::ARSIA;
         // 3231 = parent (pre-update, the bug); 3224 = target post-state (correct, matches geth).
         let cost_parent = info(3231).calculate_tx_l1_cost_for_estimate(&envelope, spec_id, 80);
         let cost_target = info(3224).calculate_tx_l1_cost_for_estimate(&envelope, spec_id, 80);
