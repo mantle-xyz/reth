@@ -1230,7 +1230,7 @@ where
             &self.base_fee_mismatches,
         )?;
         slice.next_block();
-        slice.apply_pre_execution_changes(
+        let pre = slice.apply_pre_execution_changes(
             &evm_config,
             evm_env,
             next_block_execution_ctx(&evm_config, &previous_header, &base),
@@ -1264,7 +1264,7 @@ where
             l1_block_info.clone(),
             state_overrides,
         );
-        pending_state_builder.write_system_call_overrides()?;
+        pending_state_builder.write_pre_execution_overrides(&pre)?;
 
         for (idx, (transaction, sender)) in txs_with_senders.into_iter().enumerate() {
             let tx_hash = transaction.tx_hash();
@@ -1378,7 +1378,7 @@ where
                 slice.next_block();
             }
             first_block = false;
-            slice.apply_pre_execution_changes(
+            let pre = slice.apply_pre_execution_changes(
                 &evm_config,
                 evm_env,
                 next_block_execution_ctx(&evm_config, &last_block_header, &assembled.base),
@@ -1419,7 +1419,7 @@ where
                 state_overrides,
             );
 
-            pending_state_builder.write_system_call_overrides()?;
+            pending_state_builder.write_pre_execution_overrides(&pre)?;
 
             for (idx, (transaction, sender)) in txs_with_senders.into_iter().enumerate() {
                 let tx_hash = transaction.tx_hash();

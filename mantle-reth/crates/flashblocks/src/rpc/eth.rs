@@ -25,7 +25,8 @@
 //! | `account_balances` | `eth_getBalance` |
 //!
 //! Nothing keeps the three in step, so do not assume they agree on a given
-//! account or slot. The EIP-4788 and EIP-2935 pre-execution writes are in both
+//! account or slot. All pre-execution writes (EIP-2935, EIP-4788 and, on Mantle
+//! Hoodi's `HoodiBvmUpgrade` activation block, the two predeploys) are in both
 //! the bundle and `state_overrides`; the bundle additionally carries the writes
 //! of a cached replay.
 //!

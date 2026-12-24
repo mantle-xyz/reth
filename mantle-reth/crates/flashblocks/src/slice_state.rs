@@ -56,13 +56,16 @@ where
     /// the executor is not `Send`, and the per-transaction route needs it nowhere else.
     ///
     /// The block state starts from what the executor wrote, so this must come first in
-    /// the block.
+    /// the block. Returns those writes alone, for
+    /// [`PendingStateBuilder::write_pre_execution_overrides`].
+    ///
+    /// [`PendingStateBuilder::write_pre_execution_overrides`]: crate::PendingStateBuilder::write_pre_execution_overrides
     pub(crate) fn apply_pre_execution_changes(
         &mut self,
         evm_config: &OpEvmConfig,
         evm_env: OpEvmEnv,
         ctx: OpBlockExecutionCtx,
-    ) -> Result<()> {
+    ) -> Result<BundleState> {
         let factory = evm_config.block_executor_factory();
         let evm = evm_config.evm_with_env(&mut self.db, evm_env);
         let mut executor = factory.create_executor(evm, ctx);
@@ -74,7 +77,7 @@ where
         drop(executor);
         self.block = block;
         self.merge(cache);
-        Ok(())
+        Ok(self.block.clone().into_bundle())
     }
 
     /// Folds the accepted writes of a slice's EVM into the carried cache.

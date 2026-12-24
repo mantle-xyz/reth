@@ -6,16 +6,12 @@ use alloy_consensus::{
     Block, Header, TxReceipt,
     transaction::{Recovered, TransactionMeta},
 };
-use alloy_eips::{
-    Encodable2718,
-    eip2935::{HISTORY_SERVE_WINDOW, HISTORY_STORAGE_ADDRESS},
-    eip4788::BEACON_ROOTS_ADDRESS,
-};
+use alloy_eips::Encodable2718;
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256};
 use alloy_rpc_types_eth::{TransactionTrait, state::StateOverride};
 use evm2::{
     TxResultWithState,
-    block::BlockState,
+    block::{BlockState, BundleState},
     evm::{AccountChanges, Cache, PendingState},
 };
 use op_alloy_consensus::OpTxEnvelope;
@@ -33,9 +29,6 @@ use reth_optimism_rpc::OpReceiptBuilder;
 use reth_rpc_convert::transaction::ConvertReceiptInput;
 
 use crate::{ExecutionError, PendingBlocks, StateProcessorError, UnifiedReceiptBuilder};
-
-/// Length of the EIP-4788 beacon roots ring buffer, hardcoded in the contract.
-const BEACON_ROOTS_HISTORY_BUFFER_LENGTH: u64 = 8191;
 
 /// Result of executing or fetching a cached pending transaction.
 #[derive(Debug, Clone)]
@@ -178,41 +171,63 @@ where
         }
     }
 
-    /// Copies the slots the EIP-2935 / EIP-4788 system calls wrote into the pending overrides.
+    /// Copies a block's pre-execution changes into the pending overrides, so pending calls
+    /// see what `eth_getCode` / `eth_getStorageAt` read from the bundle.
     ///
-    /// The calls themselves run once per block on an op-evm2 executor before this builder
-    /// exists (`apply_pre_execution_changes`, which also skips OP Canyon's create2-deployer on
-    /// Mantle); their writes are already in the carried state this EVM reads.
-    pub fn write_system_call_overrides(&mut self) -> Result<(), StateProcessorError> {
-        let spec = self.receipt_builder.chain_spec();
-        let number: u64 = self.pending_block.number;
-        let timestamp: u64 = self.pending_block.timestamp;
-        let mut slots = Vec::new();
-        if number != 0 && spec.is_prague_active_at_timestamp(timestamp) {
-            let slot = (number - 1) % HISTORY_SERVE_WINDOW as u64;
-            slots.push((HISTORY_STORAGE_ADDRESS, U256::from(slot)));
-        }
-        if number != 0 && spec.is_cancun_active_at_timestamp(timestamp) {
-            let timestamp_slot = U256::from(timestamp % BEACON_ROOTS_HISTORY_BUFFER_LENGTH);
-            slots.push((BEACON_ROOTS_ADDRESS, timestamp_slot));
-            slots.push((
-                BEACON_ROOTS_ADDRESS,
-                timestamp_slot + U256::from(BEACON_ROOTS_HISTORY_BUFFER_LENGTH),
-            ));
-        }
-        for (address, slot) in slots {
-            let value = self
-                .evm
-                .state_db_mut()
-                .get_storage(&address, &slot)
-                .map_err(|e| ExecutionError::EvmEnv(e.to_string()))?;
+    /// `pre` is the bundle [`SliceState::apply_pre_execution_changes`] returned: everything
+    /// op-evm2's executor wrote before the first transaction, which on Mantle is the
+    /// EIP-2935 and EIP-4788 system calls plus, on Mantle Hoodi's `HoodiBvmUpgrade`
+    /// activation block, the two predeploys' code (no create2 deployer). Written
+    /// generically, so whatever the executor adds there later follows without a list of
+    /// slots to keep in step. Only changed values go in: a system call that rewrites a
+    /// slot's current value leaves no entry, and pending calls read that value from the
+    /// parent state.
+    ///
+    /// [`SliceState::apply_pre_execution_changes`]: crate::slice_state::SliceState::apply_pre_execution_changes
+    pub fn write_pre_execution_overrides(
+        &mut self,
+        pre: &BundleState,
+    ) -> Result<(), StateProcessorError> {
+        for (&address, account) in &pre.state {
+            let Some(info) = account.info.as_ref() else {
+                if account.original_info.is_some() {
+                    // Pre-execution never deletes an account: refuse rather than serve a
+                    // pending view the executor would not produce.
+                    return Err(ExecutionError::EvmEnv(format!(
+                        "pre-execution changes deleted account {address}"
+                    ))
+                    .into());
+                }
+                // Absent before and after: a system call brushed an empty address.
+                continue;
+            };
+            let entry = self.state_overrides.entry(address).or_default();
+            let original = account.original_info.as_ref();
+            if account.is_contract_changed() {
+                let code = info
+                    .code
+                    .clone()
+                    .or_else(|| pre.bytecode(&info.code_hash))
+                    .map(|code| code.original_bytes())
+                    .unwrap_or_default();
+                entry.code = Some(code);
+            }
+            if original.map(|o| o.balance) != Some(info.balance) {
+                entry.balance = Some(info.balance);
+            }
+            if original.map(|o| o.nonce) != Some(info.nonce) {
+                entry.nonce = Some(info.nonce);
+            }
             write_storage_override(
                 &mut self.state_overrides,
                 address,
-                [(B256::from(slot), B256::from(value))],
+                account
+                    .storage
+                    .iter()
+                    .filter(|(_, slot)| slot.is_changed())
+                    .map(|(&key, slot)| (B256::from(key), B256::from(slot.present_value))),
             );
         }
-
         Ok(())
     }
 
