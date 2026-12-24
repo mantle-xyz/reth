@@ -623,6 +623,19 @@ fn preconf_admission(
     Admission::Admit
 }
 
+/// The block gas the preconf admission gate counts as already used: the
+/// pre-refund total (`cumulative_evm_gas_used`), not the canonical one.
+///
+/// The block executor checks each transaction's gas limit against the gas the
+/// EVM actually burned (`TransactionGasLimitMoreThanAvailableBlockGas`), and
+/// the pool arm's `is_tx_over_limits` reads the same counter. Gating preconf
+/// transactions on the post-refund total would let one through that the
+/// executor then fails as fatal. With no post-execution refund (Mantle today)
+/// the two totals are equal.
+fn block_gas_used_for_admission<T>(info: &ExecutionInfo<T>) -> u64 {
+    info.cumulative_evm_gas_used
+}
+
 /// Compose the existing DA/gas verdict with the shared RLP budget before dispatch.
 fn combined_preconf_admission(
     da_gas_admission: Admission,
@@ -1059,7 +1072,7 @@ where
     // (3) Block-capacity admission. Reads are `u64` copies → the immutable
     // borrow of `*info` ends before the `&mut info` closure below.
     let da_used = info.cumulative_da_bytes_used;
-    let gas_used = info.cumulative_gas_used;
+    let gas_used = block_gas_used_for_admission(info);
     let admission = combined_preconf_admission(
         preconf_admission(tx_da, tx_gas, da_used, gas_used, limits, source),
         // Constant `true` for the SDM refund flag, for the same reason the
