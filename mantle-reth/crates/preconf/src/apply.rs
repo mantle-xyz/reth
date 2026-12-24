@@ -15,20 +15,30 @@
 
 use crate::types::{PreconfError, PreconfReceipt};
 use alloy_consensus::TxReceipt;
-use alloy_evm::{Evm, block::TxResult};
 use alloy_primitives::{Address, Bloom, Bytes, Log, TxHash, U256};
 use alloy_sol_types::{Revert, SolError};
-use core::any::Any;
-use op_revm::OpHaltReason;
-use reth_evm::execute::{
-    BlockBuilder, BlockExecutionError, BlockExecutor, BlockValidationError, ExecutorTx, GasOutput,
+use evm2::{TxResultExt, interpreter::InstrStop, registry::HandlerError};
+use reth_evm::{
+    EvmEnv as _,
+    execute::{
+        BlockBuilder, BlockExecutionError, BlockExecutor, BlockTransactionResult as _,
+        BlockValidationError, ExecutorTx, GasOutput, InvalidTxError,
+    },
 };
-use reth_optimism_evm::PreRefundGasUsed;
+use reth_optimism_evm::{OpBlockExecutor, OpEvmEnv};
+use reth_optimism_primitives::OpPrimitives;
 use reth_payload_builder_primitives::PayloadBuilderError;
-use reth_revm::context::{
-    Block as _,
-    result::{ExecutionResult, HaltReason, InvalidTransaction, OutOfGasError},
-};
+
+/// The block builder of a preconf build: op-reth's own.
+pub trait OpBlockBuilder<'a>:
+    BlockBuilder<Primitives = OpPrimitives, Executor = OpBlockExecutor<'a>, EvmEnv = OpEvmEnv>
+{
+}
+
+impl<'a, B> OpBlockBuilder<'a> for B where
+    B: BlockBuilder<Primitives = OpPrimitives, Executor = OpBlockExecutor<'a>, EvmEnv = OpEvmEnv>
+{
+}
 
 /// Outcome of a failed preconf apply, classified so the caller can decide
 /// between rejecting a single commitment and aborting the whole build.
@@ -100,25 +110,7 @@ impl From<BuilderRejected> for PreconfError {
     }
 }
 
-/// The two figures revm's base-fee refusal does not carry.
-///
-/// `InvalidTransaction::GasPriceLessThanBasefee` is a unit variant: it says
-/// the fee cap was under the floor and nothing about either number. They are
-/// supplied by the caller, which holds both — the transaction and the block
-/// being built.
-#[derive(Debug, Clone, Copy)]
-pub struct FeeFacts {
-    /// The transaction's `max_fee_per_gas`.
-    pub tx_max_fee: u128,
-    /// Base fee of the block being built.
-    pub base_fee: u64,
-}
-
 /// What the transaction itself says, read before the apply consumes it.
-///
-/// `FeeFacts` is derived from this plus the block's own base fee, so the floor
-/// the EVM judges against and the price reported on the receipt are the same
-/// number.
 #[derive(Debug, Clone, Copy)]
 pub struct TxFacts {
     /// EIP-2718 transaction type byte.
@@ -152,13 +144,18 @@ impl TxFacts {
 }
 
 /// Classify an EVM transaction refusal — see [`BuilderRejected`].
-fn classify(error: &dyn alloy_evm::InvalidTxError, fees: FeeFacts) -> BuilderRejected {
-    match error.as_invalid_tx_err() {
-        Some(InvalidTransaction::LackOfFundForMaxFee { fee, balance }) => {
-            BuilderRejected::InsufficientFunds { balance: **balance, required: **fee }
+///
+/// The figures are the ones the EVM refused on, read off its own error.
+fn classify(error: &dyn InvalidTxError) -> BuilderRejected {
+    match error.as_any().downcast_ref() {
+        Some(HandlerError::InsufficientFunds { fee, balance }) => {
+            BuilderRejected::InsufficientFunds { balance: *balance, required: *fee }
         }
-        Some(InvalidTransaction::GasPriceLessThanBasefee) => {
-            BuilderRejected::BaseFeeTooLow { tx_max_fee: fees.tx_max_fee, base_fee: fees.base_fee }
+        Some(HandlerError::FeeCapLessThanBaseFee { max_fee_per_gas, base_fee }) => {
+            BuilderRejected::BaseFeeTooLow {
+                tx_max_fee: max_fee_per_gas.saturating_to(),
+                base_fee: base_fee.saturating_to(),
+            }
         }
         _ => BuilderRejected::Other(error.to_string()),
     }
@@ -190,25 +187,16 @@ fn classify(error: &dyn alloy_evm::InvalidTxError, fees: FeeFacts) -> BuilderRej
 /// against (`ExecutionInfo::is_tx_over_limits` reads `cumulative_evm_gas_used`
 /// and nothing else), so the caller has to fold it in separately; it equals
 /// `gas_used` whenever SDM refunds are off.
-pub fn apply_preconf_tx<B>(
+pub fn apply_preconf_tx<'a, B: OpBlockBuilder<'a>>(
     builder: &mut B,
-    tx: impl ExecutorTx<B::Executor>,
+    tx: impl ExecutorTx<OpBlockExecutor<'a>>,
     tx_hash: TxHash,
     block_height: u64,
     facts: TxFacts,
-) -> Result<(PreconfReceipt, u64), ApplyError>
-where
-    B: BlockBuilder,
-    <B::Executor as BlockExecutor>::Receipt: TxReceipt<Log = Log>,
-    <B::Executor as BlockExecutor>::Result: PreRefundGasUsed,
-{
-    // Read before the borrow the execution takes, and off the block being
-    // built rather than from the caller: it is the floor the EVM is about to
-    // judge against, so the two cannot disagree.
-    let fees = FeeFacts {
-        tx_max_fee: facts.max_fee_per_gas,
-        base_fee: builder.evm_mut().block().basefee(),
-    };
+) -> Result<(PreconfReceipt, u64), ApplyError> {
+    // Read off the block being built rather than from the caller: it is the
+    // floor the EVM judges against, so the two cannot disagree.
+    let base_fee = builder.evm_env().block_base_fee();
 
     let mut captured: Option<ExecOutcome> = None;
     // Pre-refund gas has to come off the result here: the `GasOutput` the
@@ -216,14 +204,13 @@ where
     // receipt exists the refund has already been folded in.
     let mut evm_gas_used = 0u64;
     let exec_result = builder.execute_transaction_with_result_closure(tx, |res| {
-        let ras = res.result();
-        captured = Some(exec_outcome(&ras.result));
+        captured = Some(exec_outcome(&res.result().result));
         evm_gas_used = res.evm_gas_used();
     });
     // Route the raw `BlockExecutionError` (variant intact) into the
     // classifier — stringifying here would erase both the InvalidTx-vs-fatal
     // distinction and the refusal's own reason.
-    let (gas, outcome) = interpret_apply_result(exec_result, captured, fees)?;
+    let (gas, outcome) = interpret_apply_result(exec_result, captured)?;
 
     // The executor pushed this transaction's receipt before returning, so the
     // last entry is ours. Nothing may await between the apply and this read.
@@ -246,7 +233,7 @@ where
             from: facts.from,
             to: facts.to,
             contract_address: facts.contract_address(),
-            effective_gas_price: facts.effective_gas_price(fees.base_fee),
+            effective_gas_price: facts.effective_gas_price(base_fee),
             // Overwritten by `apply_preconf_with_da`, which holds `limits.timestamp`
             // and the per-block `L1FeeCtx` this function does not have.
             block_timestamp: 0,
@@ -275,7 +262,6 @@ where
 fn interpret_apply_result(
     exec_result: Result<GasOutput, BlockExecutionError>,
     captured: Option<ExecOutcome>,
-    fees: FeeFacts,
 ) -> Result<(GasOutput, ExecOutcome), ApplyError> {
     match exec_result {
         Ok(gas) => captured.map(|outcome| (gas, outcome)).ok_or_else(|| {
@@ -285,7 +271,7 @@ fn interpret_apply_result(
             ApplyError::Fatal(BlockExecutionError::msg("BlockBuilder closure not invoked").into())
         }),
         Err(BlockExecutionError::Validation(BlockValidationError::InvalidTx { error, .. })) => {
-            Err(ApplyError::Rejected(classify(error.as_ref(), fees)))
+            Err(ApplyError::Rejected(classify(error.as_ref())))
         }
         // DB / header / fatal precompile / any other executor error — the
         // execution environment is untrustworthy. Surface as fatal so the
@@ -309,43 +295,26 @@ pub struct ExecOutcome {
     pub revert_data: Bytes,
 }
 
-/// Read [`ExecOutcome`] off a revm [`ExecutionResult`].
+/// Read [`ExecOutcome`] off the EVM's result.
 ///
-/// Pure function — no side effects. Generic over the halt-reason type so
-/// callers can pass either the stock revm `HaltReason` or the OP-stack
-/// `OpHaltReason`; the halt reason is mapped to op-geth-compatible text via
-/// [`GethHaltReason`] (e.g. out-of-gas → "out of gas") when the concrete type
-/// is recognized, else rendered via `Debug`.
-pub fn exec_outcome<H: core::fmt::Debug + 'static>(result: &ExecutionResult<H>) -> ExecOutcome {
-    match result {
-        ExecutionResult::Success { .. } => {
-            ExecOutcome { status: true, reason: String::new(), revert_data: Bytes::new() }
-        }
-        ExecutionResult::Revert { output, .. } => {
-            // Decode `Error(string)` → "execution reverted: <msg>", matching
-            // op-geth's `abi.UnpackRevert`. Panic/custom/raw reverts miss the
-            // selector → `Err` → bare "execution reverted".
-            let reason = match Revert::abi_decode(output.as_ref()) {
-                Ok(r) => format!("execution reverted: {}", r.reason),
-                Err(_) => "execution reverted".to_string(),
-            };
-            ExecOutcome { status: false, reason, revert_data: output.clone() }
-        }
-        ExecutionResult::Halt { reason, .. } => {
-            // Map to op-geth's vm-error text when the concrete halt type is
-            // known (production: OpHaltReason). `exec_outcome` is generic over
-            // the EVM's abstract HaltReason, so we downcast rather than thread
-            // a new trait bound through the (deliberately generic) builder
-            // path; unknown halt types keep their opaque Debug form.
-            let any = reason as &dyn Any;
-            let reason = any
-                .downcast_ref::<OpHaltReason>()
-                .map(|h| h.geth_halt_reason())
-                .or_else(|| any.downcast_ref::<HaltReason>().map(|h| h.geth_halt_reason()))
-                .unwrap_or_else(|| format!("{reason:?}"));
-            ExecOutcome { status: false, reason, revert_data: Bytes::new() }
-        }
+/// Pure function — no side effects. A halt is mapped to op-geth-compatible text via
+/// [`GethHaltReason`] (e.g. out-of-gas → "out of gas").
+pub fn exec_outcome<E>(result: &TxResultExt<E>) -> ExecOutcome {
+    if result.status {
+        return ExecOutcome { status: true, reason: String::new(), revert_data: Bytes::new() };
     }
+    if !result.stop.is_revert() {
+        let reason = result.stop.geth_halt_reason();
+        return ExecOutcome { status: false, reason, revert_data: Bytes::new() };
+    }
+    // Decode `Error(string)` → "execution reverted: <msg>", matching
+    // op-geth's `abi.UnpackRevert`. Panic/custom/raw reverts miss the
+    // selector → `Err` → bare "execution reverted".
+    let reason = match Revert::abi_decode(result.output.as_ref()) {
+        Ok(r) => format!("execution reverted: {}", r.reason),
+        Err(_) => "execution reverted".to_string(),
+    };
+    ExecOutcome { status: false, reason, revert_data: result.output.clone() }
 }
 
 /// Where this transaction sits in the block, read off the receipts the
@@ -391,46 +360,32 @@ where
 
 /// Renders a halt reason as an op-geth-compatible `reason` string.
 ///
-/// Mirrors revm-inspectors' callTracer text (`tracing::utils::fmt_error_msg`),
-/// which is how op-geth's `vm.Err*` messages read — so a preconf `reason` for
-/// e.g. an out-of-gas halt is "out of gas", matching op-geth. Variants that
-/// `fmt_error_msg` doesn't special-case fall back to `Debug`, exactly as the
-/// callTracer does.
+/// The text of op-geth's `vm.Err*` messages, so a preconf `reason` for e.g. an out-of-gas halt is
+/// "out of gas". A variant without a text here is rendered by its `Debug` name. The table is the
+/// one of revm-inspectors' callTracer, which clients already see; evm2-inspectors' callTracer has a
+/// text for more variants (`StackUnderflow`: "stack underflow").
 pub trait GethHaltReason {
     /// The op-geth-style reason string for this halt.
     fn geth_halt_reason(&self) -> String;
 }
 
-impl GethHaltReason for HaltReason {
+impl GethHaltReason for InstrStop {
     fn geth_halt_reason(&self) -> String {
         match self {
-            Self::OutOfGas(OutOfGasError::Basic | OutOfGasError::Precompile) => "out of gas",
-            Self::OutOfGas(OutOfGasError::Memory) => "out of gas: out of memory",
-            Self::OutOfGas(OutOfGasError::MemoryLimit) => "out of gas: reach memory limit",
-            Self::OutOfGas(OutOfGasError::InvalidOperand) => "out of gas: invalid operand",
-            Self::OutOfGas(OutOfGasError::ReentrancySentry) => {
-                "out of gas: not enough gas for reentrancy sentry"
-            }
+            Self::OutOfGas | Self::PrecompileOOG => "out of gas",
+            Self::MemoryOOG => "out of gas: out of memory",
+            Self::MemoryLimitOOG => "out of gas: reach memory limit",
+            Self::InvalidOperandOOG => "out of gas: invalid operand",
+            Self::ReentrancySentryOOG => "out of gas: not enough gas for reentrancy sentry",
             Self::OpcodeNotFound => "invalid opcode",
             Self::InvalidFEOpcode => "invalid opcode: INVALID",
             Self::InvalidJump => "invalid jump destination",
             Self::StackOverflow => "Out of stack",
             Self::PrecompileError => "precompiled failed",
             Self::OutOfFunds => "insufficient balance for transfer",
-            // Not special-cased by op-geth's callTracer either → opaque Debug.
             other => return format!("{other:?}"),
         }
         .to_string()
-    }
-}
-
-impl GethHaltReason for OpHaltReason {
-    fn geth_halt_reason(&self) -> String {
-        match self {
-            Self::Base(inner) => inner.geth_halt_reason(),
-            // OP-specific; no op-geth vm-error equivalent — keep the Debug form.
-            Self::FailedDeposit => format!("{self:?}"),
-        }
     }
 }
 
@@ -438,24 +393,29 @@ impl GethHaltReason for OpHaltReason {
 mod tests {
     use super::*;
     use alloy_primitives::{B256, Bytes, Log, LogData, address, b256, hex};
-    use reth_revm::context::result::{
-        EVMError, HaltReason, InvalidTransaction, OutOfGasError, Output, ResultGas, SuccessReason,
-    };
+    use evm2::{AnyError, DatabaseError, block::InternalBlockExecutionError};
+    use std::any::Any;
 
-    /// Dummy DB-error type for constructing `EVMError<DBError, _>` values in
-    /// the `interpret_apply_result` classification tests. Mirrors alloy-evm's
-    /// own `block::error` unit tests.
+    /// The result of a transaction that ended with `stop`.
+    fn result(stop: InstrStop, output: Bytes) -> TxResultExt {
+        TxResultExt { status: stop.is_success(), stop, output, ..Default::default() }
+    }
+
+    /// A refusal as the block executor reports it. evm2 does not export its own
+    /// type; `tests/evm_build.rs` covers that one.
     #[derive(Debug, thiserror::Error)]
-    #[error("dummy db error")]
-    struct DummyDbErr;
+    #[error(transparent)]
+    struct Refusal(HandlerError);
 
-    // revm 41 requires the DB error type of `EVMError` to carry this marker.
-    impl reth_revm::context::DBErrorMarker for DummyDbErr {}
+    impl InvalidTxError for Refusal {
+        fn as_any(&self) -> &(dyn Any + 'static) {
+            &self.0
+        }
+    }
 
-    fn gas(used: u64) -> ResultGas {
-        // total_gas_spent = used, no refund, no floor —
-        // `tx_gas_used()` returns `used`.
-        ResultGas::default().with_total_gas_spent(used)
+    /// The block executor's error for a transaction that the EVM refused.
+    fn refused(error: HandlerError) -> BlockExecutionError {
+        BlockValidationError::InvalidTx { hash: B256::ZERO, error: Box::new(Refusal(error)) }.into()
     }
 
     fn sample_log() -> Log {
@@ -532,12 +492,9 @@ mod tests {
 
     #[test]
     fn exec_outcome_success_has_status_true() {
-        let log = sample_log();
-        let result: ExecutionResult<HaltReason> = ExecutionResult::Success {
-            reason: SuccessReason::Return,
-            gas: gas(21_000),
-            logs: vec![log],
-            output: Output::Call(Bytes::new()),
+        let result = TxResultExt {
+            logs: vec![sample_log()],
+            ..result(InstrStop::Return, Bytes::from_static(b"output"))
         };
         let o = exec_outcome(&result);
         assert!(o.status);
@@ -548,12 +505,7 @@ mod tests {
     #[test]
     fn exec_outcome_revert_carries_revert_data_and_status_false() {
         let revert_payload = Bytes::from_static(&hex!("08c379a0"));
-        let result: ExecutionResult<HaltReason> = ExecutionResult::Revert {
-            gas: gas(30_000),
-            logs: vec![],
-            output: revert_payload.clone(),
-        };
-        let o = exec_outcome(&result);
+        let o = exec_outcome(&result(InstrStop::Revert, revert_payload.clone()));
         assert!(!o.status);
         // Bare `Error(string)` selector with no body is NOT decodable →
         // reason falls back to the plain string (matches op-geth's behavior
@@ -568,9 +520,7 @@ mod tests {
         // `require(false, "…")`) must surface as `execution reverted: <msg>`,
         // byte-for-byte matching op-geth's `abi.UnpackRevert` output.
         let payload = Bytes::from(Revert { reason: "allowance insufficient".into() }.abi_encode());
-        let result: ExecutionResult<HaltReason> =
-            ExecutionResult::Revert { gas: gas(30_000), logs: vec![], output: payload.clone() };
-        let o = exec_outcome(&result);
+        let o = exec_outcome(&result(InstrStop::Revert, payload.clone()));
         assert!(!o.status);
         assert_eq!(o.reason, "execution reverted: allowance insufficient");
         // Raw ABI bytes are still preserved verbatim for downstream consumers.
@@ -579,12 +529,7 @@ mod tests {
 
     #[test]
     fn exec_outcome_halt_formats_reason_and_status_false() {
-        let result: ExecutionResult<HaltReason> = ExecutionResult::Halt {
-            reason: HaltReason::OutOfGas(OutOfGasError::Basic),
-            gas: gas(50_000),
-            logs: vec![],
-        };
-        let o = exec_outcome(&result);
+        let o = exec_outcome(&result(InstrStop::OutOfGas, Bytes::new()));
         assert!(!o.status);
         // OOG halt reason is mapped to op-geth's text.
         assert_eq!(o.reason, "out of gas");
@@ -593,45 +538,26 @@ mod tests {
 
     #[test]
     fn geth_halt_reason_maps_variants_like_op_geth() {
-        assert_eq!(HaltReason::OutOfGas(OutOfGasError::Basic).geth_halt_reason(), "out of gas");
-        assert_eq!(
-            HaltReason::OutOfGas(OutOfGasError::Memory).geth_halt_reason(),
-            "out of gas: out of memory"
-        );
-        assert_eq!(HaltReason::OpcodeNotFound.geth_halt_reason(), "invalid opcode");
-        assert_eq!(HaltReason::InvalidJump.geth_halt_reason(), "invalid jump destination");
-        assert_eq!(HaltReason::PrecompileError.geth_halt_reason(), "precompiled failed");
-        // Not special-cased → opaque Debug, same as op-geth's callTracer.
-        assert_eq!(HaltReason::StackUnderflow.geth_halt_reason(), "StackUnderflow");
-        // OP wrapper: Base delegates; FailedDeposit keeps its Debug form.
-        assert_eq!(
-            OpHaltReason::Base(HaltReason::OutOfGas(OutOfGasError::Basic)).geth_halt_reason(),
-            "out of gas"
-        );
-        assert_eq!(OpHaltReason::FailedDeposit.geth_halt_reason(), "FailedDeposit");
-    }
-
-    /// `exec_outcome` is generic over the halt-reason type `H`. Stock revm
-    /// callers use `HaltReason`; op-stack callers use `OpHaltReason` (which
-    /// adds the `FailedDeposit` variant on top of `Base(HaltReason)`). Lock
-    /// the op-stack instantiation so a future breaking change to
-    /// `OpHaltReason` (renaming `FailedDeposit`, removing `Debug`, etc.)
-    /// gets caught at build time instead of at devnet.
-    #[test]
-    fn exec_outcome_generic_over_op_halt_reason() {
-        use op_revm::OpHaltReason;
-        let result: ExecutionResult<OpHaltReason> = ExecutionResult::Halt {
-            reason: OpHaltReason::FailedDeposit,
-            gas: gas(50_000),
-            logs: vec![],
-        };
-        let o = exec_outcome(&result);
-        assert!(!o.status);
-        assert!(
-            o.reason.contains("FailedDeposit"),
-            "expected 'FailedDeposit' in reason, got {}",
-            o.reason
-        );
+        for (stop, reason) in [
+            (InstrStop::OutOfGas, "out of gas"),
+            (InstrStop::PrecompileOOG, "out of gas"),
+            (InstrStop::MemoryOOG, "out of gas: out of memory"),
+            (InstrStop::MemoryLimitOOG, "out of gas: reach memory limit"),
+            (InstrStop::InvalidOperandOOG, "out of gas: invalid operand"),
+            (InstrStop::ReentrancySentryOOG, "out of gas: not enough gas for reentrancy sentry"),
+            (InstrStop::OpcodeNotFound, "invalid opcode"),
+            (InstrStop::InvalidFEOpcode, "invalid opcode: INVALID"),
+            (InstrStop::InvalidJump, "invalid jump destination"),
+            (InstrStop::StackOverflow, "Out of stack"),
+            (InstrStop::PrecompileError, "precompiled failed"),
+            (InstrStop::OutOfFunds, "insufficient balance for transfer"),
+            // The rest are rendered by name.
+            (InstrStop::StackUnderflow, "StackUnderflow"),
+            (InstrStop::NotActivated, "NotActivated"),
+            (InstrStop::CreateContractSizeLimit, "CreateContractSizeLimit"),
+        ] {
+            assert_eq!(stop.geth_halt_reason(), reason);
+        }
     }
 
     fn sample_outcome() -> ExecOutcome {
@@ -644,7 +570,7 @@ mod tests {
     #[test]
     fn interpret_apply_result_ok_with_captured_returns_receipt() {
         let outcome = sample_outcome();
-        let out = interpret_apply_result(Ok(GasOutput::new(21_000)), Some(outcome.clone()), fees());
+        let out = interpret_apply_result(Ok(GasOutput::new(21_000, 0)), Some(outcome.clone()));
         let (gas, got) = out.expect("ok path returns the captured outcome");
         assert_eq!(gas.tx_gas_used(), 21_000);
         assert_eq!(got, outcome);
@@ -656,7 +582,7 @@ mod tests {
     /// build) rather than a per-tx rejection based on our own bug.
     #[test]
     fn interpret_apply_result_ok_without_captured_returns_fatal() {
-        match interpret_apply_result(Ok(GasOutput::new(21_000)), None, fees()) {
+        match interpret_apply_result(Ok(GasOutput::new(21_000, 0)), None) {
             Err(ApplyError::Fatal(_)) => {}
             other => panic!("expected Fatal, got {other:?}"),
         }
@@ -668,43 +594,26 @@ mod tests {
     /// cause is carried to the client.
     #[test]
     fn interpret_apply_result_invalid_tx_is_rejected_with_message() {
-        let err = BlockExecutionError::evm(
-            EVMError::<DummyDbErr, InvalidTransaction>::Transaction(
-                InvalidTransaction::NonceTooLow { tx: 1, state: 2 },
-            ),
-            B256::ZERO,
-        );
-        match interpret_apply_result(Err(err), None, fees()) {
+        let err = refused(HandlerError::InvalidNonce { expected: 2, got: 1 });
+        match interpret_apply_result(Err(err), None) {
             Err(ApplyError::Rejected(BuilderRejected::Other(msg))) => {
-                assert!(!msg.is_empty(), "rejection must carry the concrete cause");
+                assert_eq!(msg, "invalid nonce: expected 2, got 1");
             }
             other => panic!("expected Rejected(Other), got {other:?}"),
         }
     }
 
-    /// The fee figures the caller contributes — see [`FeeFacts`].
-    fn fees() -> FeeFacts {
-        FeeFacts { tx_max_fee: 500_000_000, base_fee: 1_000_000_000 }
-    }
-
-    fn invalid_tx(err: InvalidTransaction) -> BlockExecutionError {
-        BlockExecutionError::evm(
-            EVMError::<DummyDbErr, InvalidTransaction>::Transaction(err),
-            B256::ZERO,
-        )
-    }
-
-    /// revm already knows both figures for a balance refusal, so they are read
+    /// The EVM already knows both figures for a balance refusal, so they are read
     /// off the error rather than recomputed — a second computation here could
     /// disagree with the one that actually refused the transaction.
     #[test]
     fn a_balance_refusal_carries_the_evms_own_figures() {
-        let err = invalid_tx(InvalidTransaction::LackOfFundForMaxFee {
-            fee: Box::new(U256::from(150u64)),
-            balance: Box::new(U256::from(100u64)),
+        let err = refused(HandlerError::InsufficientFunds {
+            fee: U256::from(150u64),
+            balance: U256::from(100u64),
         });
 
-        match interpret_apply_result(Err(err), None, fees()) {
+        match interpret_apply_result(Err(err), None) {
             Err(ApplyError::Rejected(BuilderRejected::InsufficientFunds { balance, required })) => {
                 assert_eq!(balance, U256::from(100u64));
                 assert_eq!(required, U256::from(150u64));
@@ -713,14 +622,15 @@ mod tests {
         }
     }
 
-    /// `GasPriceLessThanBasefee` is a unit variant — it says *that* the fee cap
-    /// was under the floor and nothing about either number. Both come from the
-    /// caller, which holds the transaction and the block being built.
+    /// The same for a fee cap under the base fee.
     #[test]
-    fn a_base_fee_refusal_takes_its_figures_from_the_caller() {
-        let err = invalid_tx(InvalidTransaction::GasPriceLessThanBasefee);
+    fn a_base_fee_refusal_carries_the_evms_own_figures() {
+        let err = refused(HandlerError::FeeCapLessThanBaseFee {
+            max_fee_per_gas: U256::from(500_000_000u64),
+            base_fee: U256::from(1_000_000_000u64),
+        });
 
-        match interpret_apply_result(Err(err), None, fees()) {
+        match interpret_apply_result(Err(err), None) {
             Err(ApplyError::Rejected(BuilderRejected::BaseFeeTooLow { tx_max_fee, base_fee })) => {
                 assert_eq!(tx_max_fee, 500_000_000);
                 assert_eq!(base_fee, 1_000_000_000);
@@ -770,36 +680,38 @@ mod tests {
     #[test]
     fn interpret_apply_result_invalid_tx_takes_precedence_over_captured() {
         let outcome = sample_outcome();
-        let err = BlockExecutionError::evm(
-            EVMError::<DummyDbErr, InvalidTransaction>::Transaction(
-                InvalidTransaction::NonceTooLow { tx: 1, state: 2 },
-            ),
-            B256::ZERO,
-        );
-        let out = interpret_apply_result(Err(err), Some(outcome), fees());
+        let err = refused(HandlerError::InvalidNonce { expected: 2, got: 1 });
+        let out = interpret_apply_result(Err(err), Some(outcome));
         assert!(
             matches!(out, Err(ApplyError::Rejected(_))),
             "Err path must ignore captured outcome, got {out:?}"
         );
     }
 
-    /// A fatal, non-tx-specific executor error — here `EVMError::Custom`
-    /// (which alloy-evm routes into `Internal(EVM)`, the bucket for
-    /// database / header / fatal-precompile failures) — must classify as
-    /// `Fatal` so the caller aborts the whole build instead of silently
-    /// dropping the commitment — the same thing the pool arm does with this
-    /// class. Collapsing it into `BuilderRejected` would end the commitment
-    /// on an error that says nothing about the transaction.
+    /// A fatal, non-tx-specific executor error — a failed database read, or a
+    /// fatal execution error — must classify as `Fatal` so the caller aborts
+    /// the whole build instead of silently dropping the commitment — the same
+    /// thing the pool arm does with this class. Collapsing it into
+    /// `BuilderRejected` would end the commitment on an error that says nothing
+    /// about the transaction.
     #[test]
     fn interpret_apply_result_internal_evm_error_is_fatal() {
-        let err = BlockExecutionError::evm(
-            EVMError::<DummyDbErr, InvalidTransaction>::Custom("db unavailable".into()),
-            B256::ZERO,
-        );
-        assert!(
-            matches!(interpret_apply_result(Err(err), None, fees()), Err(ApplyError::Fatal(_))),
-            "Internal(EVM) executor error must be Fatal"
-        );
+        let database = || {
+            let error = DatabaseError::new(AnyError::from("db unavailable"), false);
+            AnyError::new(HandlerError::Database(error))
+        };
+        let precompile = AnyError::new(HandlerError::Fatal(AnyError::from("precompile failed")));
+        let hash = B256::ZERO;
+        for error in [
+            BlockExecutionError::from(InternalBlockExecutionError::EVM { hash, error: database() }),
+            InternalBlockExecutionError::EVM { hash, error: precompile }.into(),
+            // Not every one is an `Internal`: evm2 reports a database error that
+            // is not marked as fatal as a `Validation`, but not as an `InvalidTx`.
+            BlockValidationError::EVM { hash, error: database() }.into(),
+        ] {
+            let out = interpret_apply_result(Err(error), None);
+            assert!(matches!(out, Err(ApplyError::Fatal(_))), "must be Fatal, got {out:?}");
+        }
     }
 
     /// A non-validation `Internal(Other)` executor error is likewise fatal.
@@ -807,7 +719,7 @@ mod tests {
     fn interpret_apply_result_other_internal_error_is_fatal() {
         assert!(
             matches!(
-                interpret_apply_result(Err(BlockExecutionError::msg("boom")), None, fees()),
+                interpret_apply_result(Err(BlockExecutionError::msg("boom")), None),
                 Err(ApplyError::Fatal(_))
             ),
             "Internal(Other) executor error must be Fatal"
@@ -832,9 +744,7 @@ mod tests {
              0000000000000000000000000000000000000000000000000000000000000004\
              626f6f6d00000000000000000000000000000000000000000000000000000000"
         ));
-        let result: ExecutionResult<HaltReason> =
-            ExecutionResult::Revert { gas: gas(30_000), logs: vec![], output: payload.clone() };
-        let o = exec_outcome(&result);
+        let o = exec_outcome(&result(InstrStop::Revert, payload.clone()));
 
         // Full payload preserved (structural check, not just length).
         assert_eq!(o.revert_data, payload);
@@ -848,25 +758,22 @@ mod tests {
         );
     }
 
-    /// `exec_outcome`'s `Halt` branch renders `HaltReason` via
-    /// its `Debug` impl. Existing coverage only checks
-    /// `OutOfGas::Basic`; a Debug-format shift on other variants would
-    /// silently degrade log messages. Spot-check a few common variants
-    /// so upstream Debug drift trips a test.
+    /// A failed frame that keeps its gas (`OutOfFunds`, `CallTooDeep`) is not a
+    /// `REVERT` either: its reason names the stop, and it has no revert data.
     #[test]
     fn exec_outcome_halt_reason_covers_common_variants() {
-        for reason in [
-            HaltReason::OpcodeNotFound,
-            HaltReason::InvalidJump,
-            HaltReason::StackOverflow,
-            HaltReason::StackUnderflow,
-            HaltReason::PrecompileError,
+        for stop in [
+            InstrStop::OpcodeNotFound,
+            InstrStop::InvalidJump,
+            InstrStop::StackOverflow,
+            InstrStop::StackUnderflow,
+            InstrStop::PrecompileError,
+            InstrStop::OutOfFunds,
+            InstrStop::CallTooDeep,
         ] {
-            let result: ExecutionResult<HaltReason> =
-                ExecutionResult::Halt { reason: reason.clone(), gas: gas(50_000), logs: vec![] };
-            let o = exec_outcome(&result);
+            let o = exec_outcome(&result(stop, Bytes::from_static(b"output")));
             assert!(!o.status, "halt ⇒ status false");
-            assert!(!o.reason.is_empty(), "halt reason string must be non-empty for {reason:?}");
+            assert_eq!(o.reason, stop.geth_halt_reason());
             assert!(o.revert_data.is_empty(), "halt has no revert data");
         }
     }

@@ -111,7 +111,7 @@ The Mantle-only changes are not in `v2.12.1`:
 | `mantle-reth-rpc-ext` | The per-transaction `debug_traceBlock*` fallback, `eth_sendRawTransactionWithPreconf`, `eth_estimateTotalFee`, and overrides of `eth_simulateV1` and `eth_getProof`. The preconf response types and `DynPreconfHandler`, defined here in rc2, are for now in `mantle-reth-preconf` (`src/wire.rs`) and re-exported here, so that `mantle-reth-preconf` builds before `mantle-reth-flashblocks` is ported. They can move back once both that crate and this one compile. |
 | `mantle-reth-flashblocks-types` | The flashblock wire format, shared by the sequencer and RPC nodes. |
 | `mantle-reth-flashblocks` | Flashblock consumer: follows the sequencer's stream and serves the `pending` tag. |
-| `mantle-reth-preconf` | Sequencer side of preconfirmation: admission and RPC, the flashblock-producing payload builder, pool maintenance between slices. |
+| `mantle-reth-preconf` | Sequencer side of preconfirmation: admission and RPC, the flashblock-producing payload builder, pool maintenance between slices. A difference from rc2 on evm2: when the EVM refuses a transaction for a reason other than funds or base fee, the error message has evm2's text (`invalid nonce: expected 6, got 5`, before `nonce 5 too low, expected 6`); and a transaction sent straight to a precompile that fails is always `precompiled failed`, without the precompile's own message. |
 | `mantle-reth-ws-proxy` | Flashblock websocket fan-out proxy, shipped as its own image. |
 | `mantle-reth-integration-tests` | Integration tests. Out of the workspace on `dev/eip-8141`. |
 

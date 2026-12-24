@@ -1,6 +1,6 @@
 //! Mantle preconf-aware OP payload builder — forked from upstream's
 //! `OpPayloadBuilder`. The fork is required so preconf-tx apply and the
-//! ordinary block-build path can share the same in-flight `State<DB>`;
+//! ordinary block-build path can share the same in-flight state;
 //! a wrapper cannot deliver "RPC receipt bytes == sealed receipt bytes"
 //! because the applier would have no state channel to the inner OP
 //! builder.
