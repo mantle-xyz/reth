@@ -209,31 +209,17 @@ where
 
         let mut funds = None;
         if let Some(fee_cap) = mantle_estimate::fee_cap(request.as_ref()) {
-            // As `call.rs`: a balance the request's own override gives the caller wins.
-            let caller = request.as_ref().from.unwrap_or_default();
-            let balance = state.as_ref().and_then(|state| state.get(&caller)?.balance);
             let permit = self.acquire_permit().await?;
             let context = Arc::clone(&self.context);
             let tx = request.as_ref().clone();
+            let user_state = state.clone();
             let read = self
                 .inner
                 .spawn_with_state_at_block(at, move |this, mut db| {
                     let _permit = permit;
-                    // The preview's changes only: like `latest`, the request's overrides do not
-                    // reach the funds, except a balance it gives the caller.
-                    apply_state_overrides(context.state.clone(), &mut db)
-                        .map_err(EthApiError::from)
-                        .map_err(Eth::Error::from_eth_err)?;
                     let chain_spec = this.provider().chain_spec();
-                    preview_funds(
-                        &mut db,
-                        &tx,
-                        balance,
-                        &context.header,
-                        &context.l1_block_info,
-                        &*chain_spec,
-                    )
-                    .map_err(Eth::Error::from_eth_err)
+                    read_pending_funds(&mut db, &context, &tx, user_state.as_ref(), &*chain_spec)
+                        .map_err(Eth::Error::from_eth_err)
                 })
                 .await?;
             funds = Some((read, fee_cap));
@@ -245,6 +231,22 @@ where
         })
         .await
     }
+}
+
+/// The pre-estimate read of the pending path on the canonical parent `db`: the preview's changes
+/// (`context.state`) are applied, the request's own override (`user_state`) is not, except a
+/// balance it gives the caller, as `call.rs` does for `latest`.
+fn read_pending_funds<ExtDB: DynDatabase>(
+    db: &mut CacheDB<ExtDB>,
+    context: &PendingExecutionContext,
+    request: &TransactionRequest,
+    user_state: Option<&StateOverride>,
+    chain_spec: &impl OpHardforks,
+) -> Result<mantle_estimate::Funds, EthApiError> {
+    let caller = request.from.unwrap_or_default();
+    let balance = user_state.and_then(|state| state.get(&caller)?.balance);
+    apply_state_overrides(context.state.clone(), db)?;
+    preview_funds(db, request, balance, &context.header, &context.l1_block_info, chain_spec)
 }
 
 /// What `Funds::read` reads from `latest`'s block, taken from the preview: `db` holds the
@@ -763,6 +765,74 @@ mod tests {
             // Before Arsia at the preview tip: no L1 fees, as `Funds::read`.
             let before = preview_header(12_345_678, MANTLE_MAINNET_ARSIA_TIMESTAMP - 1);
             assert_eq!(read(&mut db, &transfer(), None, &before).l1_fees, None);
+        }
+
+        /// The entry's read: the request's own override reaches the funds only through the
+        /// caller's `balance`; a token ratio it overrides, or the caller's nonce and code, do not.
+        #[test]
+        fn a_user_override_reaches_the_pending_funds_only_through_the_callers_balance() {
+            let preview_ratio = U256::from(42u64);
+            let context = PendingExecutionContext {
+                base_block: B256::ZERO.into(),
+                header: SealedHeader::seal_slow(preview_header(30_000_000, POST_ARSIA)),
+                state: StateOverride::from_iter([
+                    (
+                        CALLER,
+                        AccountOverride {
+                            balance: Some(U256::from(1_000u64)),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        GAS_ORACLE_CONTRACT,
+                        AccountOverride::default().with_state_diff([(
+                            B256::from(TOKEN_RATIO_SLOT),
+                            B256::from(preview_ratio),
+                        )]),
+                    ),
+                ]),
+                l1_block_info: l1_block_info(),
+                block_hashes: Default::default(),
+            };
+            let user = StateOverride::from_iter([
+                (
+                    CALLER,
+                    AccountOverride::default()
+                        .with_balance(U256::from(5u64))
+                        .with_nonce(9)
+                        .with_code(vec![0x00]),
+                ),
+                (
+                    GAS_ORACLE_CONTRACT,
+                    AccountOverride::default().with_state_diff([(
+                        B256::from(TOKEN_RATIO_SLOT),
+                        B256::from(U256::from(99u64)),
+                    )]),
+                ),
+            ]);
+
+            let mut db = InMemoryDB::default();
+            let funds =
+                read_pending_funds(&mut db, &context, &transfer(), Some(&user), &*chain_spec())
+                    .unwrap();
+            assert_eq!(funds.balance, U256::from(5u64), "the caller's balance override wins");
+            let expected = L1BlockInfo { token_ratio: preview_ratio, ..l1_block_info() };
+            assert_eq!(funds.l1_fees, Some((expected, POST_ARSIA)), "the preview's token ratio");
+            assert_eq!(db.get_account(&CALLER).unwrap().unwrap().nonce, 0, "no user nonce");
+
+            // Without a balance in the override, the preview's balance.
+            let mut db = InMemoryDB::default();
+            let no_balance =
+                StateOverride::from_iter([(CALLER, AccountOverride::default().with_nonce(9))]);
+            let funds = read_pending_funds(
+                &mut db,
+                &context,
+                &transfer(),
+                Some(&no_balance),
+                &*chain_spec(),
+            )
+            .unwrap();
+            assert_eq!(funds.balance, U256::from(1_000u64));
         }
 
         #[tokio::test]
