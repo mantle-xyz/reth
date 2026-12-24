@@ -10,7 +10,7 @@ use reth_rpc_eth_api::{
 };
 use reth_rpc_eth_types::EthApiError;
 
-mod mantle_estimate;
+pub mod mantle_estimate;
 #[cfg(test)]
 mod mantle_tests;
 
@@ -28,6 +28,8 @@ where
         at: BlockId,
         overrides: EvmOverrides,
     ) -> Result<U256, Self::Error> {
+        // `mantle-reth-flashblocks` runs these steps on its preview for `pending`
+        // (`estimate_with_funds_checks`): keep the two in step.
         let (mut funds, mut allowance) = (None, None);
         if let Some(fee_cap) = mantle_estimate::fee_cap(request.as_ref()) {
             let caller = request.as_ref().from.unwrap_or_default();
