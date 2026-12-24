@@ -187,20 +187,23 @@ async fn trace_block_needs_the_debug_namespace() {
     .await;
 }
 
+/// A JSON-RPC quantity: a hex string, or a number.
+fn quantity(value: &Value) -> u64 {
+    match value {
+        Value::String(hex) => u64::from_str_radix(hex.trim_start_matches("0x"), 16).ok(),
+        other => other.as_u64(),
+    }
+    .unwrap_or_else(|| panic!("not a quantity: {value}"))
+}
+
 /// Removes the `index` of every log in a callTracer frame and its subcalls, returning the removed
-/// indexes in order. An index is a quantity: a hex string, or a number.
+/// indexes in order.
 fn take_log_indexes(frame: &mut Value) -> Vec<u64> {
     let mut indexes = Vec::new();
     if let Some(logs) = frame.get_mut("logs").and_then(Value::as_array_mut) {
         for log in logs {
             if let Some(index) = log.as_object_mut().and_then(|log| log.remove("index")) {
-                let index = match &index {
-                    Value::String(hex) => {
-                        u64::from_str_radix(hex.trim_start_matches("0x"), 16).ok()
-                    }
-                    other => other.as_u64(),
-                };
-                indexes.push(index.expect("a log index is a quantity"));
+                indexes.push(quantity(&index));
             }
         }
     }
@@ -215,9 +218,8 @@ fn take_log_indexes(frame: &mut Value) -> Vec<u64> {
 /// `debug_traceBlockByNumber` with callTracer returns one entry per transaction, with its hash,
 /// whose result is `debug_traceTransaction`'s for the same transaction (R11). The one difference
 /// is that log indexes run across the block (reth#28592, `set_next_log_index` in upstream's
-/// `trace_block_with`), so they are compared separately.
-///
-/// The index assertions follow upstream's source; check them against the first real run.
+/// `trace_block_with`), so they are compared separately, against the receipts' `logIndex`: the
+/// block's system transactions come first and may log too.
 #[tokio::test]
 async fn trace_block_call_tracer_matches_per_transaction_traces() {
     let chain_spec = mantle_test_chain_spec();
@@ -263,7 +265,26 @@ async fn trace_block_call_tracer_matches_per_transaction_traces() {
                 "one per transaction"
             );
 
-            let mut logs_before = 0u64;
+            // Each transaction's `logIndex`es, numbered across the block, from its receipt.
+            let receipts: Vec<Value> = client
+                .request("eth_getBlockReceipts", rpc_params![format!("{number:#x}")])
+                .await
+                .expect("eth_getBlockReceipts");
+            let receipt_log_indexes = |hash: B256| -> Vec<u64> {
+                let hash = format!("{hash:#x}");
+                let receipt = receipts
+                    .iter()
+                    .find(|receipt| receipt["transactionHash"] == hash)
+                    .expect("every transaction has a receipt");
+                receipt["logs"]
+                    .as_array()
+                    .expect("receipt logs")
+                    .iter()
+                    .map(|log| quantity(&log["logIndex"]))
+                    .collect()
+            };
+
+            let mut call_logs = 0;
             for hash in &hashes {
                 let mut in_block = entry(&traces, *hash)["result"].clone();
                 let mut alone: Value = client
@@ -275,14 +296,14 @@ async fn trace_block_call_tracer_matches_per_transaction_traces() {
                 take_log_indexes(&mut alone);
                 assert_eq!(in_block, alone, "the block trace of {hash} is its own trace");
 
-                // Log indexes continue from the logs of the transactions before it.
-                let count = block_indexes.len() as u64;
-                let expected: Vec<u64> = (logs_before..logs_before + count).collect();
+                // The block trace numbers logs across the block, as the receipts do.
+                let expected = receipt_log_indexes(*hash);
                 assert_eq!(block_indexes, expected, "log indexes of {hash} in the block trace");
-                logs_before += count;
+                call_logs += block_indexes.len();
             }
-            // Each call logged once, so the second call's log has index 1.
-            assert_eq!(logs_before, 2, "each call logs once");
+            // The deployment does not log and each call logs once, so the index check above
+            // compared two indexes, the second call's one above the first's.
+            assert_eq!(call_logs, 2, "each call logs once");
         },
     )
     .await;

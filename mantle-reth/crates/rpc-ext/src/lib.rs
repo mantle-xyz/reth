@@ -1658,14 +1658,19 @@ mod tests {
     }
 
     /// The funds checks' error reaches the caller with rc2's prefix and code, whichever path
-    /// (the pending entry or `OpEthApi::estimate_gas_at`) reported it.
+    /// (the pending entry or `OpEthApi::estimate_gas_at`) reported it. Built as at runtime:
+    /// `Funds::check_estimate` turns `MantleInsufficientFunds` into `EthApiError::InvalidParams`,
+    /// which reaches `estimate_gas_error` as an `OpEthApiError`.
     #[test]
     fn estimate_total_fee_keeps_the_funds_error_text() {
         let funds = mantle_reth_eth_api::MantleInsufficientFunds {
             total: U256::from(1_000_000u64),
             balance: U256::from(999_999u64),
         };
-        let error = estimate_gas_error(funds);
+        let runtime_error = reth_optimism_rpc::OpEthApiError::from(
+            reth_rpc_eth_types::EthApiError::InvalidParams(funds.to_string()),
+        );
+        let error = estimate_gas_error(runtime_error);
         assert_eq!(error.code(), -32000);
         assert_eq!(
             error.message(),
