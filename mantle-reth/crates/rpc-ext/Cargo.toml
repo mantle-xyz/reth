@@ -14,10 +14,9 @@ workspace = true
 [dependencies]
 # op-reth
 reth-optimism-rpc.workspace = true
-# `OpTransactionReceiptFields` — the 11 L1 fee fields, flattened onto the
-# preconf receipt so their shape matches `eth_getTransactionReceipt`.
-op-alloy-rpc-types.workspace = true
 mantle-reth-flashblocks.workspace = true
+# The preconf response types and `DynPreconfHandler`, re-exported from here.
+mantle-reth-preconf.workspace = true
 reth-optimism-evm.workspace = true
 reth-optimism-forks.workspace = true
 
@@ -55,6 +54,5 @@ async-trait.workspace = true
 
 # misc
 metrics.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

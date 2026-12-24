@@ -108,7 +108,7 @@ The Mantle-only changes are not in `v2.12.1`:
 | `mantle-reth-block-size` | The EIP-7934 block size budget for Mantle blocks from Osaka (Limb), shared by op-reth's payload builder and `mantle-reth-preconf`. |
 | `mantle-reth-chainspec` | Mantle mainnet, Sepolia and Hoodi chain specs. |
 | `mantle-reth-eth-api` | Eth API helpers: the Arsia gas estimation balance check, the state export hook. |
-| `mantle-reth-rpc-ext` | The per-transaction `debug_traceBlock*` fallback. |
+| `mantle-reth-rpc-ext` | The per-transaction `debug_traceBlock*` fallback, `eth_sendRawTransactionWithPreconf`, `eth_estimateTotalFee`, and overrides of `eth_simulateV1` and `eth_getProof`. The preconf response types and `DynPreconfHandler`, defined here in rc2, are for now in `mantle-reth-preconf` (`src/wire.rs`) and re-exported here, so that `mantle-reth-preconf` builds before `mantle-reth-flashblocks` is ported. They can move back once both that crate and this one compile. |
 | `mantle-reth-flashblocks-types` | The flashblock wire format, shared by the sequencer and RPC nodes. |
 | `mantle-reth-flashblocks` | Flashblock consumer: follows the sequencer's stream and serves the `pending` tag. |
 | `mantle-reth-preconf` | Sequencer side of preconfirmation: admission and RPC, the flashblock-producing payload builder, pool maintenance between slices. |

@@ -6,6 +6,7 @@
 //! - [`classifier::PreconfClassifier`] — the allowlists
 //! - [`commitments::Commitments`] — the record of every claim this node has made, owned by the fifo
 //! - [`types`] — common enums and error types
+//! - [`wire`] — the RPC response types, re-exported by `mantle-reth-rpc-ext`
 //! - [`preconf_tx_set::PreconfTxSet`] — the commitment truth source
 //! - [`apply`] — builder apply path interface
 //! - [`builder`] — forked OP payload-builder (async build loop + preconf dispatch)
@@ -29,6 +30,7 @@ pub mod rpc;
 pub mod service_builder;
 pub mod types;
 pub mod whitelist;
+pub mod wire;
 
 pub use admission::{AdmittedTx, DynAdmission, PreconfAdmission};
 pub use builder::{

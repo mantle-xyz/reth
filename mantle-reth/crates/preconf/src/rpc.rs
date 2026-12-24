@@ -1,10 +1,10 @@
 //! RPC entry point for `eth_sendRawTransactionWithPreconf`.
 //!
 //! [`PreconfRpcHandler`] is the local-sequencer implementation of the
-//! preconf flow. The wire-layer trait + the `MantleRpcExt::send_raw_…`
-//! method live in `mantle-reth-rpc-ext`; this module supplies the concrete
-//! handler that gets injected into `MantleRpcExt` when this node is acting
-//! as the sequencer with preconf enabled.
+//! preconf flow. The wire-layer trait is in [`crate::wire`] and the
+//! `MantleRpcExt::send_raw_…` method in `mantle-reth-rpc-ext`; this module
+//! supplies the concrete handler that gets injected into `MantleRpcExt` when
+//! this node is acting as the sequencer with preconf enabled.
 //!
 //! What is left here is the wait. Deciding whether a transaction may be
 //! queued — its type, the allowlist, the per-tx gas ceiling, the validator
@@ -31,9 +31,6 @@ use std::sync::Arc;
 use alloy_primitives::{Bytes, TxKind};
 use async_trait::async_trait;
 use jsonrpsee::{core::RpcResult, types::ErrorObject};
-use mantle_reth_rpc_ext::{
-    DynPreconfHandler, PreconfLog, PreconfStatus as WireStatus, PreconfTxEvent, PreconfTxReceipt,
-};
 use tokio::sync::oneshot;
 use tracing::{debug, warn};
 
@@ -41,6 +38,10 @@ use crate::{
     PreconfConfig, PreconfTxSet,
     admission::{AdmittedTx, DynAdmission},
     types::{PreconfError, PreconfReceipt, PreconfStatus},
+    wire::{
+        DynPreconfHandler, PreconfLog, PreconfStatus as WireStatus, PreconfTxEvent,
+        PreconfTxReceipt,
+    },
 };
 
 /// Generic preconf RPC handler. Constructed by the preconf `ServiceBuilder`
@@ -263,7 +264,7 @@ fn timeout_reply(
     }
 }
 
-// `DynPreconfHandler` is the dyn-safe trait declared in `rpc-ext`; this is
+// `DynPreconfHandler` is the dyn-safe trait `rpc-ext` calls; this is
 // the impl behind the `Arc<dyn DynPreconfHandler>` `MantleRpcExt` holds.
 #[async_trait]
 impl DynPreconfHandler for PreconfRpcHandler {
@@ -371,7 +372,6 @@ pub(crate) fn tx_kind_to_address(kind: TxKind) -> Option<alloy_primitives::Addre
 mod tests {
     use super::*;
     use alloy_primitives::{Address, B256, Bloom, Bytes as PrimBytes, Log, LogData};
-    use mantle_reth_rpc_ext::PreconfStatus as WireStatus;
     use std::collections::HashSet;
 
     use crate::{admission::AdmittedTx, classifier::PreconfClassifier};

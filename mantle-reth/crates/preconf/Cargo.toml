@@ -16,6 +16,8 @@ workspace = true
 # reports and the ones `eth_getTransactionReceipt` reports come from one place.
 reth-optimism-rpc.workspace = true
 op-alloy-rpc-types.workspace = true
+# Hex quantities in the response types (`wire.rs`).
+alloy-serde.workspace = true
 
 # The flashblock wire format, shared with the RPC-side consumer.
 mantle-reth-flashblocks-types.workspace = true
@@ -126,7 +128,6 @@ eyre.workspace = true
 serde_json = { workspace = true, features = ["std"] }
 
 # reth rpc / jsonrpsee — RPC handler returns `RpcResult<PreconfTxEvent>`.
-mantle-reth-rpc-ext.workspace = true
 jsonrpsee = { workspace = true, features = ["server", "macros"] }
 async-trait.workspace = true
 
