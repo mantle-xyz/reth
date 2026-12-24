@@ -57,14 +57,13 @@ use reth_chain_state::CanonStateNotification;
 use reth_chainspec::ChainSpecProvider;
 use reth_execution_types::BlockReceipts;
 use reth_optimism_forks::OpHardforks;
-use reth_optimism_rpc::OpEthApiError;
 use reth_primitives_traits::NodePrimitives;
 use reth_provider::{
     BlockHashReader, BlockIdReader, BlockNumReader, BlockReaderIdExt, CanonStateSubscriptions,
 };
 use reth_rpc::eth::{EthFilter, filter::EthFilterError};
 use reth_rpc_eth_api::{
-    EthApiTypes, EthFilterApiServer, RpcReceipt,
+    EthApiTypes, EthFilterApiServer, FromEthApiError, RpcReceipt,
     helpers::{EthBlocks, EthCall, EthState, EthTransactions, FullEthApi, LoadPendingBlock},
 };
 use reth_rpc_eth_types::EthApiError;
@@ -307,12 +306,8 @@ fn from_value<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> RpcRe
 
 impl<Eth, FB> EthApiOverrideServer for EthApiExt<Eth, FB>
 where
-    Eth: FullEthApi<NetworkTypes = Optimism, Error = OpEthApiError>
-        + LoadPendingBlock
-        + Clone
-        + Send
-        + Sync
-        + 'static,
+    Eth: FullEthApi<NetworkTypes = Optimism> + LoadPendingBlock + Clone + Send + Sync + 'static,
+    Eth::Error: FromEthApiError,
     Eth::Primitives: NodePrimitives<BlockHeader = Header>,
     Eth::Provider: ChainSpecProvider<ChainSpec: OpHardforks> + BlockReaderIdExt,
     FB: FlashblocksAPI + Send + Sync + 'static,
@@ -332,9 +327,8 @@ where
             return to_value(pending.get_latest_block(full)).map(Some);
         }
 
-        let block = EthBlocks::rpc_block(&self.eth_api, number.into(), full)
-            .await
-            .map_err(ErrorObjectOwned::from)?;
+        let block =
+            EthBlocks::rpc_block(&self.eth_api, number.into(), full).await.map_err(Into::into)?;
         block.map(to_value).transpose()
     }
 
@@ -566,9 +560,11 @@ where
                 .map(|(pending, _)| super::PendingExecutionContext::from_pending(&pending));
             if let Some(context) = context {
                 Metrics::rpc_estimate_gas().increment(1);
-                let overrides = context.overrides(overrides, block_overrides);
                 let api = super::PendingEthApi::new(self.eth_api.clone(), context);
-                return api.estimate_gas(transaction, overrides).await.map_err(Into::into);
+                return api
+                    .estimate_gas_with_funds_checks(transaction, overrides, block_overrides)
+                    .await
+                    .map_err(Into::into);
             }
         }
         EthCall::estimate_gas_at(

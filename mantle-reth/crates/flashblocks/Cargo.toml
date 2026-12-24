@@ -13,7 +13,6 @@ workspace = true
 
 [dependencies]
 mantle-reth-flashblocks-types.workspace = true
-mantle-reth-eth-api.workspace = true
 
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
@@ -70,4 +69,6 @@ alloy-op-hardforks.workspace = true
 # Only to prove `Metrics::init` actually pre-registers; see `metrics::tests`.
 metrics-exporter-prometheus = { workspace = true }
 mantle-reth-chainspec.workspace = true
+# `MantleInsufficientFunds`, for the pending estimate's expected messages.
+mantle-reth-eth-api.workspace = true
 rstest.workspace = true
