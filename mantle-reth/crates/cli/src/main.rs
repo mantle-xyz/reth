@@ -40,6 +40,9 @@ fn main() {
             info!(target: "reth::cli", "Launching Mantle node");
             let mut node = MantleNode::new(args.rollup.clone());
             // reth never passes this flag on to the `eth` API.
+            // EVM2-TODO: not compiled or run yet. Once this crate builds, check that
+            // `eth_sendRawTransactionSync` waits as long as the flag says, also with the flashblocks
+            // consumer on, and add a test that launches a node to `mantle-reth-integration-tests`.
             node.op_node.send_raw_transaction_sync_timeout =
                 Some(builder.config().rpc.rpc_send_raw_transaction_sync_timeout);
             let rollup = args.rollup.clone();
