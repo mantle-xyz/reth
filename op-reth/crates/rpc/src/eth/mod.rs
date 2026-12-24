@@ -537,6 +537,10 @@ pub struct OpEthApiBuilder {
     /// Seconds between two blocks, which dates the pending block. Without one, the pending block
     /// builder uses the chain's alloy-chains hint.
     block_time: Option<u64>,
+    /// `[MANTLE]` Longest wait of `eth_sendRawTransactionSync`. reth parses
+    /// `--rpc.send-raw-transaction-sync-timeout` but never hands it to the `eth` API
+    /// (paradigmxyz/reth#28009); drop this once that lands. `None` keeps reth's default.
+    send_raw_transaction_sync_timeout: Option<Duration>,
 }
 
 impl Default for OpEthApiBuilder {
@@ -556,6 +560,7 @@ impl OpEthApiBuilder {
             flashblock_consensus: false,
             retain_forwarded_txs: false,
             block_time: None,
+            send_raw_transaction_sync_timeout: None,
         }
     }
 
@@ -601,6 +606,15 @@ impl OpEthApiBuilder {
         self.block_time = block_time;
         self
     }
+
+    /// `[MANTLE]` With the longest wait of `eth_sendRawTransactionSync`.
+    pub const fn with_send_raw_transaction_sync_timeout(
+        mut self,
+        timeout: Option<Duration>,
+    ) -> Self {
+        self.send_raw_transaction_sync_timeout = timeout;
+        self
+    }
 }
 
 impl<N> EthApiBuilder<N> for OpEthApiBuilder
@@ -638,6 +652,7 @@ where
             flashblock_consensus,
             retain_forwarded_txs,
             block_time,
+            send_raw_transaction_sync_timeout,
             ..
         } = self;
         let rpc_converter =
@@ -695,8 +710,11 @@ where
 
         let pending_env_builder =
             OpPendingEnvBuilder::new(block_time, ctx.components.provider().chain_spec().chain());
-        let eth_api = ctx
-            .eth_api_builder()
+        let mut eth_api_builder = ctx.eth_api_builder();
+        if let Some(timeout) = send_raw_transaction_sync_timeout {
+            eth_api_builder = eth_api_builder.send_raw_transaction_sync_timeout(timeout);
+        }
+        let eth_api = eth_api_builder
             .with_rpc_converter(rpc_converter)
             .with_pending_env_builder(pending_env_builder)
             .build_inner();
