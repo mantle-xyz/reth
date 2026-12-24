@@ -76,18 +76,11 @@ impl<C: OpHardforks> UnifiedReceiptBuilder<C> {
 mod tests {
     use std::sync::Arc;
 
-    use alloy_consensus::Header;
     use alloy_primitives::{Address, B256, Bytes, Log, LogData, Signature, TxKind, U256, address};
+    use evm2::interpreter::InstrStop;
     use mantle_reth_chainspec::MANTLE_MAINNET;
     use op_alloy_consensus::TxDeposit;
-    use op_revm::OpHaltReason;
-    use reth_evm::ConfigureEvm;
     use reth_optimism_chainspec::OpChainSpec;
-    use reth_optimism_evm::OpEvmConfig;
-    use revm::{
-        context::result::{Output, ResultGas, SuccessReason},
-        database::InMemoryDB,
-    };
 
     use super::*;
 
@@ -133,40 +126,26 @@ mod tests {
         )
     }
 
-    fn create_success_result() -> ExecutionResult<OpHaltReason> {
-        ExecutionResult::Success {
-            reason: SuccessReason::Stop,
-            gas: ResultGas::default()
-                .with_total_gas_spent(21_000)
-                .with_refunded(0)
-                .with_floor_gas(0),
+    fn create_success_result() -> OpTxResult {
+        OpTxResult {
+            status: true,
+            total_gas_spent: 21_000,
+            stop: InstrStop::Stop,
             logs: vec![Log {
                 address: Address::ZERO,
                 data: LogData::new_unchecked(vec![], Bytes::new()),
             }],
-            output: Output::Call(Bytes::new()),
+            ..Default::default()
         }
     }
 
-    fn create_revert_result(gas_spent: u64) -> ExecutionResult<OpHaltReason> {
-        ExecutionResult::Revert {
-            gas: ResultGas::default()
-                .with_total_gas_spent(gas_spent)
-                .with_refunded(0)
-                .with_floor_gas(0),
-            logs: vec![],
-            output: Bytes::new(),
+    fn create_revert_result(gas_spent: u64) -> OpTxResult {
+        OpTxResult {
+            status: false,
+            total_gas_spent: gas_spent,
+            stop: InstrStop::Revert,
+            ..Default::default()
         }
-    }
-
-    fn create_test_evm(
-        chain_spec: Arc<OpChainSpec>,
-        db: &mut InMemoryDB,
-    ) -> impl Evm<HaltReason = OpHaltReason, DB = &mut InMemoryDB> + '_ {
-        let evm_config = OpEvmConfig::optimism(chain_spec);
-        let header = Header::default();
-        let evm_env = evm_config.evm_env(&header).expect("failed to create evm env");
-        evm_config.evm_with_env(db, evm_env)
     }
 
     #[test]
@@ -179,13 +158,8 @@ mod tests {
     #[test]
     fn test_build_legacy_receipt() {
         let spec = chain_spec();
-        let mut db = InMemoryDB::default();
-        let mut evm = create_test_evm(Arc::clone(&spec), &mut db);
-
         let builder = UnifiedReceiptBuilder::new(spec);
-        let receipt = builder
-            .build(&mut evm, &create_legacy_tx(), &create_success_result(), 21000, 0)
-            .expect("build should succeed");
+        let receipt = builder.build(&create_legacy_tx(), &create_success_result(), 21000, 0);
 
         let OpReceipt::Legacy(inner) = receipt else { panic!("expected legacy receipt") };
         assert!(inner.status.coerce_status());
@@ -196,13 +170,8 @@ mod tests {
     #[test]
     fn test_build_deposit_receipt() {
         let spec = chain_spec();
-        let mut db = InMemoryDB::default();
-        let mut evm = create_test_evm(Arc::clone(&spec), &mut db);
-
         let builder = UnifiedReceiptBuilder::new(spec);
-        let receipt = builder
-            .build(&mut evm, &create_deposit_tx(), &create_success_result(), 21000, 0)
-            .expect("build should succeed");
+        let receipt = builder.build(&create_deposit_tx(), &create_success_result(), 21000, 0);
 
         let OpReceipt::Deposit(deposit) = receipt else { panic!("expected deposit receipt") };
         assert!(deposit.inner.status.coerce_status());
@@ -212,14 +181,10 @@ mod tests {
     #[test]
     fn test_deposit_receipt_version_is_never_set() {
         let spec = chain_spec();
-        let mut db = InMemoryDB::default();
-        let mut evm = create_test_evm(Arc::clone(&spec), &mut db);
-
         let builder = UnifiedReceiptBuilder::new(spec);
         // Far past any OP fork activation; Mantle still leaves the field unset.
-        let receipt = builder
-            .build(&mut evm, &create_deposit_tx(), &create_success_result(), 21000, 2_000_000_000)
-            .expect("build should succeed");
+        let receipt =
+            builder.build(&create_deposit_tx(), &create_success_result(), 21000, 2_000_000_000);
 
         let OpReceipt::Deposit(deposit) = receipt else { panic!("expected deposit receipt") };
         assert_eq!(deposit.deposit_receipt_version, None);
@@ -228,13 +193,8 @@ mod tests {
     #[test]
     fn test_build_failed_transaction_receipt() {
         let spec = chain_spec();
-        let mut db = InMemoryDB::default();
-        let mut evm = create_test_evm(Arc::clone(&spec), &mut db);
-
         let builder = UnifiedReceiptBuilder::new(spec);
-        let receipt = builder
-            .build(&mut evm, &create_legacy_tx(), &create_revert_result(10_000), 10000, 0)
-            .expect("build should succeed");
+        let receipt = builder.build(&create_legacy_tx(), &create_revert_result(10_000), 10000, 0);
 
         let OpReceipt::Legacy(inner) = receipt else { panic!("expected legacy receipt") };
         assert!(!inner.status.coerce_status());

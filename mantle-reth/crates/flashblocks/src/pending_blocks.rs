@@ -824,15 +824,18 @@ mod tests {
     use alloy_consensus::{Eip658Value, Receipt, ReceiptWithBloom, Signed};
     use alloy_primitives::{Bloom, Bytes, Log as PrimitiveLog, LogData, Signature, TxKind};
     use alloy_rpc_types_eth::TransactionReceipt;
+    use evm2::{
+        block::bundle_state::{AccountStatus, BundleAccount, BundleBuilder},
+        bytecode::Bytecode,
+        evm::AccountInfo,
+    };
     use mantle_reth_flashblocks_types::MantleFlashblockMetadata;
     use op_alloy_consensus::{OpReceipt, OpTxEnvelope};
     use op_alloy_rpc_types::L1BlockInfo;
     use op_alloy_rpc_types_engine::{OpFlashblockPayloadBase, OpFlashblockPayloadDelta};
-    use revm::state::{AccountInfo, Bytecode};
-    use revm_database::states::{AccountStatus, BundleAccount, BundleBuilder};
 
-    // `HashMap` in this module is `imbl`'s; revm's bundle types want alloy's.
-    use alloy_primitives::map::HashMap as RevmMap;
+    // `HashMap` in this module is `imbl`'s; evm2's bundle types want alloy's.
+    use alloy_primitives::map::U256Map as RevmMap;
 
     use super::*;
 
@@ -1524,7 +1527,7 @@ mod tests {
         let address = Address::with_last_byte(0x11);
         let bundle = bundle_with_account(
             address,
-            Some(AccountInfo::from_bytecode(test_bytecode())),
+            Some(AccountInfo::default().with_nonce(1).with_code(test_bytecode())),
             AccountStatus::InMemoryChange,
         );
 

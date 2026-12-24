@@ -491,8 +491,7 @@ mod tests {
 
     #[test]
     fn storage_overrides_replace_or_patch_preview_storage() {
-        use alloy_evm::overrides::apply_state_overrides;
-        use revm::{Database, database::EmptyDB};
+        use evm2::evm::{EmptyDB, InMemoryDB};
 
         let context = context(AccountOverride {
             state_diff: Some(
@@ -512,7 +511,7 @@ mod tests {
             (AccountOverride::default().with_state([]), [0, 0, 0, 0]),
             (AccountOverride::default().with_state_diff([]), [7, 8, 0, 42]),
         ] {
-            let mut db = revm::database::State::builder().with_database(EmptyDB::default()).build();
+            let mut db = InMemoryDB::new(EmptyDB::default());
             apply_state_overrides(
                 StateOverride::from_iter([(
                     Address::ZERO,
@@ -529,7 +528,10 @@ mod tests {
                 .unwrap();
             apply_state_overrides(overrides, &mut db).unwrap();
             for (slot, value) in expected.into_iter().enumerate() {
-                assert_eq!(db.storage(Address::ZERO, U256::from(slot)).unwrap(), U256::from(value));
+                assert_eq!(
+                    db.get_storage(&Address::ZERO, &U256::from(slot)).unwrap(),
+                    U256::from(value)
+                );
             }
         }
     }
@@ -564,8 +566,8 @@ mod tests {
 
     #[test]
     fn conflicting_user_storage_overrides_still_fail_validation() {
-        use alloy_evm::overrides::{StateOverrideError, apply_state_overrides};
-        use revm::database::EmptyDB;
+        use evm2::evm::{EmptyDB, InMemoryDB};
+        use reth_rpc_eth_types::error::StateOverrideError;
 
         let context = context(AccountOverride::default());
         let user = AccountOverride::default().with_state([]).with_state_diff([]);
@@ -573,7 +575,7 @@ mod tests {
             .overrides(Some(StateOverride::from_iter([(Address::ZERO, user)])), None)
             .state
             .unwrap();
-        let mut db = revm::database::State::builder().with_database(EmptyDB::default()).build();
+        let mut db = InMemoryDB::new(EmptyDB::default());
         assert!(matches!(
             apply_state_overrides(overrides, &mut db),
             Err(StateOverrideError::BothStateAndStateDiff(Address::ZERO))
