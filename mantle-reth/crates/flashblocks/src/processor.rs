@@ -17,27 +17,28 @@ use alloy_consensus::{
 };
 use alloy_eips::{BlockNumberOrTag, Decodable2718};
 use alloy_network::TransactionResponse;
-use alloy_primitives::{Address, B256, BlockNumber};
+use alloy_primitives::{Address, B256, BlockNumber, U256};
 use alloy_rpc_types_engine::PayloadId;
 use alloy_rpc_types_eth::state::StateOverride;
 use arc_swap::ArcSwapOption;
+use evm2::evm::{CacheDB, Db};
 use futures::FutureExt;
 use mantle_reth_flashblocks_types::{FlashblockId, MantleFlashblockPayload};
 use op_alloy_consensus::OpTxEnvelope;
 use op_alloy_rpc_types_engine::OpFlashblockPayloadBase;
-use op_revm::OpSpecId;
 use rayon::prelude::*;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
-use reth_evm::{ConfigureEvm, EvmEnv};
+use reth_evm::{ConfigureEvm, EvmEnv as _, database::StateProviderDatabase};
 use reth_optimism_chainspec::OpChainSpec;
-use reth_optimism_evm::{OpEvmConfig, OpNextBlockEnvAttributes};
+use reth_optimism_evm::{
+    OpBlockExecutionCtx, OpEvmConfig, OpEvmEnv, OpNextBlockEnvAttributes, OpRethEvmTypes, OpTxEnv,
+    PostExecMode,
+};
 use reth_optimism_forks::OpHardforks;
 use reth_optimism_primitives::OpBlock;
 use reth_primitives_traits::RecoveredBlock;
-use reth_provider::{BlockReaderIdExt, StateProviderBox, StateProviderFactory};
-use reth_revm::{State, database::StateProviderDatabase};
-use reth_storage_api::{EvmStateProviderAdapter, StateProvider as _};
-use revm_database::states::bundle_state::BundleRetention;
+use reth_provider::{BlockReaderIdExt, StateProviderFactory};
+use reth_storage_api::StateProvider as _;
 use tokio::sync::{Mutex, broadcast::Sender, mpsc::UnboundedReceiver, oneshot};
 use tracing::{debug, error, info, instrument, warn};
 
@@ -47,6 +48,7 @@ use crate::{
     StateProcessorError,
     canonical::panic_message,
     metrics::Metrics,
+    slice_state::SliceState,
     validation::{
         CanonicalBlockReconciler, FlashblockSequenceValidator, IncomingBuild,
         ReconciliationStrategy, ReorgDetector, SequenceValidationResult, base_links_to_overlay,
@@ -54,11 +56,9 @@ use crate::{
     },
 };
 
-type PendingExecutionDb = State<StateProviderDatabase<EvmStateProviderAdapter<StateProviderBox>>>;
-
 #[derive(Debug)]
 struct LivePendingState {
-    db: PendingExecutionDb,
+    slice: SliceState,
     state_overrides: StateOverride,
 }
 
@@ -166,22 +166,20 @@ where
         *self.lock_live_state() = None;
     }
 
-    fn set_live_state(&self, db: PendingExecutionDb, state_overrides: StateOverride) {
-        *self.lock_live_state() = Some(LivePendingState { db, state_overrides });
+    fn set_live_state(&self, slice: SliceState, state_overrides: StateOverride) {
+        *self.lock_live_state() = Some(LivePendingState { slice, state_overrides });
     }
 
     fn publish_pending_blocks(
         &self,
         mut pending_blocks_builder: PendingBlocksBuilder,
-        mut db: PendingExecutionDb,
+        slice: SliceState,
         state_overrides: StateOverride,
     ) -> Result<Option<Arc<PendingBlocks>>> {
-        db.merge_transitions(BundleRetention::Reverts);
-
         // Every slice freezes a copy so the live database can keep mutating. The cost
         // grows with the overlay, so it is worth watching rather than assuming.
         let clone_started = Instant::now();
-        let bundle_state = db.bundle_state.clone();
+        let bundle_state = slice.snapshot();
         Metrics::bundle_state_clone_duration().record(clone_started.elapsed());
         Metrics::bundle_state_clone_size().record(bundle_state.size_hint() as f64);
 
@@ -211,7 +209,7 @@ where
             return Ok(None);
         }
 
-        self.set_live_state(db, state_overrides);
+        self.set_live_state(slice, state_overrides);
 
         Ok(Some(pending_blocks))
     }
@@ -1040,7 +1038,7 @@ where
         // transaction's writes. The caller drops the overlay on failure, so nothing
         // would read it anyway.
         let live_state = self.lock_live_state().take();
-        let Some(LivePendingState { mut db, state_overrides }) = live_state else {
+        let Some(LivePendingState { mut slice, state_overrides }) = live_state else {
             warn!(
                 message = "live pending state unavailable, falling back to full rebuild",
                 block_number = flashblock.metadata.block_number,
@@ -1062,13 +1060,18 @@ where
         let latest_block_header =
             BlockAssembler::refresh_same_block_header(&latest_header, &latest_block_flashblocks)?;
 
-        db.block_hashes.insert(latest_block_base.block_number - 1, latest_block_base.parent_hash);
+        slice
+            .db
+            .cache
+            .block_hashes
+            .insert(U256::from(latest_block_base.block_number - 1), latest_block_base.parent_hash);
 
         let evm_config = OpEvmConfig::optimism(self.client.chain_spec());
         let evm_env = evm_config
             .evm_env(&latest_header)
             .map_err(|e| ExecutionError::EvmEnv(e.to_string()))?;
-        let evm = evm_config.evm_with_env(db, evm_env);
+        let block_state = std::mem::take(&mut slice.block);
+        let evm = evm_config.evm_with_env(&mut slice.db, evm_env);
 
         let previous_block_transaction_count = prev_pending_blocks.latest_block_transaction_count();
         let pending_block = Block {
@@ -1113,6 +1116,7 @@ where
         let mut pending_state_builder = PendingStateBuilder::new(
             self.client.chain_spec(),
             evm,
+            block_state,
             pending_block,
             None,
             latest_block_l1_block_info.clone(),
@@ -1144,7 +1148,9 @@ where
             flashblock.diff.gas_used,
         );
         let latest_block_next_log_index = pending_state_builder.next_log_index();
-        let (db, state_overrides) = pending_state_builder.into_db_and_state_overrides();
+        let (cache, block_state, state_overrides) = pending_state_builder.finish();
+        slice.merge(cache);
+        slice.block = block_state;
         pending_blocks_builder.with_latest_block_context(
             latest_flashblock_tx_start,
             latest_block_base,
@@ -1153,7 +1159,7 @@ where
             latest_block_cumulative_gas_used,
             latest_block_next_log_index,
         );
-        self.publish_pending_blocks(pending_blocks_builder, db, state_overrides)
+        self.publish_pending_blocks(pending_blocks_builder, slice, state_overrides)
     }
 
     #[instrument(
@@ -1181,7 +1187,7 @@ where
         // transaction's writes. The caller drops the overlay on failure, so nothing
         // would read it anyway.
         let live_state = self.lock_live_state().take();
-        let Some(LivePendingState { mut db, state_overrides }) = live_state else {
+        let Some(LivePendingState { mut slice, state_overrides }) = live_state else {
             warn!(
                 message = "live pending state unavailable, falling back to full rebuild",
                 block_number = flashblock.metadata.block_number,
@@ -1213,7 +1219,7 @@ where
             body: assembled_block.body,
         };
 
-        db.block_hashes.insert(base.block_number - 1, base.parent_hash);
+        slice.db.cache.block_hashes.insert(U256::from(base.block_number - 1), base.parent_hash);
 
         let evm_config = OpEvmConfig::optimism(self.client.chain_spec());
         let evm_env = next_block_evm_env(
@@ -1223,7 +1229,14 @@ where
             flashblock.payload_id,
             &self.base_fee_mismatches,
         )?;
-        let evm = evm_config.evm_with_env(db, evm_env);
+        slice.next_block();
+        slice.apply_pre_execution_changes(
+            &evm_config,
+            evm_env,
+            next_block_execution_ctx(&evm_config, &previous_header, &base),
+        )?;
+        let block_state = std::mem::take(&mut slice.block);
+        let evm = evm_config.evm_with_env(&mut slice.db, evm_env);
 
         let recovery_start = Instant::now();
         let txs_with_senders: Vec<(OpTxEnvelope, Address)> = pending_block
@@ -1245,13 +1258,13 @@ where
         let mut pending_state_builder = PendingStateBuilder::new(
             self.client.chain_spec(),
             evm,
+            block_state,
             pending_block,
             None,
             l1_block_info.clone(),
             state_overrides,
         );
-        pending_state_builder
-            .apply_pre_execution_changes(base.parent_hash, Some(base.parent_beacon_block_root))?;
+        pending_state_builder.write_system_call_overrides()?;
 
         for (idx, (transaction, sender)) in txs_with_senders.into_iter().enumerate() {
             let tx_hash = transaction.tx_hash();
@@ -1273,7 +1286,9 @@ where
             flashblock.diff.gas_used,
         );
         let latest_block_next_log_index = pending_state_builder.next_log_index();
-        let (db, state_overrides) = pending_state_builder.into_db_and_state_overrides();
+        let (cache, block_state, state_overrides) = pending_state_builder.finish();
+        slice.merge(cache);
+        slice.block = block_state;
         pending_blocks_builder.with_latest_block_context(
             prev_pending_blocks.pending_transaction_count(),
             base,
@@ -1283,7 +1298,7 @@ where
             latest_block_next_log_index,
         );
 
-        self.publish_pending_blocks(pending_blocks_builder, db, state_overrides)
+        self.publish_pending_blocks(pending_blocks_builder, slice, state_overrides)
     }
 
     #[instrument(level = "debug", skip_all, fields(num_flashblocks = flashblocks.len()))]
@@ -1322,7 +1337,8 @@ where
             StateProviderDatabase::new(state_provider.into_evm_state_provider());
         let mut pending_blocks_builder = PendingBlocksBuilder::new();
 
-        let mut db = State::builder().with_database(state_provider_db).with_bundle_update().build();
+        let mut slice = SliceState::new(CacheDB::new(Db::new(state_provider_db)));
+        let mut first_block = true;
 
         let mut state_overrides =
             prev_pending_blocks.as_ref().map_or_else(StateOverride::default, |pending_blocks| {
@@ -1346,8 +1362,10 @@ where
             let latest_block_l1_block_info = l1_block_info.clone();
             let latest_block_transaction_count = assembled.block.body.transactions.len();
 
-            db.block_hashes
-                .insert(latest_block_base.block_number - 1, latest_block_base.parent_hash);
+            slice.db.cache.block_hashes.insert(
+                U256::from(latest_block_base.block_number - 1),
+                latest_block_base.parent_hash,
+            );
 
             let evm_env = next_block_evm_env(
                 &evm_config,
@@ -1356,7 +1374,17 @@ where
                 flashblocks[0].payload_id,
                 &self.base_fee_mismatches,
             )?;
-            let evm = evm_config.evm_with_env(db, evm_env);
+            if !first_block {
+                slice.next_block();
+            }
+            first_block = false;
+            slice.apply_pre_execution_changes(
+                &evm_config,
+                evm_env,
+                next_block_execution_ctx(&evm_config, &last_block_header, &assembled.base),
+            )?;
+            let block_state = std::mem::take(&mut slice.block);
+            let evm = evm_config.evm_with_env(&mut slice.db, evm_env);
 
             let recovery_start = Instant::now();
             let txs_with_senders: Vec<(OpTxEnvelope, Address)> = assembled
@@ -1380,20 +1408,18 @@ where
             Metrics::sender_recovery_duration().record(recovery_start.elapsed());
 
             let block_header = assembled.block.header.clone();
-            let parent_block_hash = assembled.base.parent_hash;
-            let parent_beacon_block_root = Some(assembled.base.parent_beacon_block_root);
 
             let mut pending_state_builder = PendingStateBuilder::new(
                 self.client.chain_spec(),
                 evm,
+                block_state,
                 assembled.block,
                 prev_pending_blocks.clone(),
                 l1_block_info,
                 state_overrides,
             );
 
-            pending_state_builder
-                .apply_pre_execution_changes(parent_block_hash, parent_beacon_block_root)?;
+            pending_state_builder.write_system_call_overrides()?;
 
             for (idx, (transaction, sender)) in txs_with_senders.into_iter().enumerate() {
                 let tx_hash = transaction.tx_hash();
@@ -1432,11 +1458,14 @@ where
             );
             total_transaction_count += latest_block_transaction_count;
 
-            (db, state_overrides) = pending_state_builder.into_db_and_state_overrides();
+            let (cache, block_state, overrides) = pending_state_builder.finish();
+            slice.merge(cache);
+            slice.block = block_state;
+            state_overrides = overrides;
             last_block_header = block_header;
         }
 
-        self.publish_pending_blocks(pending_blocks_builder, db, state_overrides)
+        self.publish_pending_blocks(pending_blocks_builder, slice, state_overrides)
     }
 }
 
@@ -1491,24 +1520,43 @@ fn next_block_evm_env(
     base: &OpFlashblockPayloadBase,
     payload_id: PayloadId,
     reported: &ReportedBaseFeeMismatches,
-) -> Result<EvmEnv<OpSpecId>> {
+) -> Result<OpEvmEnv> {
     let mut evm_env = evm_config
         .next_evm_env(parent, &OpNextBlockEnvAttributes::from(base.clone()))
         .map_err(|e| ExecutionError::EvmEnv(e.to_string()))?;
     let declared: u64 = base.base_fee_per_gas.saturating_to();
-    if evm_env.block_env.basefee != declared {
+    if evm_env.block_env().basefee != U256::from(declared) {
         if reported.first_report(base.block_number, payload_id) {
             Metrics::base_fee_mismatch().increment(1);
             warn!(
                 message = "derived basefee differs from the base slice; using the base slice's",
                 block = %base.block_number,
-                derived = evm_env.block_env.basefee,
+                derived = %evm_env.block_env().basefee,
                 declared,
             );
         }
-        evm_env.block_env.basefee = declared;
+        evm_env.block_env_mut().basefee = U256::from(declared);
     }
     Ok(evm_env)
+}
+
+/// The op-evm2 execution context of the block `base` opens on `parent`: what
+/// `OpEvmConfig::context_for_next_block_with_post_exec_mode` builds, from an unsealed parent.
+/// SDM stays off, as everywhere on this path.
+fn next_block_execution_ctx(
+    evm_config: &OpEvmConfig,
+    parent: &Header,
+    base: &OpFlashblockPayloadBase,
+) -> OpBlockExecutionCtx {
+    OpBlockExecutionCtx {
+        parent_hash: base.parent_hash,
+        no_user_tx_activation_block: evm_config
+            .chain_spec()
+            .is_no_user_tx_activation_block(parent.timestamp, base.timestamp),
+        parent_beacon_block_root: Some(base.parent_beacon_block_root),
+        extra_data: base.extra_data.clone(),
+        post_exec_mode: PostExecMode::Disabled,
+    }
 }
 
 impl<Client> StateProcessor<Client> {
@@ -1521,9 +1569,7 @@ impl<Client> StateProcessor<Client> {
         sender: Address,
     ) -> Result<()>
     where
-        E: reth_evm::Evm<HaltReason = op_revm::OpHaltReason>,
-        E::DB: revm::Database + revm::DatabaseCommit,
-        E::Tx: reth_evm::FromRecoveredTx<OpTxEnvelope>,
+        E: reth_evm::Evm<EvmTypes = OpRethEvmTypes, Transaction = OpTxEnv>,
         ChainSpec: OpHardforks + EthChainSpec + Clone,
     {
         pending_blocks_builder.with_transaction_sender(tx_hash, sender);
@@ -1535,10 +1581,16 @@ impl<Client> StateProcessor<Client> {
             pending_blocks_builder.with_execution_time(tx_hash, time_us);
         }
 
-        for (address, account) in &executed_transaction.state {
-            if account.is_touched() {
-                pending_blocks_builder.with_account_balance(*address, account.info.balance);
-            }
+        // Every account the transaction loaded, not only the touched ones: each figure
+        // is that account's real balance after the transaction, so recording a
+        // read-only account cannot answer wrongly, and correctness does not hang on
+        // evm2's `touched` matching revm's for fee recipients and beneficiaries.
+        // A deleted account reads as zero, as after a revm selfdestruct.
+        for changes in executed_transaction.state.account_changes() {
+            pending_blocks_builder.with_account_balance(
+                changes.address,
+                changes.current.map_or(U256::ZERO, |info| info.balance),
+            );
         }
 
         pending_blocks_builder.with_transaction(executed_transaction.rpc_transaction);

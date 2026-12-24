@@ -8,7 +8,7 @@ use mantle_reth_flashblocks_types::MantleFlashblockPayload;
 use op_alloy_rpc_types_engine::{
     OpExecutionPayloadEnvelope, OpExecutionPayloadV4, OpFlashblockPayloadBase,
 };
-use op_revm::L1BlockInfo;
+use op_evm2::L1BlockInfo;
 use reth_optimism_primitives::OpBlock;
 
 use crate::{ExecutionError, ProtocolError, Result};
