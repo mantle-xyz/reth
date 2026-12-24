@@ -1,7 +1,18 @@
 //! Shared flashblock state and update queue.
+//!
+//! # The processing loop runs on a thread of its own
+//!
+//! [`FlashblocksState::start`] runs the [`StateProcessor`] loop on a blocking-pool
+//! thread with its own single-threaded runtime, not on the node's async workers
+//! (devops-issue #121). Executing a slice is synchronous EVM work with no `.await`
+//! in it: on an async worker a large transaction stalled every other task of that
+//! worker, `eth_blockNumber` and `engine_forkchoiceUpdated` included, for as long
+//! as it ran. Keep it this way: do not spawn the loop with `tokio::spawn` again,
+//! and do not make `process_*` async with the EVM executing inside it.
 
 use std::{
     future::Future,
+    panic::AssertUnwindSafe,
     pin::Pin,
     sync::{
         Arc, Mutex as StdMutex,
@@ -25,6 +36,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     FlashblocksAPI, FlashblocksReceiver, Metrics, PendingBlocks,
+    canonical::panic_message,
     processor::{PROCESSOR_RESTART_DELAY, QueueConsumer, StateProcessor, StateUpdate, supervise},
 };
 
@@ -95,6 +107,11 @@ impl FlashblocksState {
     ///
     /// After a panic the processor clears the preview and its slice cache, waits
     /// [`PROCESSOR_RESTART_DELAY`] and takes updates again, with no cap on restarts.
+    ///
+    /// The processing loop runs on a dedicated thread, never on an async worker of the
+    /// calling runtime: `process_*` execute the EVM synchronously (devops-issue #121; see
+    /// the module documentation). Must be called from within a tokio runtime, which also
+    /// bounds the thread: it exits once that runtime shuts down.
     pub fn start<Client>(&self, client: Client)
     where
         Client: StateProviderFactory
@@ -123,17 +140,19 @@ impl FlashblocksState {
             Box::pin(async move { processor.reset_after_panic(&panic).await })
         })));
         let restarting = Arc::clone(&state_processor);
-        tokio::spawn(supervise(
-            move || {
-                let processor = Arc::clone(&state_processor);
-                async move { processor.start().await }
-            },
-            move |panic: String| {
-                let processor = Arc::clone(&restarting);
-                async move { processor.reset_after_panic(&panic).await }
-            },
-            PROCESSOR_RESTART_DELAY,
-        ));
+        spawn_processor_thread(move || {
+            supervise(
+                move || {
+                    let processor = Arc::clone(&state_processor);
+                    async move { processor.start().await }
+                },
+                move |panic: String| {
+                    let processor = Arc::clone(&restarting);
+                    async move { processor.reset_after_panic(&panic).await }
+                },
+                PROCESSOR_RESTART_DELAY,
+            )
+        });
     }
 
     /// Updates queued but not yet taken by the processor.
@@ -222,6 +241,60 @@ impl FlashblocksState {
             .map_err(|_| "flashblocks processing queue closed")?;
         ack_rx.await.map_err(|_| "flashblocks processor dropped the acknowledgement")
     }
+}
+
+/// Runs the processing loop on a blocking-pool thread of its own, so slice execution never
+/// occupies an async worker (devops-issue #121). The same shape as preconf's payload job
+/// (`payload_job_generator.rs`): `spawn_blocking`, a current-thread runtime inside it, and
+/// `catch_unwind` around it.
+///
+/// The loop's future is built on the thread and never leaves it, so it need not be `Send`.
+/// The thread stops when the runtime that called this shuts down: a task on that runtime holds
+/// the sending half of a stop channel and drops it then, which ends the loop at its next
+/// `.await` (at most one slice's execution late). Without it reth's shutdown would wait out
+/// its blocking-task timeout, and an in-process test node would keep its thread and state
+/// provider after the test.
+fn spawn_processor_thread<F, Fut>(make_loop: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + 'static,
+{
+    let parent = tokio::runtime::Handle::current();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    parent.spawn(async move {
+        let _stop_tx = stop_tx;
+        std::future::pending::<()>().await
+    });
+    let handle = parent.clone();
+    tokio::task::spawn_blocking(move || {
+        let run = async move {
+            tokio::select! {
+                () = make_loop() => {}
+                _ = stop_rx => {
+                    debug!(message = "runtime shutting down, flashblocks processing thread exits");
+                }
+            }
+        };
+        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(runtime) => runtime.block_on(run),
+                Err(err) => {
+                    // Still off the async workers; giving up would end the preview for good.
+                    warn!(
+                        message = "could not build the flashblocks processing runtime; driving the loop with the node runtime on this thread",
+                        error = %err,
+                    );
+                    handle.block_on(run)
+                }
+            }
+        }));
+        if let Err(panic) = outcome {
+            error!(
+                message = "flashblocks processing thread exited on a panic; slices are no longer processed",
+                panic = %panic_message(&*panic),
+            );
+        }
+    });
 }
 
 impl FlashblocksReceiver for FlashblocksState {
