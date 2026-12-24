@@ -30,7 +30,7 @@ pub use mantle_reth_preconf::wire::{
 use alloy_consensus::{Header, Sealable};
 use alloy_eips::{BlockId, BlockNumberOrTag};
 use alloy_primitives::{B256, Bytes, TxKind, U256};
-use alloy_rpc_types_eth::{TransactionRequest, simulate::SimulatePayload};
+use alloy_rpc_types_eth::{TransactionRequest, simulate::SimulatePayload, state::EvmOverrides};
 use jsonrpsee::{core::RpcResult, proc_macros::rpc, types::ErrorObject};
 use mantle_reth_flashblocks::{
     Metrics, PendingEthApi, PendingStateOverrides, rpc::CanonicalQueryAnchor,
@@ -42,7 +42,7 @@ use reth_optimism_forks::OpHardforks;
 use reth_optimism_rpc::SequencerClient;
 use reth_primitives_traits::{AlloyBlockHeader, Block, NodePrimitives};
 use reth_rpc_eth_api::{
-    FromEthApiError, FullEthApiTypes,
+    FromEthApiError, FullEthApiTypes, RpcTxReq,
     helpers::{EthApiSpec, EthCall, EthFees, EthState},
 };
 use reth_rpc_eth_types::simulate;
@@ -270,6 +270,7 @@ where
     EthApi: EthCall + EthFees + EthApiSpec + EthState + FullEthApiTypes + Send + Sync + 'static,
     EthApi::Primitives: NodePrimitives<BlockHeader = Header>,
     EthApi::Provider: ChainSpecProvider<ChainSpec: OpHardforks>,
+    RpcTxReq<EthApi::NetworkTypes>: AsRef<TransactionRequest> + AsMut<TransactionRequest>,
     // Lets `eth_simulateV1` surface the standard implementation's error verbatim, preserving the
     // spec-defined codes (-38010..-38026) instead of collapsing them into a generic -32000.
     ErrorObject<'static>: From<EthApi::Error>,
@@ -317,8 +318,10 @@ where
         block_number: Option<BlockId>,
     ) -> RpcResult<U256> {
         validate_estimate_total_fee_blob_fields(&request)?;
-        // reth#28690: hold a blocking IO permit like eth_estimateGas.
-        let _permit = self.eth_api().acquire_owned_blocking_io().await;
+        // No blocking IO permit is held across this request: the estimate takes its own
+        // (upstream's `estimate_gas_at`, and the pending entry's funds and L1 reads), and
+        // holding one around it deadlocks once every permit is held that way
+        // (`--rpc.max-blocking-io-requests 1` deadlocks on a single request).
 
         let block_id = block_number.unwrap_or(BlockId::Number(BlockNumberOrTag::Latest));
         // Capture once: gas execution, base fee, L1 attributes and token ratio must
@@ -402,13 +405,9 @@ where
             .run(|number| self.provider().block_hash(number), async {
                 let chain_spec = self.provider().chain_spec();
 
-                if !chain_spec.is_mantle_arsia_active_at_timestamp(timestamp) {
-                    return Err(ErrorObject::owned(
-                        -32000,
-                        "eth_estimateTotalFee is not supported for pre-Arsia blocks",
-                        None::<()>,
-                    ));
-                }
+                ensure_arsia_active(timestamp, |timestamp| {
+                    chain_spec.is_mantle_arsia_active_at_timestamp(timestamp)
+                })?;
 
                 let chain_id = chain_spec.chain().id();
                 validate_estimate_total_fee_request(&request, chain_id).map_err(|error| {
@@ -426,30 +425,24 @@ where
                     .map_err(|e| {
                         ErrorObject::owned(-32000, format!("invalid request: {e}"), None::<()>)
                     })?;
-                let overrides = context
-                    .as_ref()
-                    .map(|context| context.overrides(None, None))
-                    .unwrap_or_default();
                 let pending_api =
                     context.map(|context| PendingEthApi::new(self.eth_api().clone(), context));
-                // Estimate L2 gas through the same execution path as eth_estimateGas(pending).
-                let gas_estimate: U256 = async {
-                    if let Some(api) = pending_api.as_ref() {
-                        let estimate =
-                            EthCall::estimate_gas_at(api, transaction, block_id, overrides.clone())
-                                .await?;
-                        api.check_estimate_funds(request.clone(), estimate, overrides.state)
-                            .await?;
-                        Ok(estimate)
-                    } else {
-                        EthCall::estimate_gas_at(self.eth_api(), transaction, block_id, overrides)
-                            .await
-                    }
+                // Estimate L2 gas as eth_estimateGas does on the same block: on a preview,
+                // through the entry eth_estimateGas(pending) uses, which runs the funds checks
+                // of `latest` on the preview's state and applies the preview's changes itself;
+                // otherwise through `OpEthApi::estimate_gas_at` and its checks.
+                let gas_estimate: U256 = if let Some(api) = pending_api.as_ref() {
+                    api.estimate_gas_with_funds_checks(transaction, None, None).await
+                } else {
+                    EthCall::estimate_gas_at(
+                        self.eth_api(),
+                        transaction,
+                        block_id,
+                        EvmOverrides::default(),
+                    )
+                    .await
                 }
-                .await
-                .map_err(|e| {
-                    ErrorObject::owned(-32000, format!("failed to estimate gas: {e}"), None::<()>)
-                })?;
+                .map_err(estimate_gas_error)?;
 
                 let base_fee = U256::from(header_base_fee.unwrap_or(0));
 
@@ -660,6 +653,26 @@ where
             )
         })
     }
+}
+
+/// Refuses `eth_estimateTotalFee` on a block before Arsia, whose fee rules it does not model.
+///
+/// `is_arsia` reports whether Arsia is active at a given timestamp.
+fn ensure_arsia_active(timestamp: u64, is_arsia: impl Fn(u64) -> bool) -> RpcResult<()> {
+    if is_arsia(timestamp) {
+        Ok(())
+    } else {
+        Err(ErrorObject::owned(
+            -32000,
+            "eth_estimateTotalFee is not supported for pre-Arsia blocks",
+            None::<()>,
+        ))
+    }
+}
+
+/// Wraps an L2 gas estimation error, the funds checks' included, as rc2 does.
+fn estimate_gas_error(error: impl core::fmt::Display) -> ErrorObject<'static> {
+    ErrorObject::owned(-32000, format!("failed to estimate gas: {error}"), None::<()>)
 }
 
 fn validate_estimate_total_fee_blob_fields(request: &TransactionRequest) -> RpcResult<()> {
@@ -1630,6 +1643,36 @@ mod tests {
                 None
             );
         }
+    }
+
+    // ─── eth_estimateTotalFee: Arsia gate and error wrapping ────────────
+
+    #[test]
+    fn estimate_total_fee_rejects_pre_arsia_blocks() {
+        let error = ensure_arsia_active(ARSIA_TIME - 1, is_arsia).unwrap_err();
+        assert_eq!(error.code(), -32000);
+        assert_eq!(error.message(), "eth_estimateTotalFee is not supported for pre-Arsia blocks");
+
+        assert!(ensure_arsia_active(ARSIA_TIME, is_arsia).is_ok());
+        assert!(ensure_arsia_active(ARSIA_TIME + 2, is_arsia).is_ok());
+    }
+
+    /// The funds checks' error reaches the caller with rc2's prefix and code, whichever path
+    /// (the pending entry or `OpEthApi::estimate_gas_at`) reported it.
+    #[test]
+    fn estimate_total_fee_keeps_the_funds_error_text() {
+        let funds = mantle_reth_eth_api::MantleInsufficientFunds {
+            total: U256::from(1_000_000u64),
+            balance: U256::from(999_999u64),
+        };
+        let error = estimate_gas_error(funds);
+        assert_eq!(error.code(), -32000);
+        assert_eq!(
+            error.message(),
+            "failed to estimate gas: insufficient funds for gas + L1 data fee + operator fee + \
+             value: have 999999, need 1000000"
+        );
+        assert!(error.data().is_none());
     }
 
     // ─── preconf event forwarding: byte-identity round-trip ─────────────
