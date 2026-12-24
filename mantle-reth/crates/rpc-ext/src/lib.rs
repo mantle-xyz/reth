@@ -4,8 +4,11 @@
 //!
 //! - `eth_sendRawTransactionWithPreconf` — submits a raw transaction and returns a preconfirmation
 //!   event from the sequencer
-//! - `debug_traceBlock*` overrides that report a failed transaction trace per transaction, see
-//!   [`debug_trace`]
+//! - `eth_estimateTotalFee` — the L2 gas fee, the L1 data fee and the operator fee of a transaction
+//! - an `eth_simulateV1` override that rejects simulations crossing the Arsia activation, as
+//!   op-geth does
+//!
+//! `debug_traceBlock*` is upstream reth's.
 //!
 //! # Preconfirmation types
 //!
@@ -20,8 +23,6 @@
 )]
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
-pub mod debug_trace;
-pub use debug_trace::{MantleDebugTrace, MantleDebugTraceApiServer};
 pub use mantle_reth_preconf::wire::{
     DynPreconfHandler, PreconfLog, PreconfStatus, PreconfTxEvent, PreconfTxReceipt,
 };
