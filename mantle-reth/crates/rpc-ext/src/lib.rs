@@ -29,33 +29,28 @@ pub use mantle_reth_preconf::wire::{
 
 use alloy_consensus::{Header, Sealable};
 use alloy_eips::{BlockId, BlockNumberOrTag};
-use alloy_primitives::{Address, B256, Bytes, TxKind, U256};
-use alloy_rpc_types_eth::{
-    EIP1186AccountProofResponse, TransactionRequest, simulate::SimulatePayload,
-};
-use alloy_serde::JsonStorageKey;
+use alloy_primitives::{B256, Bytes, TxKind, U256};
+use alloy_rpc_types_eth::{TransactionRequest, simulate::SimulatePayload};
 use jsonrpsee::{core::RpcResult, proc_macros::rpc, types::ErrorObject};
 use mantle_reth_flashblocks::{
     Metrics, PendingEthApi, PendingStateOverrides, rpc::CanonicalQueryAnchor,
 };
 use op_evm2::constants::{GAS_ORACLE_CONTRACT, TOKEN_RATIO_SLOT};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
-use reth_errors::RethError;
 use reth_optimism_evm::extract_l1_info;
 use reth_optimism_forks::OpHardforks;
 use reth_optimism_rpc::SequencerClient;
 use reth_primitives_traits::{AlloyBlockHeader, Block, NodePrimitives};
 use reth_rpc_eth_api::{
-    EthApiTypes, FromEthApiError, FullEthApiTypes,
+    FromEthApiError, FullEthApiTypes,
     helpers::{EthApiSpec, EthCall, EthFees, EthState},
 };
-use reth_rpc_eth_types::{EthApiError, simulate};
-use reth_rpc_server_types::{constants::DEFAULT_MAX_PROOF_SLOTS, result::invalid_params_rpc_err};
+use reth_rpc_eth_types::simulate;
+use reth_rpc_server_types::result::invalid_params_rpc_err;
 use reth_storage_api::{
-    BlockIdReader, BlockNumReader, BlockReaderIdExt, StateProofProvider, StateProviderBox,
-    StateProviderFactory, errors::ProviderResult,
+    BlockIdReader, BlockNumReader, BlockReaderIdExt, StateProviderBox, StateProviderFactory,
+    errors::ProviderResult,
 };
-use reth_trie_common::AccountProof;
 use std::sync::Arc;
 use tracing::debug;
 
@@ -104,27 +99,6 @@ pub trait MantleEthApiExt {
         payload: serde_json::Value,
         block_number: Option<BlockId>,
     ) -> RpcResult<serde_json::Value>;
-
-    /// Overrides `eth_getProof` to keep geth parity for accounts that do not exist.
-    ///
-    /// geth — including op-geth, Mantle's reference client — reports zero
-    /// `codeHash`/`storageHash` for nonexistent accounts
-    /// ([go-ethereum#28357](https://github.com/ethereum/go-ethereum/pull/28357)); reth's
-    /// standard conversion reports `KECCAK_EMPTY`/`EMPTY_ROOT_HASH`. The exclusion-proof
-    /// shape op-geth clients already parse must stay geth's, so this override routes the
-    /// proof through [`AccountProof::into_eip1186_response_with`] with
-    /// `zero_empty_account = true` (the knob upstream added for exactly this case), same as
-    /// the proofs-history node's `EthApiExt` override. Everything else — proof-window
-    /// enforcement, block-id resolution (pending included), off-thread trie walking —
-    /// delegates to the same helpers the standard implementation uses, so responses for
-    /// existing accounts are identical.
-    #[method(name = "getProof")]
-    async fn get_proof(
-        &self,
-        address: Address,
-        keys: Vec<JsonStorageKey>,
-        block_number: Option<BlockId>,
-    ) -> RpcResult<EIP1186AccountProofResponse>;
 }
 
 // ─── Implementation ───────────────────────────────────────────────────────────
@@ -133,7 +107,7 @@ pub trait MantleEthApiExt {
 ///
 /// Generic over:
 /// - `Provider` — used to resolve `BlockNumberOrTag` to concrete block numbers
-/// - `EthApi` — used for call simulation, fee estimation and the `eth_getProof` override
+/// - `EthApi` — used for call simulation and fee estimation
 #[derive(Debug, Clone)]
 pub struct MantleRpcExt<Provider, EthApi> {
     provider: Provider,
@@ -300,60 +274,6 @@ where
     // spec-defined codes (-38010..-38026) instead of collapsing them into a generic -32000.
     ErrorObject<'static>: From<EthApi::Error>,
 {
-    async fn get_proof(
-        &self,
-        address: Address,
-        keys: Vec<JsonStorageKey>,
-        block_number: Option<BlockId>,
-    ) -> RpcResult<EIP1186AccountProofResponse> {
-        // [MANTLE] mirror of upstream `EthState::get_proof`
-        // (rpc-eth-api/src/helpers/state.rs) — re-sync on upstream bump. Sole divergence:
-        // the geth-parity conversion below.
-        //
-        // reth#27716: cap the key count before taking a proof permit.
-        if keys.len() > DEFAULT_MAX_PROOF_SLOTS {
-            return Err(ErrorObject::from(<EthApi as EthApiTypes>::Error::from_eth_err(
-                EthApiError::InvalidParams(format!(
-                    "storage key count {} exceeds limit {DEFAULT_MAX_PROOF_SLOTS}",
-                    keys.len(),
-                )),
-            )));
-        }
-
-        // The tracing permit (`--rpc.max-tracing-requests`) is the only concurrency bound on
-        // proof generation; it moves into the blocking task so it outlives a dropped request.
-        let permit = self
-            .eth_api()
-            .acquire_owned_tracing()
-            .await
-            .map_err(RethError::other)
-            .map_err(EthApiError::Internal)
-            .map_err(<EthApi as EthApiTypes>::Error::from_eth_err)
-            .map_err(ErrorObject::from)?;
-
-        // Omitted block param means latest, per the EIP-1898 geth convention
-        // (`BlockId::default()` is `Latest`, not a zero-ish hash/number).
-        let block_id = block_number.unwrap_or_default();
-        EthState::ensure_within_proof_window(self.eth_api(), block_id)
-            .map_err(ErrorObject::from)?;
-
-        self.eth_api()
-            .spawn_blocking_io_with_state(block_id, move |_, state| {
-                let _permit = permit;
-                let storage_keys = keys.iter().map(|key| key.as_b256()).collect::<Vec<_>>();
-                let proof: AccountProof = state
-                    .proof(Default::default(), address, &storage_keys)
-                    .map_err(<EthApi as EthApiTypes>::Error::from_eth_err)?;
-                // [MANTLE] geth parity (go-ethereum#28357): an account that does not exist
-                // reports zero `codeHash`/`storageHash` instead of `KECCAK_EMPTY`/
-                // `EMPTY_ROOT_HASH`, and a lone empty-trie sentinel node collapses to an empty
-                // proof array. Existing accounts are identical to the standard conversion.
-                Ok(proof.into_eip1186_response_with(keys, true))
-            })
-            .await
-            .map_err(ErrorObject::from)
-    }
-
     async fn send_raw_transaction_with_preconf(&self, bytes: Bytes) -> RpcResult<PreconfTxEvent> {
         // Path 1: local sequencer + preconf enabled → handle in-process.
         //
