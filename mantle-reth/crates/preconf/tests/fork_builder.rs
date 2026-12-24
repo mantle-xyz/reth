@@ -2,10 +2,9 @@
 //! that need no EVM — fixture wiring, provider seeding, signing and the queue
 //! round-trip. Shared fixtures live in [`mod fixtures`].
 //!
-//! Anything that executes a transaction needs a `BlockBuilder` over real
-//! state, which the in-process `MockEthProvider` stack cannot stand up. Those
-//! scenarios run against a launched node in `mantle-reth-integration-tests`
-//! instead; the note at the end of this file says where each one went.
+//! Builds that execute transactions are in `evm_build.rs`, and, against a
+//! launched node, in `mantle-reth-integration-tests`; the note at the end of
+//! this file says where each scenario went.
 
 // Integration tests can't `pub` items meaningfully (the test crate is
 // not a library), but the fixture helpers still want `pub` so they're
@@ -103,9 +102,7 @@ fn step3_seed_pattern_verifies_provider_serves_header_and_balance() {
 ///    `find_by_sender_nonce` / `find_by_hash` use
 ///
 /// Together these cover everything the **non-EVM** parts of the fork
-/// rely on. Verifying the actual EVM `apply_preconf_tx` call requires
-/// a working `BlockBuilder` over real state — fundamentally a devnet
-/// concern, not an in-process unit test (see the note at the end of
+/// rely on. The EVM side is covered elsewhere (see the note at the end of
 /// this file).
 #[tokio::test]
 async fn step4_signed_tx_round_trips_through_fifo_with_recoverable_signer() {

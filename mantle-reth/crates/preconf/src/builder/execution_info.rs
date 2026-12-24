@@ -8,9 +8,8 @@ use std::{
 
 use alloy_consensus::transaction::Recovered;
 use alloy_primitives::{Address, TxHash};
-use reth_optimism_payload_builder::{
-    block_size::BlockSizeBudget as OpBlockSizeBudget, builder::ExecutionInfo as OpExecutionInfo,
-};
+use mantle_reth_block_size::{BlockSizeBudget, RawSizeAdmission};
+use reth_optimism_payload_builder::builder::ExecutionInfo as OpExecutionInfo;
 use reth_optimism_primitives::OpTransaction;
 use reth_primitives_traits::SignedTransaction;
 
@@ -92,7 +91,7 @@ impl<T> ExecutionInfo<T> {
     /// `Default` leaves the budget disabled, which is correct for a pre-Osaka
     /// or non-Mantle chain but silently removes the size bound everywhere
     /// else. Callers on the build path must go through here.
-    pub fn with_block_size(block_size: OpBlockSizeBudget) -> Self {
+    pub fn with_block_size(block_size: BlockSizeBudget) -> Self {
         Self { inner: OpExecutionInfo { block_size, ..OpExecutionInfo::new() }, ..Self::default() }
     }
 }
@@ -108,8 +107,7 @@ impl<T> ExecutionInfo<T> {
         hash: TxHash,
         tx_rlp_length: usize,
         sdm_refund_possible: bool,
-    ) -> reth_optimism_payload_builder::block_size::RawSizeAdmission {
-        use reth_optimism_payload_builder::block_size::RawSizeAdmission;
+    ) -> RawSizeAdmission {
         let admission = self.block_size.admission(tx_rlp_length, sdm_refund_possible);
         match admission {
             RawSizeAdmission::TooLarge => {
@@ -203,20 +201,18 @@ mod tests {
     use alloy_primitives::{Address, B256, Sealable, Signature, TxKind, U256};
     use op_alloy_consensus::{OpTxEnvelope, TxDeposit};
 
-    use super::{ExecutionInfo, OpBlockSizeBudget, OpExecutionInfo};
+    use super::{BlockSizeBudget, ExecutionInfo, OpExecutionInfo};
 
     type Info = ExecutionInfo<OpTxEnvelope>;
     #[test]
     fn rlp_full_skips_count_each_hash_once_per_build() {
         use alloy_primitives::B256;
+        use mantle_reth_block_size::{BLOCK_SIZE_PACKING_TARGET, RawSizeAdmission};
         use metrics_exporter_prometheus::PrometheusBuilder;
-        use reth_optimism_payload_builder::block_size::{
-            BLOCK_SIZE_PACKING_TARGET, RawSizeAdmission,
-        };
         let recorder = PrometheusBuilder::new().build_recorder();
         let metrics = recorder.handle();
         metrics::with_local_recorder(&recorder, || {
-            let mut info = Info::with_block_size(OpBlockSizeBudget::new(true, true, 42, false));
+            let mut info = Info::with_block_size(BlockSizeBudget::new(true, true, 42, false));
             let a = B256::repeat_byte(1);
             let b = B256::repeat_byte(2);
             assert_eq!(info.pool_rlp_admission(a, 100, false), RawSizeAdmission::Fits);
@@ -232,7 +228,7 @@ mod tests {
                     .any(|l| l == "preconf_build_block_rlp_full_skipped_total 2"),
                 "repeated snapshots must count two distinct hashes"
             );
-            let mut next = Info::with_block_size(OpBlockSizeBudget::new(true, true, 43, false));
+            let mut next = Info::with_block_size(BlockSizeBudget::new(true, true, 43, false));
             assert_eq!(next.pool_rlp_admission(a, 100, false), RawSizeAdmission::Fits);
             next.block_size.record_transaction(BLOCK_SIZE_PACKING_TARGET, false);
             assert_eq!(next.pool_rlp_admission(a, 100, false), RawSizeAdmission::BlockFull);
@@ -276,8 +272,8 @@ mod tests {
     /// of the two it did not pick.
     #[test]
     fn with_block_size_carries_the_budget_it_was_handed() {
-        let enabled = OpBlockSizeBudget::new(true, true, 42, false);
-        let disabled = OpBlockSizeBudget::new(false, true, 42, false);
+        let enabled = BlockSizeBudget::new(true, true, 42, false);
+        let disabled = BlockSizeBudget::new(false, true, 42, false);
         let (enabled_length, disabled_length) =
             (enabled.estimated_block_rlp_length(), disabled.estimated_block_rlp_length());
 
@@ -298,14 +294,13 @@ mod tests {
     /// arms set aside is dropped and the real item takes its place, leaving the
     /// budget holding exactly the block's transactions.
     ///
-    /// Covered here rather than against a real build because the Mantle
-    /// builder installs `alloy_op_evm::post_exec::NullRefundPolicy`, which
-    /// refunds nothing: Stage 4 accumulates no entries and appends no
-    /// transaction, so the shipped node never reaches the swap. A policy that
-    /// does refund exists in the tree — `FixedRefundPolicy` in
-    /// `op-reth/crates/sdm-fixture-node` — but that crate is test-only, kept
-    /// out of production images, and swaps the stock payload service rather
-    /// than this builder.
+    /// Covered here rather than against a real build because the node gives
+    /// its EVM configuration no refund observer (`op_evm2::RefundObserver`):
+    /// Stage 4 accumulates no entries and appends no transaction, so the
+    /// shipped node never reaches the swap. One that does refund exists in the
+    /// tree — `FixedRefundPolicy` in `op-reth/crates/node/src/sdm_test_policy.rs`
+    /// — but it is test-only, and is installed for the stock payload service
+    /// rather than for this builder.
     ///
     /// The integration suite pins that premise
     /// (`sdm_production_appends_no_post_exec_transaction_under_the_shipped_refund_policy`);
@@ -323,7 +318,7 @@ mod tests {
                 .into();
         let post_exec_item = post_exec.length();
 
-        let mut info = Info::with_block_size(OpBlockSizeBudget::new(true, true, 42, true));
+        let mut info = Info::with_block_size(BlockSizeBudget::new(true, true, 42, true));
         info.block_size.record_transaction(200, true);
         info.block_size.record_transaction(100, true);
         let reserved = info.block_size.estimated_block_rlp_length();
@@ -333,7 +328,7 @@ mod tests {
         // The same three items with no reserve anywhere — which is what the
         // sealed block is. Skipping the swap leaves the reserve in place and
         // the post-exec bytes out, and lands on neither side of this.
-        let mut sealed = OpBlockSizeBudget::new(true, true, 42, false);
+        let mut sealed = BlockSizeBudget::new(true, true, 42, false);
         for item in [200, 100, post_exec_item] {
             sealed.record_transaction(item, false);
         }
@@ -522,85 +517,5 @@ mod tests {
         assert_eq!(info.cumulative_gas_used, 21_000, "readable without naming `inner`");
         info.cumulative_gas_used += 21_000;
         assert_eq!(info.inner.cumulative_gas_used, 42_000, "and writes land on the one tally");
-    }
-}
-
-#[cfg(test)]
-mod slice_state_invariants {
-    //! Reading the bundle mid-block, without disturbing the block being built.
-    //!
-    //! Assembling a slice header needs the bundle, and the bundle is only
-    //! populated by draining the transition state into it. Doing that midway
-    //! through a block has to leave no trace, or the state diff that eventually
-    //! gets persisted is not the one the block actually produced.
-
-    use alloy_primitives::{Address, U256};
-    use reth_revm::{
-        DatabaseCommit, State,
-        db::{EmptyDB, states::bundle_state::BundleRetention},
-        state::{Account, AccountInfo, AccountStatus},
-    };
-
-    fn state_with_one_touched_account(address: Address) -> State<EmptyDB> {
-        let mut state =
-            State::builder().with_database(EmptyDB::default()).with_bundle_update().build();
-        state.load_cache_account(address).expect("an empty database yields an empty account");
-
-        // revm 41 made `Account::original_info` private, so the struct can no
-        // longer be built field-by-field here.
-        let mut account = Account::default();
-        account.info = AccountInfo { balance: U256::from(100), nonce: 1, ..Default::default() };
-        account.status = AccountStatus::Touched;
-        state.commit([(address, account)].into_iter().collect());
-
-        state
-    }
-
-    /// Restoring the transition state is not enough on its own: merging is
-    /// what appends a revert block, and a second merge appends another. Left
-    /// alone, a block sliced ten times would persist ten revert blocks where
-    /// it produced one.
-    #[test]
-    fn merging_twice_appends_a_second_revert_block() {
-        let address = Address::repeat_byte(0xaa);
-        let mut state = state_with_one_touched_account(address);
-
-        let transitions = state.transition_state.clone();
-        state.merge_transitions(BundleRetention::Reverts);
-        assert_eq!(state.bundle_state.reverts.len(), 1);
-
-        state.transition_state = transitions;
-        state.merge_transitions(BundleRetention::Reverts);
-
-        assert_eq!(state.bundle_state.reverts.len(), 2, "the extra block has to be undone");
-    }
-
-    /// And putting the revert blocks back does not undo it either: the first
-    /// merge is what captured the revert, so re-merging the restored
-    /// transitions against a bundle that already holds them yields an *empty*
-    /// block. Truncate that away and the real revert is gone with it.
-    ///
-    /// Which is why slicing reads no bundle at all. The only thing the slice
-    /// header wants from it is one predeploy's storage, and that is readable
-    /// from the live cache without merging anything.
-    #[test]
-    fn putting_the_revert_blocks_back_does_not_undo_the_merge() {
-        let address = Address::repeat_byte(0xaa);
-        let mut sliced = state_with_one_touched_account(address);
-        let mut once = state_with_one_touched_account(address);
-        once.merge_transitions(BundleRetention::Reverts);
-
-        let transitions = sliced.transition_state.clone();
-        let reverts_before = sliced.bundle_state.reverts.len();
-        sliced.merge_transitions(BundleRetention::Reverts);
-        sliced.transition_state = transitions;
-        sliced.bundle_state.reverts.truncate(reverts_before);
-        sliced.merge_transitions(BundleRetention::Reverts);
-
-        assert_eq!(sliced.bundle_state.state, once.bundle_state.state, "accounts do survive");
-        assert_ne!(
-            sliced.bundle_state.reverts, once.bundle_state.reverts,
-            "but the revert the block needs to be unwound by is lost",
-        );
     }
 }

@@ -253,8 +253,8 @@ where
 
         let builder_clone = self.builder.clone();
 
-        // The build future is `!Send` (upstream's block builder holds a
-        // non-`Sync` `State<DB>` across the select! `.await`), so
+        // The build future is `!Send` (it holds upstream's block builder, and
+        // with it the EVM, across the select! `.await`), so
         // `tokio::spawn` rejects it. Instead run it to completion on a local
         // `current_thread` runtime inside `spawn_blocking`, where it never
         // crosses threads and `Send` is not required.

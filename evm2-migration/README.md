@@ -45,9 +45,10 @@ ported.
 | op-evm2 (mantle-v2) | passes, with its tests against Mantle's op-revm and alloy-op-evm; mantle-v2's `rust-op-evm2` check runs them on every PR |
 | op-reth: every crate and the `op-reth` binary | passes |
 | mantle-reth: chainspec, flashblocks-types, eth-api, ws-proxy | passes |
+| mantle-reth-preconf | passes, with its tests |
 | mantle-reth-flashblocks | 41 errors: its execution code still uses the revm `Evm` API (`DB`/`Tx`/`HaltReason` associated types, `db_mut`, `CacheDB` helpers, `op_revm::L1BlockInfo`, `reth_revm`) |
-| mantle-reth: rpc-ext, preconf | blocked by flashblocks. With the crates they depend on stubbed (12-23): rpc-ext has about 20 errors, most in `debug_trace.rs`; preconf has 16 in a first pass, all in block building (`apply.rs`, `builder/`) |
-| mantle-reth-cli | blocked by those three. With them stubbed it compiles and passes its tests |
+| mantle-reth-rpc-ext | blocked by flashblocks. With flashblocks stubbed (12-23) it has about 20 errors, most in `debug_trace.rs` |
+| mantle-reth-cli | blocked by those two. With them and preconf stubbed (12-23) it compiles and passes its tests |
 | mantle-reth-integration-tests | removed from the workspace: it needs jsonrpsee HTTP/WS clients, which reth v2.12's in-tree jsonrpsee no longer ships. Planned: this crate alone takes crates.io jsonrpsee `=0.26.2`, which `[patch]` does not replace, once the four crates above it compile |
 
 ## What changed to build op-reth on reth v2.12.1

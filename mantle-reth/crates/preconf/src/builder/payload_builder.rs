@@ -2,7 +2,7 @@
 //!
 //! Forked from `reth_optimism_payload_builder::OpPayloadBuilder`. A
 //! fork (rather than a wrapper) is required so preconf txs and
-//! sequencer txs execute against the same in-flight `State<DB>`; that
+//! sequencer txs execute against the same in-flight state; that
 //! is what makes the RPC-returned receipt byte-equal to the sealed
 //! block's receipt.
 //!
@@ -22,33 +22,32 @@ use alloy_consensus::{
     BlockHeader, Sealable, Transaction, TxEnvelope, TxReceipt, Typed2718, transaction::Recovered,
 };
 use alloy_eips::eip2718::Encodable2718;
-use alloy_evm::{
-    Evm,
-    block::{BlockExecutor as _, TxResult},
-};
 use alloy_primitives::{Address, B256, Sealed, TxHash, U256};
 use alloy_rlp::Encodable;
+use mantle_reth_block_size::{BLOCK_SIZE_PACKING_TARGET, BlockSizeBudget, RawSizeAdmission};
 use mantle_reth_flashblocks_types::FlashblockId;
 use op_alloy_consensus::{SDMGasEntry, TxPostExec, build_post_exec_tx};
 use op_alloy_rpc_types_engine::OpFlashblockPayloadBase;
-use op_revm::{L1BlockInfo, constants::L1_BLOCK_CONTRACT};
+use op_evm2::{
+    L1BlockInfo,
+    constants::{GAS_ORACLE_CONTRACT, L1_BLOCK_CONTRACT, TOKEN_RATIO_SLOT},
+};
 use reth_basic_payload_builder::BuildArguments;
 use reth_chainspec::EthereumHardforks;
-use reth_evm::execute::{
-    BlockAssembler as _, BlockBuilder, BlockBuilderOutcome, BlockExecutionError,
-    BlockValidationError,
+use reth_evm::{
+    BundleState, Evm as _, EvmEnv as _,
+    database::StateProviderDatabase,
+    execute::{
+        BlockAssembler as _, BlockBuilder as _, BlockBuilderOutcome, BlockExecutionError,
+        BlockExecutor as _, BlockTransactionResult as _, BlockValidationError,
+    },
 };
 use reth_execution_types::{BlockExecutionOutput, BlockExecutionResult, ChangedAccount};
-use reth_optimism_evm::{
-    ConfigurePostExecEvm, OpNextBlockEnvAttributes, PostExecExecutorExt, PreRefundGasUsed,
-};
+use reth_optimism_evm::{ConfigurePostExecEvm, OpNextBlockEnvAttributes};
 use reth_optimism_forks::OpHardforks;
 use reth_optimism_node::OpBuiltPayload;
 use reth_optimism_payload_builder::{
-    OpPayloadBuilderAttributes,
-    block_size::{BLOCK_SIZE_PACKING_TARGET, BlockSizeBudget, RawSizeAdmission},
-    builder::OpPayloadBuilderCtx,
-    config::OpBuilderConfig,
+    OpPayloadBuilderAttributes, builder::OpPayloadBuilderCtx, config::OpBuilderConfig,
     error::OpPayloadBuilderError,
 };
 use reth_optimism_primitives::{OpBlock, OpPrimitives, OpTransaction, OpTransactionSigned};
@@ -63,9 +62,6 @@ use reth_payload_util::{BestPayloadTransactions, PayloadTransactions};
 use reth_primitives_traits::{
     Block as _, BlockBody as _, SealedBlock, SignedTransaction, WithEncoded,
 };
-use reth_revm::{
-    State, context::Block as RevmBlockTrait, database::StateProviderDatabase, db::BundleState,
-};
 use reth_storage_api::StateProvider as _;
 use reth_tasks::CancelOnDrop;
 use reth_transaction_pool::{BestTransactions, PoolTransaction};
@@ -74,7 +70,7 @@ use tracing::{debug, error, warn};
 
 use crate::{
     ClaimKind, PreconfClassifier, PreconfConfig, PreconfTxSet,
-    apply::{ApplyError, BuilderRejected, TxFacts, apply_preconf_tx},
+    apply::{ApplyError, BuilderRejected, OpBlockBuilder, TxFacts, apply_preconf_tx},
     builder::{
         ExecutionInfo,
         best_tx_lead::BestTxLead,
@@ -115,7 +111,7 @@ use crate::{
 ///
 /// Returns the deltas in block order; applying them out of order would let an
 /// add-then-remove of the same rule resolve backwards.
-fn execute_sequencer_transactions_watching_whitelist<B>(
+fn execute_sequencer_transactions_watching_whitelist<'a, B>(
     sequencer_txs: &[WithEncoded<OpTransactionSigned>],
     builder: &mut B,
     fifo: &PreconfTxSet,
@@ -123,7 +119,7 @@ fn execute_sequencer_transactions_watching_whitelist<B>(
     block_size: BlockSizeBudget,
 ) -> Result<(ExecutionInfo<OpTransactionSigned>, Vec<WhitelistDelta>), PayloadBuilderError>
 where
-    B: BlockBuilder<Primitives = OpPrimitives>,
+    B: OpBlockBuilder<'a>,
 {
     // Not `ExecutionInfo::default()`: that leaves the block-size budget
     // disabled, so every admission check downstream would silently pass.
@@ -149,10 +145,10 @@ where
                 let result = &res.result().result;
                 // A reverted or halted transaction wrote nothing, and its logs
                 // are discarded on chain — so neither is trusted here.
-                if !result.is_success() {
+                if !result.status {
                     return;
                 }
-                emitted_whitelist_update = result.logs().iter().any(|log| {
+                emitted_whitelist_update = result.logs.iter().any(|log| {
                     log.address == contract &&
                         log.topics().first() == Some(&WHITELIST_UPDATED_TOPIC0)
                 });
@@ -385,15 +381,14 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
 /// `dispatch::apply_one_preconf`'s `apply_fn` callback signature
 /// (`FnMut(Arc<TxEnvelope>, TxHash, u64) -> ...`) stays free of the
 /// builder generic.
-fn convert_and_apply_preconf<B>(
+fn convert_and_apply_preconf<'a, B>(
     builder: &mut B,
     tx: Arc<TxEnvelope>,
     hash: TxHash,
     height: u64,
 ) -> Result<(PreconfReceipt, Recovered<OpTransactionSigned>, u64), ApplyError>
 where
-    B: BlockBuilder<Primitives = OpPrimitives>,
-    <B::Executor as reth_evm::execute::BlockExecutor>::Result: PreRefundGasUsed,
+    B: OpBlockBuilder<'a>,
 {
     // Conversion / ec-recover failures are per-tx faults (a malformed
     // envelope can never land) → `Rejected`, not `Fatal`.
@@ -453,12 +448,12 @@ struct BuildConstraints {
 /// What computing a preconf transaction's L1 fee fields needs beyond what the
 /// build loop already carries.
 ///
-/// `l1_block_info` is fetched once per block, so each transaction costs a
-/// `clear_tx_l1_cost` rather than a fresh set of storage reads. The token ratio
-/// is the exception — see `refresh_token_ratio`.
+/// `l1_block_info` is fetched once per block rather than read from storage for
+/// each transaction. The token ratio is the exception — see
+/// `refresh_token_ratio`.
 struct L1FeeCtx<'a, ChainSpec> {
     chain_spec: &'a ChainSpec,
-    l1_block_info: op_revm::L1BlockInfo,
+    l1_block_info: L1BlockInfo,
 }
 
 impl<ChainSpec> L1FeeCtx<'_, ChainSpec> {
@@ -467,12 +462,14 @@ impl<ChainSpec> L1FeeCtx<'_, ChainSpec> {
     /// Must run before the apply it feeds — see the call site in
     /// `apply_preconf_with_da` for why. Covered end to end by
     /// `preconf::full_receipt::l1_fee_uses_the_token_ratio_in_force_before_the_tx`.
-    fn refresh_token_ratio<B: BlockBuilder>(&mut self, builder: &mut B) -> Result<(), ApplyError> {
-        use reth_revm::Database as _;
+    fn refresh_token_ratio<'a, B: OpBlockBuilder<'a>>(
+        &mut self,
+        builder: &mut B,
+    ) -> Result<(), ApplyError> {
         let ratio = builder
             .evm_mut()
-            .db_mut()
-            .storage(op_revm::constants::GAS_ORACLE_CONTRACT, op_revm::constants::TOKEN_RATIO_SLOT)
+            .state_db_mut()
+            .get_storage(&GAS_ORACLE_CONTRACT, &TOKEN_RATIO_SLOT)
             .map_err(|e| {
                 ApplyError::Fatal(PayloadBuilderError::other(BlockExecutionError::msg(format!(
                     "reading token ratio for preconf L1 fee: {e:?}"
@@ -703,7 +700,7 @@ fn with_uncompressed_cap(
 /// same `info` totals (unchanged in the single-task window between admission
 /// and apply), and only `Admit` dispatches. A gate here would be dead code.
 #[allow(clippy::too_many_arguments)]
-fn apply_preconf_with_da<B, ChainSpec>(
+fn apply_preconf_with_da<'a, B, ChainSpec>(
     builder: &mut B,
     info: &mut ExecutionInfo<OpTransactionSigned>,
     fifo: &PreconfTxSet,
@@ -715,8 +712,7 @@ fn apply_preconf_with_da<B, ChainSpec>(
     height: u64,
 ) -> Result<PreconfReceipt, ApplyError>
 where
-    B: BlockBuilder<Primitives = OpPrimitives>,
-    <B::Executor as reth_evm::execute::BlockExecutor>::Result: PreRefundGasUsed,
+    B: OpBlockBuilder<'a>,
     ChainSpec: reth_optimism_forks::OpHardforks + reth_chainspec::EthChainSpec,
 {
     let tx_da = estimated_tx_da_size(&tx);
@@ -733,9 +729,6 @@ where
     // Must happen before the apply, or this transaction's own update would
     // contaminate its own fee.
     l1_ctx.refresh_token_ratio(builder)?;
-    // `L1BlockInfo` caches the last transaction's L1 cost; without this the
-    // previous transaction's figure would be reported for this one.
-    l1_ctx.l1_block_info.clear_tx_l1_cost();
 
     let (mut receipt, recovered, evm_gas_used) =
         convert_and_apply_preconf(builder, tx, hash, height)?;
@@ -968,7 +961,7 @@ impl<'a> ReplayParentCheck<'a> {
 /// The `info` cumulative reads happen *before* the `&mut info` apply closure
 /// is constructed (the values are `u64` copies), so there is no borrow clash.
 #[allow(clippy::too_many_arguments)]
-async fn admit_and_dispatch<B, ChainSpec>(
+async fn admit_and_dispatch<'a, B, ChainSpec>(
     fifo: &PreconfTxSet,
     cfg: &PreconfConfig,
     journal: Option<&PreconfJournal>,
@@ -982,8 +975,7 @@ async fn admit_and_dispatch<B, ChainSpec>(
     replay_parent: &ReplayParentCheck<'_>,
 ) -> Result<(), PayloadBuilderError>
 where
-    B: BlockBuilder<Primitives = OpPrimitives>,
-    <B::Executor as reth_evm::execute::BlockExecutor>::Result: PreRefundGasUsed,
+    B: OpBlockBuilder<'a>,
     ChainSpec: reth_optimism_forks::OpHardforks + reth_chainspec::EthChainSpec,
 {
     let Some(entry) = fifo.find_by_hash(&hash).await else { return Ok(()) };
@@ -1292,7 +1284,7 @@ enum BestTxStep {
 /// but factored out so each call handles exactly one tx — lets the
 /// unified select! loop interleave best-tx application with preconf
 /// commitment application.
-async fn apply_one_best_tx<Builder>(
+async fn apply_one_best_tx<'a, Builder>(
     best_txs: &mut impl PayloadTransactions<
         Transaction: PoolTransaction<Consensus = OpTransactionSigned> + OpPooledTx,
     >,
@@ -1304,8 +1296,7 @@ async fn apply_one_best_tx<Builder>(
     pacer: &mut AdmissionPacer,
 ) -> Result<BestTxStep, PayloadBuilderError>
 where
-    Builder: BlockBuilder<Primitives = OpPrimitives>,
-    <Builder::Executor as reth_evm::execute::BlockExecutor>::Result: PreRefundGasUsed,
+    Builder: OpBlockBuilder<'a>,
     // For staging what executed into the fifo. Named so the compiler can find
     // the conversion, same as the pool builder does.
 {
@@ -1534,7 +1525,7 @@ where
 ///
 /// The block is a throwaway: nothing here touches the executor, so it can be
 /// called as often as a slice is published.
-fn seal_block_so_far<Evm, B>(
+fn seal_block_so_far<'a, Evm, B>(
     ctx: &OpPayloadBuilderCtx<Evm>,
     builder: &mut B,
     info: &ExecutionInfo<OpTransactionSigned>,
@@ -1544,7 +1535,7 @@ fn seal_block_so_far<Evm, B>(
 where
     Evm:
         ConfigurePostExecEvm<Primitives = OpPrimitives, NextBlockEnvCtx = OpNextBlockEnvAttributes>,
-    B: BlockBuilder<Primitives = OpPrimitives, Executor: alloy_evm::block::BlockExecutor>,
+    B: OpBlockBuilder<'a>,
 {
     let next_env_ctx = Evm::NextBlockEnvCtx::build_next_env(
         ctx.attributes(),
@@ -1602,13 +1593,10 @@ where
             &output,
             // Empty, so post-Isthmus the slice header reports the *parent's*
             // `L2ToL1MessagePasser` root — wrong on any block containing a
-            // withdrawal. Passing the live bundle does not fix it: a bundle
-            // holds only what `merge_transitions` has folded in, and slicing
-            // never merges — `slice_state_invariants` pins why. Getting the
-            // figure means assembling it from the pending transitions for this
-            // one predeploy, without touching the bundle.
+            // withdrawal. The builder hands its state out only when it
+            // finishes the block, so a slice has no live one to pass.
             //
-            // Not left open any more: the figure is not worth having. A slice
+            // Not left open: the figure is not worth having. A slice
             // is a prefix, and this root only means something once the block
             // is sealed — too early for an L1 proof, redundant against the
             // transactions the slice already carries, and not to be believed
@@ -1799,7 +1787,7 @@ impl SliceState {
     /// the block for a durability guarantee it never had (this is `flush`, not
     /// `sync_all`).
     #[allow(clippy::too_many_arguments)]
-    async fn journal_and_publish<Evm, B, P>(
+    async fn journal_and_publish<'a, Evm, B, P>(
         &mut self,
         ctx: &OpPayloadBuilderCtx<Evm>,
         builder: &mut B,
@@ -1812,7 +1800,7 @@ impl SliceState {
                 Primitives = OpPrimitives,
                 NextBlockEnvCtx = OpNextBlockEnvAttributes,
             >,
-        B: BlockBuilder<Primitives = OpPrimitives, Executor: alloy_evm::block::BlockExecutor>,
+        B: OpBlockBuilder<'a>,
         P: reth_storage_api::StateProvider,
     {
         // Before the publish below, always. See this function's docs.
@@ -1854,7 +1842,7 @@ impl SliceState {
     /// the slot its block. A subscriber that ends up short is told by the
     /// predecessor link (`prev_flashblock_id`, `prev_flashblock_hash`) and
     /// fills the gap from the canonical chain.
-    fn publish<Evm, B, P>(
+    fn publish<'a, Evm, B, P>(
         &mut self,
         ctx: &OpPayloadBuilderCtx<Evm>,
         builder: &mut B,
@@ -1866,7 +1854,7 @@ impl SliceState {
                 Primitives = OpPrimitives,
                 NextBlockEnvCtx = OpNextBlockEnvAttributes,
             >,
-        B: BlockBuilder<Primitives = OpPrimitives, Executor: alloy_evm::block::BlockExecutor>,
+        B: OpBlockBuilder<'a>,
         P: reth_storage_api::StateProvider,
     {
         // Assembling means rooting every transaction in the block, which is not
@@ -2008,7 +1996,7 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
     /// ## Execution stages
     ///
     /// 1. **Prelude** — upstream [`OpPayloadBuilderCtx`], parent-block state provider fetched twice
-    ///    (owned, to keep the async future `Send`), L1 block contract preloaded into the DB cache.
+    ///    (owned, to keep the async future `Send`).
     /// 2. **Stage 1** — `apply_pre_execution_changes`, then the build lock
     ///    ([`PreconfTxSet::lock_for_build`]). A job abandoned while it waited for the lock returns
     ///    [`AbandonedBeforeStart`] there, having touched nothing shared.
@@ -2040,9 +2028,9 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
     /// 5. **Stage 4** — SDM post-exec refund tx (only when `ctx.sdm_production_enabled()`).
     /// 6. **Stage 5** — `builder.finish` → seal + wrap into `OpBuiltPayload`.
     ///
-    /// Both preconf-tx and best-tx apply into the same in-flight
-    /// `State<DB>`, which is what makes the RPC-returned receipt
-    /// byte-equal to the sealed block's receipt.
+    /// Both preconf-tx and best-tx apply into the same in-flight state,
+    /// which is what makes the RPC-returned receipt byte-equal to the sealed
+    /// block's receipt.
     ///
     /// `N` and `Attrs` are bound on the method, not the `impl`: this is an
     /// inherent async method rather than a
@@ -2072,7 +2060,7 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
     {
         // ── Destructure upstream BuildArguments ────────────────────────
         //
-        // The fork rebuilds `State<DB>` fresh on every call, so
+        // The fork reads the parent state afresh on every call, so
         // upstream's `CachedReads` reuse optimization is not wired here
         // — the field is accepted for signature compatibility with
         // `BuildArguments` and deliberately ignored.
@@ -2105,22 +2093,15 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
 
         // ── Fetch latest state ─────────────────────────────────────────
         // Double fetch is deliberate: one goes into `StateProviderDatabase`
-        // (owned by the in-flight `State<DB>`), the other passes to
+        // (owned by the block builder), the other passes to
         // `builder.finish(...)` for state-root computation. Owned rather
         // than borrowed because `&Box<dyn StateProvider + Send>` held
         // across async `.await` points would break `Send`.
         let state_provider_for_finish = self.client.state_by_block_hash(parent_hash)?;
         let state_provider_for_db = self.client.state_by_block_hash(parent_hash)?;
         let state_db = StateProviderDatabase::new(state_provider_for_db.into_evm_state_provider());
-        let mut db = State::builder().with_database(state_db).with_bundle_update().build();
-
-        // Preload L1 block contract into the DB cache; otherwise the DA
-        // footprint gas scalar fetch panics on first tx. (Forked from
-        // upstream `OpBuilder::build`.)
-        db.load_cache_account(L1_BLOCK_CONTRACT).map_err(BlockExecutionError::other)?;
-
         // ── Stage 1: pre-execution changes ─────────────────────────────
-        let mut builder = ctx.block_builder(&mut db)?;
+        let mut builder = ctx.block_builder(state_db)?;
         builder.apply_pre_execution_changes().map_err(|err| {
             warn!(
                 target: "mantle::preconf::payload_builder",
@@ -2133,7 +2114,7 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
         // Read here rather than with the other per-block constants below,
         // because Stage 2 borrows the builder mutably. One read, one value:
         // `constraints` reuses it.
-        let base_fee = builder.evm_mut().block().basefee();
+        let base_fee = builder.evm_env().block_base_fee();
 
         // ── The queue's one writer, from here to the end of the loop ───
         //
@@ -2229,14 +2210,14 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
 
         // Pool iterator — one-shot snapshot at build start.
         let best_txs_iter_opt = (!ctx.attributes().no_tx_pool).then(|| {
-            let attrs = ctx.best_transaction_attributes(builder.evm_mut().block());
+            let attrs = ctx.best_transaction_attributes(builder.evm_env());
             BestPayloadTransactions::new(
                 self.pool.best_transactions_with_attributes(attrs).without_updates(),
             )
         });
 
         // Snapshot per-block limits (constant across the build).
-        let mut block_gas_limit = builder.evm_mut().block().gas_limit();
+        let mut block_gas_limit = builder.evm_env().block_env().gas_limit.saturating_to();
         if let Some(cfg_limit) = self.builder_config.gas_limit_config.gas_limit() {
             block_gas_limit = cfg_limit.min(block_gas_limit);
         }
@@ -2247,8 +2228,10 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
         // the Stage 2 L1 info tx — read once, reuse across all admissions.
         let da_footprint_gas_scalar =
             self.client.chain_spec().is_jovian_active_at_timestamp(attrs_timestamp).then(|| {
-                L1BlockInfo::fetch_da_footprint_gas_scalar(builder.evm_mut().db_mut())
-                    .expect("DA footprint should always be available from the database post jovian")
+                L1BlockInfo::fetch_da_footprint_gas_scalar(|slot| {
+                    builder.evm_mut().state_db_mut().get_storage(&L1_BLOCK_CONTRACT, &slot)
+                })
+                .expect("DA footprint should always be available from the database post jovian")
             });
 
         // Immutable per-block constraints — snapshotted once, constant across
@@ -2280,9 +2263,9 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
         let mut l1_ctx = L1FeeCtx {
             chain_spec: ctx.chain_spec.as_ref(),
             l1_block_info: L1BlockInfo::try_fetch(
-                builder.evm_mut().db_mut(),
+                |slot| builder.evm_mut().state_db_mut().get_storage(&L1_BLOCK_CONTRACT, &slot),
                 U256::from(predicted_height),
-                reth_optimism_evm::revm_spec_by_timestamp_after_bedrock(
+                reth_optimism_evm::spec_by_timestamp_after_bedrock(
                     ctx.chain_spec.as_ref(),
                     attrs_timestamp,
                 ),
@@ -2612,7 +2595,7 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
                             &mut info,
                         );
                         let refresh_started = std::time::Instant::now();
-                        let attrs = ctx.best_transaction_attributes(builder.evm_mut().block());
+                        let attrs = ctx.best_transaction_attributes(builder.evm_env());
                         best_txs.refresh(BestPayloadTransactions::new(
                             self.pool.best_transactions_with_attributes(attrs).without_updates(),
                         ));
@@ -2739,7 +2722,7 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
         // uniformly (sequencer / pool / preconf) — preconf-tx contributions
         // are automatically included, no special handling needed.
         if ctx.sdm_production_enabled() {
-            let block_number = builder.evm_mut().block().number().saturating_to();
+            let block_number = builder.evm_env().block_env().number.saturating_to();
             let entries = builder.executor_mut().take_post_exec_entries();
             try_include_post_exec_tx::<OpTransactionSigned, _>(block_number, entries, |tx| {
                 let recorded = tx.clone();
@@ -2807,6 +2790,7 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
         // ── Stage 5: finalize ─────────────────────────────────────────
         let BlockBuilderOutcome {
             execution_result,
+            execution_state,
             hashed_state,
             trie_updates,
             block,
@@ -2865,7 +2849,7 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
         );
 
         let execution_outcome =
-            BlockExecutionOutput { state: db.take_bundle(), result: execution_result };
+            BlockExecutionOutput { state: execution_state, result: execution_result };
 
         let executed: BuiltPayloadExecutedBlock<OpPrimitives> = BuiltPayloadExecutedBlock {
             recovered_block: Arc::new(block),
@@ -3826,10 +3810,7 @@ mod tests {
         use reth_optimism_txpool::{OpPooledTransaction, conditional::MaybeConditionalTransaction};
         use reth_payload_util::PayloadTransactionsFixed;
         use reth_primitives_traits::{InMemorySize, SealedHeader};
-        use reth_revm::{
-            db::{CacheDB, EmptyDB},
-            state::AccountInfo,
-        };
+        use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
         use std::borrow::Cow;
 
         /// Reports a forced priority fee (and so a forced default
@@ -3976,8 +3957,8 @@ mod tests {
             fn encoded_2718(&self) -> Cow<'_, alloy_primitives::Bytes> {
                 OpPooledTx::encoded_2718(&self.inner)
             }
-            fn set_extra_balance_cost(&mut self, cost: U256) {
-                self.inner.set_extra_balance_cost(cost);
+            fn set_op_fee_reservation(&mut self, cost: U256) {
+                self.inner.set_op_fee_reservation(cost);
             }
         }
 
@@ -4032,14 +4013,11 @@ mod tests {
             let forced_priority_fee: u128 = 1_000_000;
 
             let ctx = payload_builder_ctx(gas_limit);
-            let mut cache = CacheDB::new(EmptyDB::default());
-            cache.insert_account_info(
-                signer,
-                AccountInfo { balance: U256::MAX, ..Default::default() },
-            );
-            let mut db = State::builder().with_database(cache).with_bundle_update().build();
-            let mut builder = ctx.block_builder(&mut db).expect("block builder can be created");
-            let base_fee = builder.evm_mut().block().basefee();
+            let state = MockEthProvider::<OpPrimitives>::new();
+            state.add_account(signer, ExtendedAccount::new(0, U256::MAX));
+            let db = StateProviderDatabase::new((&state).into_evm_state_provider());
+            let mut builder = ctx.block_builder(db).expect("block builder can be created");
+            let base_fee = builder.evm_env().block_base_fee();
 
             let tx = ForcedTipPooledTx {
                 inner: transfer(signer, natural_priority_fee),
