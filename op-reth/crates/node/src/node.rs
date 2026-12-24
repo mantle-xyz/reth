@@ -82,7 +82,7 @@ use reth_transaction_pool::{
     CoinbaseTipOrdering, EthPoolTransaction, PoolPooledTx, PoolTransaction, TransactionOrdering,
     TransactionPool, TransactionValidationTaskExecutor, TransactionValidator,
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tokio::time::sleep;
 use url::Url;
 
@@ -214,6 +214,9 @@ pub struct OpNode {
     /// Interop failsafe gate, shared between the txpool's interop filter client (writer) and the
     /// payload builder (reader, to exclude interop txs while it is active).
     pub interop_failsafe: InteropFailsafe,
+    /// `[MANTLE]` Longest wait of `eth_sendRawTransactionSync`, from
+    /// `--rpc.send-raw-transaction-sync-timeout`; `None` keeps reth's default.
+    pub send_raw_transaction_sync_timeout: Option<Duration>,
 }
 
 /// The component builder used by the stock node configuration.
@@ -245,6 +248,7 @@ impl OpNode {
             gas_limit_config: OpGasLimitConfig::default(),
             operator_sdm_opt_in,
             interop_failsafe: InteropFailsafe::default(),
+            send_raw_transaction_sync_timeout: None,
         }
     }
 
@@ -346,6 +350,7 @@ impl OpNode {
             .with_flashblock_consensus(self.args.flashblock_consensus)
             .with_retain_forwarded_txs(self.args.retain_forwarded_txs)
             .with_block_time(self.args.block_time)
+            .with_send_raw_transaction_sync_timeout(self.send_raw_transaction_sync_timeout)
     }
 
     /// Instantiates the [`ProviderFactoryBuilder`] for an opstack node.
@@ -393,7 +398,7 @@ impl OpNode {
 /// Fails if the engine config enables state masking, which op-reth does not support.
 pub async fn launch_node(
     builder: WithLaunchContext<NodeBuilder<DatabaseEnv, OpChainSpec>>,
-    node: OpNode,
+    mut node: OpNode,
 ) -> eyre::Result<(), ErrReport> {
     // op-reth's CLI already defaults masking to 0 and rejects nonzero values; this catches
     // callers that build a `NodeConfig` without that CLI.
@@ -401,6 +406,9 @@ pub async fn launch_node(
         builder.config().engine.num_state_masking_blocks() == 0,
         "--engine.num-state-masking-blocks must be 0 on op-reth: state masking is not supported"
     );
+    // [MANTLE] reth never passes this flag on to the `eth` API.
+    node.send_raw_transaction_sync_timeout =
+        Some(builder.config().rpc.rpc_send_raw_transaction_sync_timeout);
 
     let builder = if node.args.proofs_history {
         // Defaults to `<reth-data-dir>/historical-proofs` when not supplied — see
@@ -949,6 +957,8 @@ pub struct OpAddOnsBuilder {
     flashblock_consensus: bool,
     /// Seconds between two blocks, which dates the RPC's pending block.
     block_time: Option<u64>,
+    /// `[MANTLE]` Longest wait of `eth_sendRawTransactionSync`; `None` keeps reth's default.
+    send_raw_transaction_sync_timeout: Option<Duration>,
 }
 
 impl Default for OpAddOnsBuilder {
@@ -968,6 +978,7 @@ impl Default for OpAddOnsBuilder {
             flashblocks_url: None,
             flashblock_consensus: false,
             block_time: None,
+            send_raw_transaction_sync_timeout: None,
         }
     }
 }
@@ -1020,6 +1031,15 @@ impl OpAddOnsBuilder {
     /// Configure the chain's block time in seconds, which dates the RPC's pending block.
     pub const fn with_block_time(mut self, block_time: Option<u64>) -> Self {
         self.block_time = block_time;
+        self
+    }
+
+    /// `[MANTLE]` With the longest wait of `eth_sendRawTransactionSync`.
+    pub const fn with_send_raw_transaction_sync_timeout(
+        mut self,
+        timeout: Option<Duration>,
+    ) -> Self {
+        self.send_raw_transaction_sync_timeout = timeout;
         self
     }
 
@@ -1083,6 +1103,7 @@ impl OpAddOnsBuilder {
             flashblocks_url,
             flashblock_consensus,
             block_time,
+            send_raw_transaction_sync_timeout,
         } = self;
 
         OpAddOns::new(
@@ -1094,7 +1115,8 @@ impl OpAddOnsBuilder {
                     .with_flashblocks(flashblocks_url)
                     .with_flashblock_consensus(flashblock_consensus)
                     .with_retain_forwarded_txs(retain_forwarded_txs)
-                    .with_block_time(block_time),
+                    .with_block_time(block_time)
+                    .with_send_raw_transaction_sync_timeout(send_raw_transaction_sync_timeout),
                 OpEngineValidatorBuilder,
                 OpEngineApiBuilder,
                 BasicEngineValidatorBuilder::default(),
@@ -1732,6 +1754,10 @@ where
 
 /// Network primitive types used by Optimism networks.
 pub type OpNetworkPrimitives = BasicNetworkPrimitives<OpPrimitives, OpPooledTransaction>;
+
+// [MANTLE]
+#[cfg(test)]
+mod mantle_tests;
 
 #[cfg(test)]
 mod tests {
