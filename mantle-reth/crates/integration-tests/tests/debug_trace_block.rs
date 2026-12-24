@@ -1,6 +1,7 @@
-//! `debug_traceBlock*` reports a transaction whose trace fails as `{"error": …}` for that
-//! transaction alone and traces the rest of the block, as op-geth does. Upstream reth fails the
-//! whole call instead.
+//! `debug_traceBlock*` is upstream reth v2.12.1's (provisional decision of 2026-12-23: RPC
+//! behaviour follows upstream). A transaction whose trace fails fails the whole call, where rc2 and
+//! op-geth reported `{"error": …}` for that transaction alone; block traces have no JS tracer
+//! timeout; callTracer log indexes run across the block (reth#28592).
 
 use crate::helpers::{
     mantle_payload_attributes, mantle_test_chain_spec, with_configured_mantle_node_rpc_opts,
@@ -23,51 +24,70 @@ use serde_json::{Value, json};
 
 /// The transfer whose trace the tracer below makes fail.
 const FAILING_TO: Address = address!("00000000000000000000000000000000000000aa");
-/// A transfer mined after the failing one, to check the block goes on from the right state.
+/// A transfer mined after the failing one.
 const LATER_TO: Address = address!("00000000000000000000000000000000000000bb");
 
-async fn signed_transfer(chain_id: u64, wallet: &Wallet, nonce: u64, to: Address) -> Bytes {
-    let request = TransactionRequest {
-        chain_id: Some(chain_id),
-        nonce: Some(nonce),
-        to: Some(TxKind::Call(to)),
-        gas: Some(21_000),
-        max_fee_per_gas: Some(20e9 as u128),
-        max_priority_fee_per_gas: Some(20e9 as u128),
-        value: Some(U256::from(1_000)),
-        input: TransactionInput::default(),
-        ..Default::default()
-    };
+/// Init code of a contract whose runtime code is `PUSH1 0 PUSH1 0 LOG0 STOP`: every call emits
+/// one empty log.
+const LOGGER_INIT_CODE: [u8; 15] = alloy_primitives::hex!("6560006000a0006000526006601af3");
+
+/// A node serving the debug namespace over HTTP, which the block-tracing methods need.
+fn debug_rpc() -> RpcServerArgs {
+    RpcServerArgs::default()
+        .with_unused_ports()
+        .with_http()
+        .with_http_api("eth,net,web3,debug".parse().unwrap())
+}
+
+async fn signed(wallet: &Wallet, request: TransactionRequest) -> Bytes {
     TransactionTestContext::sign_tx(wallet.inner.clone(), request).await.encoded_2718().into()
 }
 
-/// `debug_traceBlockByNumber` with `tracer`.
-async fn trace_block(client: &HttpClient, number: u64, tracer: &str) -> Vec<Value> {
-    client
-        .request(
-            "debug_traceBlockByNumber",
-            rpc_params![format!("{number:#x}"), json!({ "tracer": tracer })],
-        )
-        .await
-        .expect("debug_traceBlockByNumber must not fail the whole call")
+fn request(chain_id: u64, nonce: u64, to: TxKind, gas: u64) -> TransactionRequest {
+    TransactionRequest {
+        chain_id: Some(chain_id),
+        nonce: Some(nonce),
+        to: Some(to),
+        gas: Some(gas),
+        max_fee_per_gas: Some(20e9 as u128),
+        max_priority_fee_per_gas: Some(20e9 as u128),
+        ..Default::default()
+    }
 }
 
-/// `debug_traceBlockByHash` and `debug_traceBlock` (raw RLP) with `tracer`.
-async fn trace_block_other_ways(
+async fn signed_transfer(chain_id: u64, wallet: &Wallet, nonce: u64, to: Address) -> Bytes {
+    let request = TransactionRequest {
+        value: Some(U256::from(1_000)),
+        input: TransactionInput::default(),
+        ..request(chain_id, nonce, TxKind::Call(to), 21_000)
+    };
+    signed(wallet, request).await
+}
+
+/// The three block-tracing methods with `options`: by number, by hash and on the raw RLP block.
+async fn trace_block_three_ways(
     client: &HttpClient,
+    number: u64,
     hash: B256,
     rlp: Bytes,
-    tracer: &str,
-) -> [Vec<Value>; 2] {
-    let by_hash = client
-        .request("debug_traceBlockByHash", rpc_params![hash, json!({ "tracer": tracer })])
-        .await
-        .expect("debug_traceBlockByHash must not fail the whole call");
-    let raw = client
-        .request("debug_traceBlock", rpc_params![rlp, json!({ "tracer": tracer })])
-        .await
-        .expect("debug_traceBlock must not fail the whole call");
-    [by_hash, raw]
+    options: Value,
+) -> [(&'static str, Result<Vec<Value>, ClientError>); 3] {
+    [
+        (
+            "debug_traceBlockByNumber",
+            client
+                .request(
+                    "debug_traceBlockByNumber",
+                    rpc_params![format!("{number:#x}"), options.clone()],
+                )
+                .await,
+        ),
+        (
+            "debug_traceBlockByHash",
+            client.request("debug_traceBlockByHash", rpc_params![hash, options.clone()]).await,
+        ),
+        ("debug_traceBlock", client.request("debug_traceBlock", rpc_params![rlp, options]).await),
+    ]
 }
 
 fn entry(traces: &[Value], hash: B256) -> &Value {
@@ -75,24 +95,22 @@ fn entry(traces: &[Value], hash: B256) -> &Value {
     traces.iter().find(|t| t["txHash"] == hash).expect("every transaction has an entry")
 }
 
+/// A JS tracer that fails one transaction's trace fails the whole block trace, by every method.
+/// Upstream's `trace_block_with` returns the first trace error (`get_trace(..)?` in
+/// `crates/rpc/rpc/src/debug.rs`); rc2 reported `{"error": …}` for that transaction alone.
 #[tokio::test]
-async fn trace_block_reports_a_failed_transaction_trace_per_transaction() {
+async fn trace_block_fails_the_whole_call_when_one_trace_fails() {
     let chain_spec = mantle_test_chain_spec();
     let chain_id = chain_spec.chain().id();
     let wallet = Wallet::default().with_chain_id(chain_id);
 
-    // The block-tracing methods are only served where the debug namespace is enabled.
-    let rpc = RpcServerArgs::default()
-        .with_unused_ports()
-        .with_http()
-        .with_http_api("eth,net,web3,debug".parse().unwrap());
     with_configured_mantle_node_rpc_opts(
         MantleNode::default(),
         chain_spec,
         mantle_payload_attributes,
         TreeConfig::default(),
         None,
-        rpc,
+        debug_rpc(),
         move |node, client| async move {
             let mut node = node;
             let failing = node
@@ -108,6 +126,8 @@ async fn trace_block_reports_a_failed_transaction_trace_per_transaction() {
             let block = node.advance_block().await.expect("mine both transfers");
             node.sync_to(block.block().hash()).await.expect("settle block");
             let number = block.block().header().number;
+            let hash = block.block().hash();
+            let transactions = block.block().body().transactions.len();
             let rlp: Bytes = alloy_rlp::encode(block.block().clone_block()).into();
 
             // Each transaction reports the sender's balance after it ran; the throwing variant
@@ -118,27 +138,25 @@ async fn trace_block_reports_a_failed_transaction_trace_per_transaction() {
                 result:function(ctx,db){if(toHex(ctx.to)=='0x00000000000000000000000000000000000000aa')\
                 throw new Error('boom');return db.getBalance(ctx.from).toString()}}";
 
-            let reference = trace_block(&client, number, reporting).await;
-            let traces = trace_block(&client, number, throwing).await;
-
-            assert_eq!(traces.len(), reference.len(), "one entry per transaction");
-            let failed = entry(&traces, failing);
-            assert!(failed.get("result").is_none(), "the failed trace has no result: {failed}");
-            let error = failed["error"].as_str().expect("the failed trace has an error");
-            assert!(error.contains("boom"), "the error is the tracer's: {error}");
-
-            // Every other transaction, the later transfer included, traces as if nothing failed:
-            // the block went on from the state the failed transaction actually left.
-            for trace in traces.iter().filter(|t| t["txHash"] != format!("{failing:#x}")) {
-                let hash: B256 = serde_json::from_value(trace["txHash"].clone()).unwrap();
-                assert_eq!(trace, entry(&reference, hash), "trace of {hash} is unaffected");
-            }
-            assert!(entry(&traces, later)["result"].is_string(), "the later transfer is traced");
-
-            // The other two block-tracing methods behave the same.
-            for other in trace_block_other_ways(&client, block.block().hash(), rlp, throwing).await
+            // Without a failing trace, every method traces every transaction.
+            let options = json!({ "tracer": reporting });
+            for (method, result) in
+                trace_block_three_ways(&client, number, hash, rlp.clone(), options).await
             {
-                assert_eq!(other, traces);
+                let traces = result.unwrap_or_else(|err| panic!("{method} must succeed: {err}"));
+                assert_eq!(traces.len(), transactions, "{method}: one entry per transaction");
+                for tx in [failing, later] {
+                    assert!(entry(&traces, tx)["result"].is_string(), "{method} traces {tx}");
+                }
+            }
+
+            // One failing trace fails the whole call, with the tracer's error.
+            let options = json!({ "tracer": throwing });
+            for (method, result) in trace_block_three_ways(&client, number, hash, rlp, options).await
+            {
+                let err = result.expect_err("one failing trace fails the whole call");
+                assert!(matches!(&err, ClientError::Call(_)), "{method}: a JSON-RPC error: {err:?}");
+                assert!(err.to_string().contains("boom"), "{method}: the tracer's error: {err}");
             }
         },
     )
@@ -169,82 +187,102 @@ async fn trace_block_needs_the_debug_namespace() {
     .await;
 }
 
-/// A JS tracer timeout also bounds the per-transaction fallback. The upstream path times out on the
-/// endless loop below and fails, which sends the block through the fallback; without the same
-/// interrupt there the retrace would run the loop to the end of its gas with no limit.
+/// Removes the `index` of every log in a callTracer frame and its subcalls, returning the removed
+/// indexes in order. An index is a quantity: a hex string, or a number.
+fn take_log_indexes(frame: &mut Value) -> Vec<u64> {
+    let mut indexes = Vec::new();
+    if let Some(logs) = frame.get_mut("logs").and_then(Value::as_array_mut) {
+        for log in logs {
+            if let Some(index) = log.as_object_mut().and_then(|log| log.remove("index")) {
+                let index = match &index {
+                    Value::String(hex) => {
+                        u64::from_str_radix(hex.trim_start_matches("0x"), 16).ok()
+                    }
+                    other => other.as_u64(),
+                };
+                indexes.push(index.expect("a log index is a quantity"));
+            }
+        }
+    }
+    if let Some(calls) = frame.get_mut("calls").and_then(Value::as_array_mut) {
+        for call in calls {
+            indexes.extend(take_log_indexes(call));
+        }
+    }
+    indexes
+}
+
+/// `debug_traceBlockByNumber` with callTracer returns one entry per transaction, with its hash,
+/// whose result is `debug_traceTransaction`'s for the same transaction (R11). The one difference
+/// is that log indexes run across the block (reth#28592, `set_next_log_index` in upstream's
+/// `trace_block_with`), so they are compared separately.
+///
+/// The index assertions follow upstream's source; check them against the first real run.
 #[tokio::test]
-async fn trace_block_fallback_honours_the_tracer_timeout() {
+async fn trace_block_call_tracer_matches_per_transaction_traces() {
     let chain_spec = mantle_test_chain_spec();
     let chain_id = chain_spec.chain().id();
     let wallet = Wallet::default().with_chain_id(chain_id);
-    let sender = wallet.inner.address();
+    let logger = wallet.inner.address().create(0);
 
-    let rpc = RpcServerArgs::default()
-        .with_unused_ports()
-        .with_http()
-        .with_http_api("eth,net,web3,debug".parse().unwrap());
     with_configured_mantle_node_rpc_opts(
         MantleNode::default(),
         chain_spec,
         mantle_payload_attributes,
         TreeConfig::default(),
         None,
-        rpc,
+        debug_rpc(),
         move |node, client| async move {
             let mut node = node;
-            // Deploys `JUMPDEST PUSH1 0 JUMP`, a loop that runs until it is out of gas.
+            // A deployment without logs, then two calls that log once each.
             let deploy = TransactionRequest {
-                chain_id: Some(chain_id),
-                nonce: Some(0),
-                to: Some(TxKind::Create),
-                gas: Some(200_000),
-                max_fee_per_gas: Some(20e9 as u128),
-                max_priority_fee_per_gas: Some(20e9 as u128),
-                input: TransactionInput::new(
-                    alloy_primitives::hex!("635b6000566000526004601cf3").into(),
-                ),
-                ..Default::default()
+                input: TransactionInput::new(LOGGER_INIT_CODE.into()),
+                ..request(chain_id, 0, TxKind::Create, 200_000)
             };
-            let call = TransactionRequest {
-                chain_id: Some(chain_id),
-                nonce: Some(1),
-                to: Some(TxKind::Call(sender.create(0))),
-                gas: Some(25_000_000),
-                max_fee_per_gas: Some(20e9 as u128),
-                max_priority_fee_per_gas: Some(20e9 as u128),
-                ..Default::default()
-            };
-            for request in [deploy, call] {
-                let raw: Bytes = TransactionTestContext::sign_tx(wallet.inner.clone(), request)
-                    .await
-                    .encoded_2718()
-                    .into();
-                node.rpc.inject_tx(raw).await.expect("transaction admitted");
+            let mut hashes =
+                vec![node.rpc.inject_tx(signed(&wallet, deploy).await).await.expect("deploy")];
+            for nonce in [1, 2] {
+                let call = request(chain_id, nonce, TxKind::Call(logger), 100_000);
+                hashes.push(node.rpc.inject_tx(signed(&wallet, call).await).await.expect("call"));
             }
-            let block = node.advance_block().await.expect("mine both transactions");
+            let block = node.advance_block().await.expect("mine the three transactions");
             node.sync_to(block.block().hash()).await.expect("settle block");
             let number = block.block().header().number;
 
-            // Some work per step, so the loop outlasts the timeout by a wide margin.
-            let tracer = "{n:0,step:function(){for(var i=0;i<20;i++){this.n+=i}},\
-                fault:function(){},result:function(){return this.n}}";
-            let started = std::time::Instant::now();
-            let result: Result<Vec<Value>, ClientError> = client
+            let options = json!({ "tracer": "callTracer", "tracerConfig": { "withLog": true } });
+            let traces: Vec<Value> = client
                 .request(
                     "debug_traceBlockByNumber",
-                    rpc_params![
-                        format!("{number:#x}"),
-                        json!({ "tracer": tracer, "timeout": "100ms" })
-                    ],
+                    rpc_params![format!("{number:#x}"), options.clone()],
                 )
-                .await;
-            let err = result.expect_err("the trace times out");
-            assert!(err.to_string().contains("timeout"), "a timeout error: {err}");
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(10),
-                "{:?}",
-                started.elapsed()
+                .await
+                .expect("debug_traceBlockByNumber");
+            assert_eq!(
+                traces.len(),
+                block.block().body().transactions.len(),
+                "one per transaction"
             );
+
+            let mut logs_before = 0u64;
+            for hash in &hashes {
+                let mut in_block = entry(&traces, *hash)["result"].clone();
+                let mut alone: Value = client
+                    .request("debug_traceTransaction", rpc_params![*hash, options.clone()])
+                    .await
+                    .expect("debug_traceTransaction");
+
+                let block_indexes = take_log_indexes(&mut in_block);
+                take_log_indexes(&mut alone);
+                assert_eq!(in_block, alone, "the block trace of {hash} is its own trace");
+
+                // Log indexes continue from the logs of the transactions before it.
+                let count = block_indexes.len() as u64;
+                let expected: Vec<u64> = (logs_before..logs_before + count).collect();
+                assert_eq!(block_indexes, expected, "log indexes of {hash} in the block trace");
+                logs_before += count;
+            }
+            // Each call logged once, so the second call's log has index 1.
+            assert_eq!(logs_before, 2, "each call logs once");
         },
     )
     .await;
