@@ -636,6 +636,40 @@ fn block_gas_used_for_admission<T>(info: &ExecutionInfo<T>) -> u64 {
     info.cumulative_evm_gas_used
 }
 
+/// The block-capacity verdict for one preconf transaction, read from the
+/// block's running totals in `info`: [`preconf_admission`] (DA and gas, the gas
+/// counted by [`block_gas_used_for_admission`]), the RLP budget, then
+/// [`with_uncompressed_cap`].
+fn block_capacity_admission<T>(
+    info: &ExecutionInfo<T>,
+    tx_da: u64,
+    tx_gas: u64,
+    tx_rlp_length: usize,
+    tx_uncompressed: u64,
+    limits: BuildConstraints,
+    source: PreconfSource,
+) -> Admission {
+    let da_used = info.cumulative_da_bytes_used;
+    let gas_used = block_gas_used_for_admission(info);
+    let admission = combined_preconf_admission(
+        preconf_admission(tx_da, tx_gas, da_used, gas_used, limits, source),
+        // Constant `true` for the SDM refund flag, for the same reason the
+        // matching `record_transaction` in `apply_preconf_with_da` uses one: a
+        // preconf transaction is an `alloy_consensus::TxEnvelope`, which has no
+        // deposit and no post-exec variant.
+        info.block_size.admission(tx_rlp_length, true),
+        tx_rlp_length,
+        source,
+    );
+    with_uncompressed_cap(
+        admission,
+        tx_uncompressed,
+        info.cumulative_uncompressed_bytes,
+        limits.max_uncompressed_block_size,
+        source,
+    )
+}
+
 /// Compose the existing DA/gas verdict with the shared RLP budget before dispatch.
 fn combined_preconf_admission(
     da_gas_admission: Admission,
@@ -1080,25 +1114,15 @@ where
         }
     }
 
-    // (3) Block-capacity admission. Reads are `u64` copies → the immutable
-    // borrow of `*info` ends before the `&mut info` closure below.
-    let da_used = info.cumulative_da_bytes_used;
-    let gas_used = block_gas_used_for_admission(info);
-    let admission = combined_preconf_admission(
-        preconf_admission(tx_da, tx_gas, da_used, gas_used, limits, source),
-        // Constant `true` for the SDM refund flag, for the same reason the
-        // matching `record_transaction` in `apply_preconf_with_da` uses one:
-        // `entry.tx` is an `alloy_consensus::TxEnvelope`, which has no deposit
-        // and no post-exec variant.
-        info.block_size.admission(tx_rlp_length, true),
+    // (3) Block-capacity admission. It returns an owned verdict, so the
+    // immutable borrow of `*info` ends before the `&mut info` closure below.
+    let admission = block_capacity_admission(
+        info,
+        tx_da,
+        tx_gas,
         tx_rlp_length,
-        source,
-    );
-    let admission = with_uncompressed_cap(
-        admission,
         tx_uncompressed,
-        info.cumulative_uncompressed_bytes,
-        limits.max_uncompressed_block_size,
+        limits,
         source,
     );
     admission.record_rejection_metrics();
@@ -3872,13 +3896,16 @@ mod tests {
     /// The preconf admission gate counts the gas the block has burned before
     /// refunds, as the block executor does. Counting the refunded total
     /// (50,000 + 60,000 ≤ 150,000) would let the transaction through and the
-    /// executor would then fail the build.
+    /// executor would then fail the build. Goes through
+    /// `block_capacity_admission`, the function `admit_and_dispatch` calls, so
+    /// it fails if that reads the wrong counter.
     #[test]
     fn the_admission_gate_counts_gas_before_the_refund() {
         let (info, limits) = refunded_block();
-        let gas_used = block_gas_used_for_admission(&info);
-        assert_eq!(gas_used, 100_000);
-        match preconf_admission(0, 60_000, 0, gas_used, limits, PreconfSource::Rpc) {
+        assert_eq!(block_gas_used_for_admission(&info), 100_000);
+        let admission =
+            |source| block_capacity_admission(&info, 0, 60_000, 100, 100, limits, source);
+        match admission(PreconfSource::Rpc) {
             Admission::Reject(PreconfError::BuilderRejected(reason)) => {
                 assert_eq!(
                     reason,
@@ -3887,9 +3914,13 @@ mod tests {
             }
             other => panic!("expected a rejection, got {other:?}"),
         }
+        assert!(matches!(admission(PreconfSource::Replay), Admission::Defer));
+        // The same transaction fits once the block has burned 50,000 less.
+        let mut fits = ExecutionInfo::<OpTransactionSigned>::default();
+        fits.accumulate_gas(50_000, 50_000);
         assert!(matches!(
-            preconf_admission(0, 60_000, 0, gas_used, limits, PreconfSource::Replay),
-            Admission::Defer
+            block_capacity_admission(&fits, 0, 60_000, 100, 100, limits, PreconfSource::Rpc),
+            Admission::Admit
         ));
     }
 
