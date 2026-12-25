@@ -1,10 +1,12 @@
 //! `[MANTLE]` Which requests historical forwarding sends to the endpoint, with Mantle mainnet's
-//! cutoff. The same cases run over HTTP and WS in `mantle-reth-integration-tests`'s
-//! `historical_rpc.rs`.
+//! cutoff. The cases from before the raw `debug_traceBlock` and `eth_estimateTotalFee` routes also
+//! run over HTTP and WS in `mantle-reth-integration-tests`'s `historical_rpc.rs`; the newer ones
+//! are covered only here.
 
-use super::{HistoricalRpcClient, HistoricalRpcInner};
+use super::{HistoricalRpcClient, HistoricalRpcInner, decode_block_number};
 use alloy_consensus::{Block, BlockBody, Header, SignableTransaction, TxLegacy};
-use alloy_primitives::{B256, Signature};
+use alloy_primitives::{Address, B256, Bytes, Signature};
+use alloy_rlp::Encodable;
 use alloy_rpc_client::RpcClient;
 use alloy_transport::mock::Asserter;
 use jsonrpsee_core::server::MethodResponse;
@@ -115,6 +117,142 @@ fn routes_transactions_by_their_block() {
             assert_eq!(historical.should_forward_request(&request), forwarded, "{method} {hash}");
         }
     }
+}
+
+/// The trace and Otterscan methods that take a transaction hash stay local because the endpoint
+/// does not serve them. Only a hash unknown locally would fall back to the local answer on the
+/// endpoint's error; a known transaction before the cutoff would get its "method not found"
+/// (-32601) back if these were forwarded.
+#[test]
+fn keeps_trace_and_otterscan_transaction_methods_local() {
+    let historical = historical(Asserter::new());
+    for method in [
+        "trace_transaction",
+        "trace_get",
+        "trace_replayTransaction",
+        "trace_transactionOpcodeGas",
+        "ots_traceTransaction",
+        "ots_getTransactionError",
+        "ots_getInternalOperations",
+    ] {
+        for hash in [tx(CUTOFF - 1).tx_hash(), tx(CUTOFF).tx_hash(), B256::ZERO] {
+            let request = request(method, &json!([hash]));
+            assert!(!historical.should_forward_request(&request), "{method} {hash}");
+        }
+    }
+}
+
+/// `eth_estimateTotalFee` is routed by its optional block, which defaults to the latest.
+#[test]
+fn routes_estimate_total_fee_by_its_block() {
+    let historical = historical(Asserter::new());
+    let old_hash = Header { number: CUTOFF - 1, ..Default::default() }.hash_slow();
+    let call = json!({ "to": Address::ZERO });
+    for (block, forwarded) in [
+        (Some(json!(OLD)), true),
+        (Some(json!(old_hash)), true),
+        // Unknown here, so the endpoint may have it.
+        (Some(json!(B256::ZERO)), true),
+        (Some(json!(LOCAL)), false),
+        (Some(json!("latest")), false),
+        (Some(Value::Null), false),
+        (None, false),
+    ] {
+        let mut params = vec![call.clone()];
+        params.extend(block);
+        let params = Value::Array(params);
+        let request = request("eth_estimateTotalFee", &params);
+        assert_eq!(historical.should_forward_request(&request), forwarded, "{params}");
+    }
+}
+
+/// Methods op-geth does not serve stay local even for a block before the cutoff: the endpoint
+/// could only answer "method not found".
+#[test]
+fn keeps_methods_the_endpoint_does_not_serve_local() {
+    let historical = historical(Asserter::new());
+    let old_hash = Header { number: CUTOFF - 1, ..Default::default() }.hash_slow();
+    let call = json!({ "to": Address::ZERO });
+    let bundles = json!([{ "transactions": [call.clone()] }]);
+    for (method, params) in [
+        ("trace_block", json!([OLD])),
+        ("trace_block", json!([old_hash])),
+        ("trace_replayBlockTransactions", json!([OLD, ["trace"]])),
+        ("trace_blockOpcodeGas", json!([OLD])),
+        ("trace_call", json!([call, ["trace"], OLD])),
+        ("trace_callMany", json!([[[call, ["trace"]]], OLD])),
+        ("trace_rawTransaction", json!(["0x00", ["trace"], OLD])),
+        ("trace_filter", json!([{ "fromBlock": OLD, "toBlock": OLD }])),
+        ("trace_filter", json!([{ "blockHash": old_hash }])),
+        ("debug_traceCallMany", json!([bundles, { "blockNumber": OLD }])),
+        ("eth_callMany", json!([bundles, { "blockNumber": OLD }])),
+        ("ots_getBlockDetails", json!([OLD])),
+        ("ots_getBlockDetailsByHash", json!([old_hash])),
+        ("ots_getHeaderByNumber", json!([OLD])),
+        ("erigon_getHeaderByNumber", json!([OLD])),
+        ("ots_getBlockTransactions", json!([OLD, 0, 25])),
+        ("ots_hasCode", json!([Address::ZERO, OLD])),
+    ] {
+        let request = request(method, &params);
+        assert!(!historical.should_forward_request(&request), "{method} {params}");
+    }
+}
+
+/// `debug_traceBlock` takes the block as RLP, so its number comes from the decoded header.
+#[test]
+fn routes_raw_blocks_by_their_header() {
+    let historical = historical(Asserter::new());
+    let rlp_block = |number: u64| {
+        let block = Block {
+            header: Header { number, ..Default::default() },
+            body: BlockBody { transactions: vec![tx(number)], ..Default::default() },
+        };
+        let mut rlp = Vec::new();
+        block.encode(&mut rlp);
+        Bytes::from(rlp)
+    };
+    let header_only = {
+        let mut rlp = Vec::new();
+        Header { number: CUTOFF - 1, ..Default::default() }.encode(&mut rlp);
+        Bytes::from(rlp)
+    };
+    let truncated = rlp_block(CUTOFF - 1).slice(..40);
+    for (params, forwarded) in [
+        (json!([rlp_block(CUTOFF - 1)]), true),
+        (json!([rlp_block(CUTOFF - 1), { "tracer": "callTracer" }]), true),
+        (json!([rlp_block(0)]), true),
+        (json!([rlp_block(CUTOFF)]), false),
+        (json!([rlp_block(CUTOFF + 1)]), false),
+        // Malformed blocks are left to the local handler to reject.
+        (json!([truncated]), false),
+        (json!([header_only]), false),
+        (json!([Bytes::new()]), false),
+        (json!(["0x80"]), false),
+        (json!(["not hex"]), false),
+        (json!([]), false),
+    ] {
+        let request = request("debug_traceBlock", &params);
+        assert_eq!(historical.should_forward_request(&request), forwarded, "{params}");
+    }
+    assert_eq!(decode_block_number(&rlp_block(CUTOFF - 1)), Some(CUTOFF - 1));
+}
+
+/// An error from the endpoint reaches the caller as is, e.g. op-geth refusing
+/// `eth_estimateTotalFee` before Arsia.
+#[tokio::test]
+async fn endpoint_errors_reach_the_caller() {
+    let message = "eth_estimateTotalFee is not supported for pre-Arsia blocks";
+    let asserter = Asserter::new();
+    asserter.push_failure(alloy_json_rpc::ErrorPayload {
+        code: -32000,
+        message: message.into(),
+        data: None,
+    });
+    let request = request("eth_estimateTotalFee", &json!([{ "to": Address::ZERO }, OLD]));
+    let response = historical(asserter).maybe_forward_request(&request).await.unwrap();
+    let response: Value = serde_json::from_str(&response.to_json()).unwrap();
+    assert_eq!(response["error"]["code"], -32000);
+    assert_eq!(response["error"]["message"], message);
 }
 
 /// Fee ratios keep every digit the endpoint wrote.

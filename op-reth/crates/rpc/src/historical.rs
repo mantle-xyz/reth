@@ -1,9 +1,11 @@
 //! Client support for optimism historical RPC requests.
 
 use crate::sequencer::Error;
+use alloy_consensus::Header;
 use alloy_eips::{BlockId, BlockNumberOrTag};
 use alloy_json_rpc::{RpcRecv, RpcSend};
-use alloy_primitives::{B256, BlockNumber, U64};
+use alloy_primitives::{B256, BlockNumber, Bytes, U64};
+use alloy_rlp::Decodable;
 use alloy_rpc_client::RpcClient;
 use alloy_rpc_types_eth::Filter;
 use alloy_transport::TransportErrorKind;
@@ -290,6 +292,11 @@ where
             "eth_getRawTransactionByHash" => self.transaction_forward_reason(req),
             // [MANTLE] Raw transaction reads by hash follow the same rule.
             "debug_getRawTransaction" => self.transaction_forward_reason(req),
+            // [MANTLE] The trace and Otterscan methods that take a transaction hash
+            // (`trace_transaction`, `trace_get`, `trace_replayTransaction`,
+            // `trace_transactionOpcodeGas`, `ots_traceTransaction`, `ots_getTransactionError`,
+            // `ots_getInternalOperations`) are deliberately not listed: only methods op-geth
+            // serves are forwarded (see `extract_block_id_for_method`).
             // [MANTLE] Fee history is routed by the earliest block of its range.
             "eth_feeHistory" => {
                 self.should_forward_fee_history(req).then_some(ForwardReason::PreBedrock)
@@ -621,6 +628,13 @@ enum ParseError {
 }
 
 /// Extracts the block ID from request parameters based on the method name
+///
+/// `[MANTLE]` Only methods the historical endpoint (op-geth) serves are listed. The others, e.g.
+/// `trace_*`, `debug_traceCallMany`, `eth_callMany` and `ots_*`, are answered locally even for a
+/// block before the cutoff (a node without that block returns an error) rather than sent to an
+/// endpoint that can only answer "method not found". The list is checked against the minimum
+/// op-geth version required of the historical endpoint, `v1.6.2-rc0` (the methods are also
+/// present in `v1.6.3`); `MANTLE_CHANGES.md` lists what is and is not forwarded.
 fn extract_block_id_for_method(method: &str, params: &Params<'_>) -> Option<BlockId> {
     match method {
         "eth_getBlockByNumber" |
@@ -654,6 +668,14 @@ fn extract_block_id_for_method(method: &str, params: &Params<'_>) -> Option<Bloc
         // [MANTLE] Simulation runs on top of the given block's state, like `eth_call`.
         "eth_simulateV1" => parse_block_id_from_params(params, 1),
         "eth_getStorageAt" | "eth_getProof" => parse_block_id_from_params(params, 2),
+        // [MANTLE] The block is optional and defaults to the latest, so only an explicit block
+        // before the cutoff is forwarded. op-geth answers it with its own pre-Arsia error.
+        "eth_estimateTotalFee" => parse_block_id_from_params(params, 1),
+        // [MANTLE] The block is only given as RLP; its header carries the number.
+        "debug_traceBlock" => {
+            let rlp_block: Bytes = params.sequence().next().ok()?;
+            decode_block_number(&rlp_block).map(BlockId::number)
+        }
         // [MANTLE] Log queries and log filters are routed by the first block of their range.
         "eth_getLogs" | "eth_newFilter" => {
             let filter: Filter = params.one().ok()?;
@@ -673,6 +695,17 @@ fn parse_block_id_from_params(params: &Params<'_>, position: usize) -> Option<Bl
     let values: Vec<serde_json::Value> = params.parse().ok()?;
     let val = values.into_iter().nth(position)?;
     serde_json::from_value::<BlockId>(val).ok()
+}
+
+/// `[MANTLE]` Decodes the number of an RLP-encoded block from its header, without decoding the
+/// transactions. Returns `None` if the block or its header does not decode.
+fn decode_block_number(rlp_block: &[u8]) -> Option<BlockNumber> {
+    let mut buf = rlp_block;
+    let block = alloy_rlp::Header::decode(&mut buf).ok()?;
+    if !block.list {
+        return None;
+    }
+    Header::decode(&mut buf).ok().map(|header| header.number)
 }
 
 /// Parses a transaction hash from the first parameter.

@@ -9779,6 +9779,7 @@ dependencies = [
  "alloy-json-rpc",
  "alloy-op-hardforks",
  "alloy-primitives",
+ "alloy-rlp",
  "alloy-rpc-client",
  "alloy-rpc-types-debug",
  "alloy-rpc-types-engine",
