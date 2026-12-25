@@ -28,11 +28,10 @@ use reth_execution_types::BlockExecutionOutput;
 use reth_primitives_traits::{Account, NodePrimitives, RecoveredBlock, SealedHeader};
 use reth_provider::{DBProvider, DatabaseProviderFactory};
 use reth_trie::{HashedPostState, HashedStorage, TrieInputSorted};
-use reth_trie_common::updates::TrieUpdates;
+use reth_trie_common::{bundle_state::BundleState, updates::TrieUpdates};
 use reth_trie_db::{
     DatabaseHashedCursorFactory, DatabaseStorageRoot, DatabaseTrieCursorFactory, LegacyKeyAdapter,
 };
-use reth_trie_common::bundle_state::BundleState;
 use std::{
     collections::BTreeMap,
     fs::File,
