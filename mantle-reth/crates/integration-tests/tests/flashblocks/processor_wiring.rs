@@ -7,6 +7,14 @@
 //! (not a stand-alone slice runner) with a counter contract whose every call
 //! reads the value the previous call wrote, so a path that read a stale state
 //! shows up as a wrong count and a different gas charge.
+//!
+//! The first two tests do not tell the extension apart from the processor's
+//! fallback for a missing live state (`build_pending_state` from the canonical
+//! parent, logged as "live pending state unavailable"): the fallback reaches
+//! the same state and reuses the earlier transactions' cached results and
+//! execution times, so nothing a test can read differs. Forcing the fallback on
+//! both paths leaves these tests passing. In normal operation the live state is
+//! present whenever these paths run; the third test covers the rebuild itself.
 
 use std::sync::Arc;
 

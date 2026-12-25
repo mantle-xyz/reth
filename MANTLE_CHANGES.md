@@ -24,7 +24,7 @@ and not re-applied yet.
 | `op-reth/` | OP `op-reth/v2.11.0` (`f3c48c1`) plus §2 | `ethereum-optimism/optimism#24591` head `af8db35f`; §2 not re-applied. Merge base: split `c770d05f` on `op-reth-split`, recorded by the ours-merge `14ae27a36` (§6) |
 | reth crates | `ethereum-optimism/reth` `op-v2.8.1-0` plus `patches/` (§3) | `paradigmxyz/reth` `v2.12.1`; §3 not re-applied |
 | Execution | revm `v120-mantle.1`; op-revm and alloy-op-evm from mantle-v2 | evm2 `1.0.0`; op-evm2 from mantle-v2 |
-| Tracing | revm-inspectors `v0.44.3-mantle.1` | evm2-inspectors `1.0.0`; no workspace crate depends on revm-inspectors, whose pin is dropped with the revm family (§5) |
+| Tracing | revm-inspectors `v0.44.3-mantle.1` | evm2-inspectors `1.0.0`; no workspace crate depends on revm-inspectors, and its pin can be dropped, coordinated with the root `Cargo.toml` owner (§5) |
 | mantle-v2 crates | tag `kona-node/v1.13.0-mantle.1` | branch `dev/eip-8141` |
 
 ## 2. Edits to `op-reth/`
