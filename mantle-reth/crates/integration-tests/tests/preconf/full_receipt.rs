@@ -233,6 +233,7 @@ async fn preconf_receipt_matches_sealed_receipt() {
         .payload_id
         .expect("payload_id present");
 
+    let before = SenderSnapshot::read(&http, wallet.inner.address()).await;
     let raw_tx = signed_weth_deposit(chain_id, &wallet, 0).await;
     let http_c = http.clone();
     let rpc_task = tokio::spawn(async move { send_preconf(&http_c, raw_tx).await });
@@ -257,6 +258,8 @@ async fn preconf_receipt_matches_sealed_receipt() {
     // Per-log fields (including `blockTimestamp`) are checked inside
     // `assert_receipts_agree`.
     assert_receipts_agree(&preconf, &sealed);
+    // The deposit moves 1 wei into WETH.
+    assert_sender_charged(&http, &before, &preconf, U256::from(1u64)).await;
 }
 
 /// A revert is an outcome, not a missing receipt. Status is 0, the logs are
@@ -301,6 +304,7 @@ async fn revert_tx_receipt_matches_sealed_receipt() {
     let raw_tx: alloy_primitives::Bytes =
         TransactionTestContext::sign_tx(wallet.inner.clone(), request).await.encoded_2718().into();
 
+    let before = SenderSnapshot::read(&http, wallet.inner.address()).await;
     let http_c = http.clone();
     let rpc_task = tokio::spawn(async move { send_preconf(&http_c, raw_tx).await });
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -327,6 +331,9 @@ async fn revert_tx_receipt_matches_sealed_receipt() {
     // A reverted transaction still lands, so it still has a canonical receipt.
     let sealed = sealed_receipt(&http, preconf.tx_hash).await;
     assert_receipts_agree(&preconf, &sealed);
+    // A revert moves no value but still pays for gas, the L1 fee and the
+    // operator fee, and still consumes the nonce.
+    assert_sender_charged(&http, &before, &preconf, U256::ZERO).await;
 }
 
 /// `logIndex` is block-global. A transaction landing behind another that
@@ -584,12 +591,68 @@ fn assert_receipts_agree(
     assert_eq!(logs.len(), sealed.inner.inner.logs().len(), "log count");
     for (got, want) in logs.iter().zip(sealed.inner.inner.logs()) {
         assert_eq!(got.address, want.address(), "log address");
+        assert_eq!(got.topics, want.topics(), "log topics");
+        assert_eq!(got.data, want.data().data, "log data");
         assert_eq!(got.log_index, want.log_index, "logIndex");
         assert_eq!(got.transaction_index, want.transaction_index, "log transactionIndex");
         assert_eq!(got.block_number, want.block_number, "log blockNumber");
         assert_eq!(got.block_timestamp, want.block_timestamp, "log blockTimestamp");
         assert_eq!(got.removed, Some(want.removed), "log removed");
     }
+}
+
+/// The sender's `latest` balance and nonce, read before a preconf is sent.
+struct SenderSnapshot {
+    address: Address,
+    balance: U256,
+    nonce: u64,
+}
+
+impl SenderSnapshot {
+    async fn read(client: &mantle_reth_integration_tests::RpcClient, address: Address) -> Self {
+        let balance: U256 =
+            client.request("eth_getBalance", (address, "latest")).await.expect("eth_getBalance");
+        let nonce: U256 = client
+            .request("eth_getTransactionCount", (address, "latest"))
+            .await
+            .expect("eth_getTransactionCount");
+        Self { address, balance, nonce: nonce.to::<u64>() }
+    }
+}
+
+/// What the preconf receipt says the sender paid is what the sealed block took.
+///
+/// Every term comes from the preconf receipt: `value + gasUsed *
+/// effectiveGasPrice + l1Fee + operator fee`, the operator fee being
+/// `gasUsed * operatorFeeScalar * 100 + operatorFeeConstant` (both `0` when
+/// absent, as in this suite's chain spec). The nonce advances by exactly one.
+async fn assert_sender_charged(
+    client: &mantle_reth_integration_tests::RpcClient,
+    before: &SenderSnapshot,
+    preconf: &PreconfTxEvent,
+    value: U256,
+) {
+    let after = SenderSnapshot::read(client, before.address).await;
+    assert_eq!(after.nonce, before.nonce + 1, "the preconf transaction consumes one nonce");
+
+    let r = &preconf.receipt;
+    let info = &r.l1_fields.l1_block_info;
+    let gas_used = U256::from(r.gas_used.expect("gasUsed"));
+    let operator_fee =
+        gas_used * U256::from(info.operator_fee_scalar.unwrap_or_default()) * U256::from(100u64) +
+            U256::from(info.operator_fee_constant.unwrap_or_default());
+    let charged = value +
+        gas_used * U256::from(r.effective_gas_price.expect("effectiveGasPrice")) +
+        U256::from(info.l1_fee.expect("l1Fee")) +
+        operator_fee;
+    assert_eq!(
+        before.balance - after.balance,
+        charged,
+        "balance change must be value + gasUsed * effectiveGasPrice + l1Fee + operator fee \
+         (before {}, after {}, operator fee {operator_fee})",
+        before.balance,
+        after.balance,
+    );
 }
 
 /// Poll `eth_getTransactionReceipt` until the canonical receipt shows up.
