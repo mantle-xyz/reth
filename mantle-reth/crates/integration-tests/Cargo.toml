@@ -65,6 +65,9 @@ mantle-reth-ws-proxy = { workspace = true }
 # op-reth
 reth-optimism-chainspec = { workspace = true }
 reth-optimism-consensus = { workspace = true }
+# `extract_l1_info`: the pending / latest comparison checks both sides read the
+# same L1 fee parameters.
+reth-optimism-evm = { workspace = true }
 reth-optimism-node = { workspace = true, features = ["test-utils"] }
 reth-optimism-primitives = { workspace = true }
 reth-optimism-rpc = { workspace = true }
