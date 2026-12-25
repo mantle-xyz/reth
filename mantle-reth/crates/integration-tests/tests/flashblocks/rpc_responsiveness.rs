@@ -89,50 +89,61 @@ fn query_thread(
                 t0.elapsed() >= Duration::from_millis(20)
             {
                 let engine = engine.clone();
-                forkchoice = Some(tokio::spawn(async move {
-                    let state = serde_json::json!({
-                        "headBlockHash": head,
-                        "safeBlockHash": head,
-                        "finalizedBlockHash": head,
-                    });
-                    let sent = Instant::now();
-                    let result: Result<serde_json::Value, _> = engine
-                        .request("engine_forkchoiceUpdatedV3", (state, serde_json::Value::Null))
-                        .await;
-                    let took = sent.elapsed();
-                    let status = result
-                        .as_ref()
-                        .ok()
-                        .and_then(|r| r["payloadStatus"]["status"].as_str().map(str::to_owned));
-                    (Sample { sent, took, ok: result.is_ok() }, status)
-                }));
+                let state = serde_json::json!({
+                    "headBlockHash": head,
+                    "safeBlockHash": head,
+                    "finalizedBlockHash": head,
+                });
+                // Recorded before the spawn, so a call that never returns is
+                // still placed at the moment it was sent.
+                let sent = Instant::now();
+                forkchoice = Some((
+                    sent,
+                    tokio::spawn(async move {
+                        let result: Result<serde_json::Value, _> = engine
+                            .request("engine_forkchoiceUpdatedV3", (state, serde_json::Value::Null))
+                            .await;
+                        let took = sent.elapsed();
+                        let status = result
+                            .as_ref()
+                            .ok()
+                            .and_then(|r| r["payloadStatus"]["status"].as_str().map(str::to_owned));
+                        (Sample { sent, took, ok: result.is_ok() }, status)
+                    }),
+                ));
             }
             let rpc = rpc.clone();
-            calls.push(tokio::spawn(async move {
-                let sent = Instant::now();
-                let result: Result<alloy_primitives::U64, _> =
-                    rpc.request("eth_blockNumber", ()).await;
-                Sample { sent, took: sent.elapsed(), ok: result.is_ok() }
-            }));
+            let sent = Instant::now();
+            calls.push((
+                sent,
+                tokio::spawn(async move {
+                    let result: Result<alloy_primitives::U64, _> =
+                        rpc.request("eth_blockNumber", ()).await;
+                    Sample { sent, took: sent.elapsed(), ok: result.is_ok() }
+                }),
+            ));
         }
 
-        let finish = |sent: Instant| Sample { sent, took: Duration::from_secs(5), ok: false };
+        // A call still pending 5 s after it was sent is recorded as failed,
+        // with the time it has been pending so far, at its real send time.
+        let deadline =
+            |sent: Instant| tokio::time::Instant::from_std(sent + Duration::from_secs(5));
+        let unanswered = |sent: Instant| Sample { sent, took: sent.elapsed(), ok: false };
         let mut block_number = Vec::with_capacity(calls.len());
-        for call in calls {
-            let sent = Instant::now();
+        for (sent, call) in calls {
             block_number.push(
-                tokio::time::timeout(Duration::from_secs(5), call)
+                tokio::time::timeout_at(deadline(sent), call)
                     .await
                     .map(|joined| joined.expect("eth_blockNumber task"))
-                    .unwrap_or_else(|_| finish(sent)),
+                    .unwrap_or_else(|_| unanswered(sent)),
             );
         }
         let forkchoice = match forkchoice {
-            Some(call) => Some(
-                tokio::time::timeout(Duration::from_secs(5), call)
+            Some((sent, call)) => Some(
+                tokio::time::timeout_at(deadline(sent), call)
                     .await
                     .map(|joined| joined.expect("forkchoice task"))
-                    .unwrap_or_else(|_| (finish(Instant::now()), None)),
+                    .unwrap_or_else(|_| (unanswered(sent), None)),
             ),
             None => None,
         };
