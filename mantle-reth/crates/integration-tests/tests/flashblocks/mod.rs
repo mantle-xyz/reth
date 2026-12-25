@@ -28,6 +28,7 @@ mod reconciliation;
 mod reverted_tx;
 mod rpc_pending;
 mod rpc_pubsub;
+mod rpc_responsiveness;
 mod slice_journal;
 mod slice_links;
 mod slice_replay;
