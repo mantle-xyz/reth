@@ -165,7 +165,7 @@ lint: fmt clippy
 test-ci:
   cargo test --workspace --lib --bins -- --skip deny_args_set_through_env
   cargo test --workspace --lib --bins deny_args_set_through_env
-  cargo test -p mantle-reth-cli --test build_version
+  cargo test -p mantle-reth-cli --test '*'
   cargo nextest run -p mantle-reth-integration-tests --tests
   cargo test --doc --workspace
 
