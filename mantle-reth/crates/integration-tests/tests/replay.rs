@@ -176,6 +176,16 @@ fn replay_fixture(fixture_json: &str) {
             .insert_account_storage(addr, U256::from(slot), parse_u256(&l1i[key]))
             .expect("insert l1 slot");
     }
+    // op-revm reads the token ratio from GasOracle's slot 0 for every transaction (op-geth's
+    // `NewL1CostFuncArsia` does the same), so the execution DB needs it too. It lives in real
+    // chain state but is not in the prestate: op-geth reads it outside the EVM, so the
+    // prestate tracer never records it. Without it the ratio reads as zero (treated as one) and the
+    // pre-Arsia fixtures, whose gas is scaled by the ratio, report unscaled gas. The
+    // L1-attributes deposit does not write this slot, so this does not disturb its gas
+    // accounting.
+    cache_db
+        .insert_account_storage(gas_oracle_contract, U256::ZERO, parse_u256(&l1i["token_ratio"]))
+        .expect("insert token ratio");
     let l1_block_info =
         L1BlockInfo::try_fetch(&mut l1_db, U256::from(block_number), spec_id).expect("try_fetch");
 
