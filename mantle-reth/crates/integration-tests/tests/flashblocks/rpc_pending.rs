@@ -83,7 +83,7 @@ async fn consumer_pending_nonce_reads_only_the_local_overlay() {
 /// Receipt fees use the token ratio immediately before each transaction.
 #[tokio::test(flavor = "multi_thread")]
 async fn pending_receipt_fees_follow_token_ratio_changes_across_slices() {
-    use op_revm::constants::{GAS_ORACLE_CONTRACT, TOKEN_RATIO_SLOT};
+    use op_evm2::constants::{GAS_ORACLE_CONTRACT, TOKEN_RATIO_SLOT};
     use reth_chainspec::EthChainSpec;
     let base = crate::consumer_helpers::flashblocks_test_chain_spec();
     let mut genesis = base.genesis().clone();
@@ -229,7 +229,7 @@ async fn pending_estimation_uses_the_overlay_block_number() {
 #[tokio::test(flavor = "multi_thread")]
 async fn pending_total_fee_falls_back_without_a_preview() {
     use mantle_reth_rpc_ext::{MantleEthApiExtServer, MantleRpcExt};
-    use op_revm::constants::{GAS_ORACLE_CONTRACT, TOKEN_RATIO_SLOT};
+    use op_evm2::constants::{GAS_ORACLE_CONTRACT, TOKEN_RATIO_SLOT};
     use reth_chainspec::EthChainSpec;
     let mut genesis = crate::consumer_helpers::flashblocks_test_chain_spec().genesis().clone();
     genesis.alloc.insert(
@@ -408,7 +408,7 @@ async fn pending_total_fee_tracks_ratio_and_fee_parameters_across_slices() {
     use alloy_network::eip2718::{Decodable2718, Encodable2718};
     use mantle_reth_flashblocks::{PendingExecutionContext, PendingStateOverrides};
     use mantle_reth_rpc_ext::{MantleEthApiExtServer, MantleRpcExt};
-    use op_revm::constants::{GAS_ORACLE_CONTRACT, TOKEN_RATIO_SLOT};
+    use op_evm2::constants::{GAS_ORACLE_CONTRACT, TOKEN_RATIO_SLOT};
     use reth_chainspec::EthChainSpec;
     use reth_provider::BlockNumReader;
     use std::sync::{

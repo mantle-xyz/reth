@@ -55,7 +55,7 @@ const DA_FOOTPRINT_GAS_SCALAR: u16 = 100;
 /// the four `setL1BlockValues*` selectors exist in its bytecode (verified
 /// against `tests/assets/predeploys.json`'s `code` field) — so nothing in this
 /// test, or in production against this same snapshot, can ever populate those
-/// slots via a transaction. Left at zero, `op_revm::L1BlockInfo::try_fetch`
+/// slots via a transaction. Left at zero, `op_evm2::L1BlockInfo::try_fetch`
 /// reads that as "Ecotone scalars not yet set" and falls back to adding a
 /// legacy `l1FeeOverhead` field that no Jovian/Arsia-format calldata can
 /// carry — making an exact match against `eth_getTransactionReceipt`'s
@@ -114,7 +114,7 @@ fn chain_spec_with_l1_fee_scalars(chain_id: u64) -> Arc<OpChainSpec> {
 ///
 /// Jovian/Arsia-format calldata, matching
 /// [`chain_spec_with_l1_fee_scalars`]'s seeded storage field for field.
-/// `op_revm::L1BlockInfo::try_fetch` (the preconf side, reading seeded
+/// `op_evm2::L1BlockInfo::try_fetch` (the preconf side, reading seeded
 /// storage) and `reth_optimism_evm::parse_l1_info`'s Jovian/Arsia branch (the
 /// sealed-receipt side, reading this calldata) must land on identical
 /// `L1BlockInfo` values for `assert_receipts_agree`'s L1 fee comparison to be

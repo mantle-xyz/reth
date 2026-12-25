@@ -11,7 +11,6 @@ use alloy_rlp::{Encodable, Header};
 use mantle_reth_cli::node::MantleNode;
 use mantle_reth_integration_tests::RpcClient;
 use op_alloy_consensus::{TxDeposit, encode_jovian_extra_data};
-use op_revm::BvmEth;
 use reth_chainspec::BaseFeeParams;
 use reth_e2e_test_utils::NodeHelperType;
 use reth_node_api::TreeConfig;
@@ -19,6 +18,20 @@ use reth_optimism_node::{OpBuiltPayload, OpEngineTypes, payload::OpPayloadAttrs}
 use reth_payload_primitives::PayloadTypes;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
+
+use op_evm2::constants::BVM_ETH;
+
+/// `BVM_ETH`'s total supply slot, as op-evm2's deposit handler writes it.
+const BVM_ETH_TOTAL_SUPPLY_SLOT: U256 = U256::from_limbs([2, 0, 0, 0]);
+
+/// `BVM_ETH`'s balance slot of `owner`: `keccak256(abi.encode(owner, 0))`, the
+/// token keeping its balances in a mapping at slot 0 (op-evm2's deposit handler
+/// computes the same slot; it is not public).
+fn bvm_eth_balance_slot(owner: Address) -> U256 {
+    let mut key = [0u8; 64];
+    key[12..32].copy_from_slice(owner.as_slice());
+    alloy_primitives::keccak256(key).into()
+}
 
 const DEPOSITOR: Address = address!("1111111111111111111111111111111111111111");
 const RECIPIENT: Address = address!("2222222222222222222222222222222222222222");
@@ -138,12 +151,12 @@ async fn assert_state(client: &RpcClient, deposits: u64, transferred: u64) {
     assert_eq!(balance, U256::from(deposits) * U256::from(NATIVE_MINT));
 
     for (slot, expected) in [
-        (BvmEth::get_balance_slot(DEPOSITOR), deposits * ETH_MINT - transferred),
-        (BvmEth::get_balance_slot(RECIPIENT), transferred),
-        (BvmEth::get_total_supply_slot(), deposits * ETH_MINT),
+        (bvm_eth_balance_slot(DEPOSITOR), deposits * ETH_MINT - transferred),
+        (bvm_eth_balance_slot(RECIPIENT), transferred),
+        (BVM_ETH_TOTAL_SUPPLY_SLOT, deposits * ETH_MINT),
     ] {
         let stored: B256 = client
-            .request("eth_getStorageAt", (BvmEth::ADDRESS, slot, "latest"))
+            .request("eth_getStorageAt", (BVM_ETH, slot, "latest"))
             .await
             .expect("BVM_ETH storage");
         assert_eq!(stored, B256::from(U256::from(expected)), "BVM_ETH slot {slot}");
@@ -161,7 +174,7 @@ async fn oversized_deposits_fail_without_stalling_sequencer_or_verifier() {
     // Protocol bookkeeping changes this predeploy's storage without calling its bytecode.
     // Keep it nonempty, as on the real chain, so EIP-161 does not discard the minted balances.
     genesis.alloc.insert(
-        BvmEth::ADDRESS,
+        BVM_ETH,
         GenesisAccount { code: Some(Bytes::from_static(&[0x00])), ..Default::default() },
     );
     let chain_spec = Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis));
@@ -193,7 +206,7 @@ async fn oversized_deposits_fail_without_stalling_sequencer_or_verifier() {
                             assert_eq!(receipt["gasUsed"], json!(U256::from(DEPOSIT_GAS)));
                             let logs = receipt["logs"].as_array().expect("receipt logs");
                             assert_eq!(logs.len(), 1, "mint survives, transfer must not occur");
-                            assert_eq!(logs[0]["address"], json!(BvmEth::ADDRESS));
+                            assert_eq!(logs[0]["address"], json!(BVM_ETH));
                             assert_eq!(
                                 logs[0]["topics"],
                                 json!([keccak256("Mint(address,uint256)"), DEPOSITOR.into_word()])
