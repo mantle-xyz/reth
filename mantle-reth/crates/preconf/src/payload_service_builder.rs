@@ -46,7 +46,8 @@ use reth_storage_api::BlockReaderIdExt;
 use crate::{
     FlashblocksProducerHandles, PreconfClassifier, PreconfConfig, PreconfJournal, PreconfTxSet,
     builder::{
-        payload_builder::PreconfPayloadBuilder, payload_job_generator::PreconfPayloadJobGenerator,
+        payload_builder::PreconfPayloadBuilder,
+        payload_job_generator::{LiveBuild, PreconfPayloadJobGenerator},
     },
 };
 
@@ -81,6 +82,8 @@ pub struct MantlePreconfServiceBuilder<N> {
     /// OP builder settings (DA limits, max gas per tx, sdm-enable, uncompressed
     /// block size, ...).
     builder_config: OpBuilderConfig,
+    /// See [`Self::live_build`].
+    live_build: LiveBuild,
     /// `fn() -> N` marker so the struct is `Send + Sync` without
     /// constraining `N` itself.
     _pd: PhantomData<fn() -> N>,
@@ -89,7 +92,7 @@ pub struct MantlePreconfServiceBuilder<N> {
 impl<N> MantlePreconfServiceBuilder<N> {
     /// Construct a new service builder bound to shared preconf state
     /// and OP builder settings.
-    pub const fn new(
+    pub fn new(
         cfg: Arc<PreconfConfig>,
         classifier: Arc<PreconfClassifier>,
         fifo: Arc<PreconfTxSet>,
@@ -97,7 +100,24 @@ impl<N> MantlePreconfServiceBuilder<N> {
         builder_config: OpBuilderConfig,
         flashblocks: Option<Arc<FlashblocksProducerHandles>>,
     ) -> Self {
-        Self { cfg, classifier, fifo, journal, builder_config, flashblocks, _pd: PhantomData }
+        Self {
+            cfg,
+            classifier,
+            fifo,
+            journal,
+            builder_config,
+            flashblocks,
+            live_build: LiveBuild::default(),
+            _pd: PhantomData,
+        }
+    }
+
+    /// The build in progress in the spawned service. Whatever builds derived
+    /// payloads in front of that service has to tell it about them; see
+    /// `DerivedPayloadServiceBuilder::with_request_listener`. Stays empty with
+    /// preconf disabled.
+    pub fn live_build(&self) -> LiveBuild {
+        self.live_build.clone()
     }
 }
 
@@ -147,7 +167,8 @@ where
         pool: Pool,
         evm_config: EvmConfig,
     ) -> eyre::Result<PayloadBuilderHandle<<Node::Types as NodeTypes>::Payload>> {
-        let Self { cfg, classifier, fifo, journal, builder_config, flashblocks, _pd } = self;
+        let Self { cfg, classifier, fifo, journal, builder_config, flashblocks, live_build, _pd } =
+            self;
 
         // Rollback safety — when `--preconf.enable` is absent, `cfg` is
         // `PreconfConfig::default()` with `enabled: false`. In that case
@@ -233,7 +254,7 @@ where
         }
 
         let generator: PreconfPayloadJobGenerator<Pool, Node::Provider, EvmConfig, OpPrimitives> =
-            PreconfPayloadJobGenerator::new(builder);
+            PreconfPayloadJobGenerator::new(builder, live_build);
 
         let (payload_service, payload_service_handle) =
             PayloadBuilderService::new(generator, ctx.provider().canonical_state_stream());

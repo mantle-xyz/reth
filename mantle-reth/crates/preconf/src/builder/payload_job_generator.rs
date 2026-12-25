@@ -32,6 +32,9 @@
 //! [`BasicPayloadJobGenerator`] instead bounds job lifetime with a per-job deadline, which we avoid
 //! — it would cut a slow build short and abandon commitments whose receipts have gone out.
 //!
+//! A derived payload with user transactions is built in front of this service and never reaches the
+//! generator. [`LiveBuild`] is told about those and abandons the build in progress in the same way.
+//!
 //! ## What this generator does NOT do (yet)
 //!
 //! - **`on_new_state`**: no cached-reads pre-warming. Default no-op trait impl in place; the
@@ -46,13 +49,13 @@
 
 use std::{
     marker::PhantomData,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 
 use alloy_primitives::B256;
 use reth_basic_payload_builder::{BuildArguments, PayloadConfig};
 use reth_optimism_evm::{ConfigurePostExecEvm, OpNextBlockEnvAttributes};
-use reth_optimism_node::OpBuiltPayload;
+use reth_optimism_node::{DerivedRequestListener, OpBuiltPayload};
 use reth_optimism_payload_builder::{OpPayloadAttrs, OpPayloadBuilderAttributes};
 use reth_optimism_primitives::{OpPrimitives, OpTransactionSigned};
 use reth_payload_builder::{BuildNewPayload, PayloadId, PayloadJobGenerator};
@@ -68,11 +71,41 @@ use crate::builder::{
     payload_job::PreconfPayloadJob,
 };
 
-/// The live build's cancel handle paired with the block it produced.
+/// A build's cancel handle paired with the block it produced.
 ///
 /// The block is filled in once, by the build itself, and read by the job that
 /// comes after it.
-type LiveBuild = (JobCancel, Arc<OnceLock<B256>>);
+type SpawnedBuild = (JobCancel, Arc<OnceLock<B256>>);
+
+/// The most recently spawned build, `None` before the first. Clones share it.
+///
+/// Abandons that build when a derived payload is requested. The derived block
+/// replaces the build's parent or takes its place, so whatever the build
+/// executes from then on, and answers a client for, may never be on chain.
+#[derive(Debug, Clone, Default)]
+pub struct LiveBuild(Arc<Mutex<Option<SpawnedBuild>>>);
+
+impl LiveBuild {
+    fn lock(&self) -> MutexGuard<'_, Option<SpawnedBuild>> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl DerivedRequestListener for LiveBuild {
+    fn derived_payload_requested(&self) {
+        let live = self.lock();
+        let Some((cancel, _)) = live.as_ref().filter(|(cancel, _)| cancel.reason().is_none())
+        else {
+            return;
+        };
+        cancel.abandon();
+        metrics::counter!("preconf.build.derived_superseded_total").increment(1);
+        warn!(
+            target: "mantle::preconf::payload_job_generator",
+            "derived payload requested; abandoning the preconf build in progress"
+        );
+    }
+}
 
 /// `PayloadJobGenerator` impl that spawns the mantle preconf-aware
 /// build loop on each new payload request.
@@ -106,7 +139,7 @@ pub struct PreconfPayloadJobGenerator<Pool, Client, Evm, N> {
     /// latter. A bare `OnceLock` rather than the payload channel because
     /// `OpBuiltPayload` would force `N: NodePrimitives` onto this struct,
     /// which it deliberately does not constrain.
-    last_cancel: Arc<Mutex<Option<LiveBuild>>>,
+    live_build: LiveBuild,
     /// `fn() -> N` marker so the struct is `Send + Sync` without
     /// constraining `N` itself.
     _pd: PhantomData<fn() -> N>,
@@ -114,9 +147,12 @@ pub struct PreconfPayloadJobGenerator<Pool, Client, Evm, N> {
 
 impl<Pool, Client, Evm, N> PreconfPayloadJobGenerator<Pool, Client, Evm, N> {
     /// Wrap a template builder so each `new_payload_job` call clones it.
-    // Not `const` — `Arc::new`/`Mutex::new` are not const-constructible.
-    pub fn new(builder: PreconfPayloadBuilder<Pool, Client, Evm>) -> Self {
-        Self { builder, last_cancel: Arc::new(Mutex::new(None)), _pd: PhantomData }
+    /// `live_build` follows the builds it spawns.
+    pub const fn new(
+        builder: PreconfPayloadBuilder<Pool, Client, Evm>,
+        live_build: LiveBuild,
+    ) -> Self {
+        Self { builder, live_build, _pd: PhantomData }
     }
 
     /// Borrow the inner template builder. Useful in tests / assertions.
@@ -224,11 +260,8 @@ where
         // Filled by the spawned build below, read by the *next* job.
         let built_block: Arc<OnceLock<B256>> = Arc::new(OnceLock::new());
 
-        if let Some((prev, prev_built)) = self
-            .last_cancel
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .replace((cancel.clone(), Arc::clone(&built_block)))
+        if let Some((prev, prev_built)) =
+            self.live_build.lock().replace((cancel.clone(), Arc::clone(&built_block)))
         {
             // Only this job's parent can say whether the last payload was used:
             // if the consensus layer built on what it was given, that parent is
