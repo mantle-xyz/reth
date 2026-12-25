@@ -46,7 +46,6 @@ use crate::{canonicalize_payload, launch_preconf_node, launch_preconf_node_with_
 use alloy_network::eip2718::Encodable2718;
 use alloy_primitives::{Address, B256, TxKind, U256, keccak256};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
-use jsonrpsee::core::client::ClientT;
 use reth_e2e_test_utils::{transaction::TransactionTestContext, wallet::Wallet};
 
 const RECIPIENT: &str = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
@@ -69,7 +68,7 @@ async fn signed_transfer(chain_id: u64, wallet: &Wallet, nonce: u64) -> alloy_pr
 /// The invariant both tests exist for: `hash` occurs exactly once in `sealed`,
 /// and the sender's canonical nonce advanced by exactly one.
 async fn assert_landed_exactly_once(
-    http: &jsonrpsee::http_client::HttpClient,
+    http: &mantle_reth_integration_tests::RpcClient,
     sealed: &[B256],
     hash: B256,
     sender: Address,

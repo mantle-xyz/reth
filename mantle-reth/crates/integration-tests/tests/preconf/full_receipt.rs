@@ -598,16 +598,15 @@ fn assert_receipts_agree(
 /// `OpTransactionReceipt` is itself a check that the preconf receipt's field
 /// names and encodings match the ones this RPC emits.
 async fn sealed_receipt(
-    client: &jsonrpsee::http_client::HttpClient,
+    client: &mantle_reth_integration_tests::RpcClient,
     hash: alloy_primitives::B256,
 ) -> op_alloy_rpc_types::OpTransactionReceipt {
-    use jsonrpsee::core::client::ClientT;
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             if let Some(receipt) = client
-                .request::<Option<op_alloy_rpc_types::OpTransactionReceipt>, _>(
+                .request::<_, Option<op_alloy_rpc_types::OpTransactionReceipt>>(
                     "eth_getTransactionReceipt",
-                    jsonrpsee::rpc_params![hash],
+                    (hash,),
                 )
                 .await
                 .expect("receipt RPC")

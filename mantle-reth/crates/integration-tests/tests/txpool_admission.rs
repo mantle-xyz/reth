@@ -29,7 +29,6 @@ use alloy_network::eip2718::Encodable2718;
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256, keccak256};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
 use jsonrpsee::{
-    core::client::ClientT,
     server::{RpcModule, Server, ServerHandle},
     types::ErrorObjectOwned,
 };
@@ -49,7 +48,7 @@ async fn start_mock_sequencer(tx_hash: B256) -> (String, ServerHandle) {
 
     let mut module = RpcModule::new(tx_hash);
     module
-        .register_async_method("eth_sendRawTransaction", |_params, ctx, _ext| async move {
+        .register_async_method("eth_sendRawTransaction", |_params, ctx| async move {
             Ok::<Value, ErrorObjectOwned>(json!(*ctx))
         })
         .expect("register mock sequencer method");

@@ -32,10 +32,10 @@
 
 use super::helpers::{PreconfCfgBuilder, send_preconf};
 use crate::{canonicalize_payload, launch_preconf_node};
+use alloy_json_rpc::RpcError;
 use alloy_network::eip2718::Encodable2718;
 use alloy_primitives::{Address, B256, TxKind, U256, keccak256};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
-use jsonrpsee::core::ClientError;
 use mantle_reth_rpc_ext::PreconfStatus;
 use reth_e2e_test_utils::{transaction::TransactionTestContext, wallet::Wallet};
 
@@ -286,9 +286,9 @@ async fn a_preconf_tx_after_an_unexecuted_normal_tx_is_refused_as_a_nonce_gap() 
     let elapsed = start.elapsed();
 
     match err {
-        ClientError::Call(ref e) => {
-            let msg = e.message().to_lowercase();
-            assert!(msg.contains("nonce gap"), "unexpected error message: {}", e.message());
+        RpcError::ErrorResp(ref e) => {
+            let msg = e.message.to_lowercase();
+            assert!(msg.contains("nonce gap"), "unexpected error message: {}", e.message);
         }
         other => panic!("expected Call error, got {other:?}"),
     }

@@ -266,8 +266,8 @@ async fn tx_outside_chain_whitelist_is_not_preconf_eligible() {
         // The refusal has to be the allowlist's own. Nearly every preconf error
         // mentions "preconf", so anything looser would also pass a transaction
         // refused for some other reason.
-        Err(jsonrpsee::core::ClientError::Call(err)) => {
-            assert_eq!(err.message(), "transaction is not preconf eligible (whitelist miss)")
+        Err(alloy_json_rpc::RpcError::ErrorResp(err)) => {
+            assert_eq!(err.message, "transaction is not preconf eligible (whitelist miss)")
         }
         Err(other) => panic!("expected the allowlist's refusal, got {other:?}"),
         Ok(event) => assert!(

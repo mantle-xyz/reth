@@ -4,7 +4,7 @@ use alloy_genesis::Genesis;
 use alloy_network::eip2718::Encodable2718;
 use alloy_primitives::{Address, B64, B256, Bytes, TxKind, U256, address, hex, keccak256};
 use alloy_rpc_types_engine::PayloadAttributes;
-use jsonrpsee::{core::client::ClientT, http_client::HttpClient};
+use mantle_reth_integration_tests::RpcClient;
 use mantle_reth_preconf::PreconfConfig;
 use mantle_reth_rpc_ext::PreconfTxEvent;
 use op_alloy_consensus::TxDeposit;
@@ -699,16 +699,16 @@ macro_rules! canonicalize_payload {
 }
 
 /// Call `eth_sendRawTransactionWithPreconf` and return the parsed wire
-/// event. Errors surface as raw jsonrpsee client errors so callers can
-/// inspect `error.code()` / `error.message()` for typed rejections
+/// event. Errors surface as raw `TransportError`s so callers can
+/// inspect `rpc_error(&error).code` / `.message` for typed rejections
 /// (nonce gap, whitelist miss, ...).
 ///
 /// `tx_rlp` is passed as a hex-encoded string — `Bytes: Display`
 /// already emits the required `0x`-prefixed form.
 pub async fn send_preconf(
-    http: &HttpClient,
+    http: &RpcClient,
     tx_rlp: Bytes,
-) -> Result<PreconfTxEvent, jsonrpsee::core::ClientError> {
+) -> Result<PreconfTxEvent, mantle_reth_integration_tests::TransportError> {
     http.request("eth_sendRawTransactionWithPreconf", vec![tx_rlp.to_string()]).await
 }
 
@@ -716,9 +716,9 @@ pub async fn send_preconf(
 /// Returns immediately with the tx hash — unlike preconf it does not wait for
 /// inclusion. Use for the "normal high-tip" tx in ordering tests.
 pub async fn send_normal(
-    http: &HttpClient,
+    http: &RpcClient,
     tx_rlp: Bytes,
-) -> Result<B256, jsonrpsee::core::ClientError> {
+) -> Result<B256, mantle_reth_integration_tests::TransportError> {
     http.request("eth_sendRawTransaction", vec![tx_rlp.to_string()]).await
 }
 
@@ -753,7 +753,7 @@ pub async fn wait_fifo_entry(
 /// Gates on canon settlement before the next slot: under load `canon_handler::
 /// forward` lags the FCU, so a fixed sleep can let the next job re-apply the
 /// prior slot's still-`Success` entries. Panics if it never advances within ~5s.
-pub async fn wait_latest_nonce(http: &HttpClient, sender: Address, want: u64) {
+pub async fn wait_latest_nonce(http: &RpcClient, sender: Address, want: u64) {
     for _ in 0..250 {
         let n: U256 = http
             .request("eth_getTransactionCount", vec![sender.to_string(), "latest".to_string()])
@@ -781,7 +781,7 @@ pub fn fresh_journal(prefix: &str) -> PathBuf {
 /// Launch a preconf-enabled `MantleNode`.
 ///
 /// Yields a tuple `(node_ctx, http, wallet, chain_id)` — the `NodeTestContext`
-/// (for engine-API / advance / assert helpers), a jsonrpsee HTTP client
+/// (for engine-API / advance / assert helpers), an alloy HTTP `RpcClient`
 /// bound to the RPC port, the pre-funded test wallet, and the chain id.
 ///
 /// Uses a macro instead of a function because the concrete
@@ -1333,7 +1333,10 @@ macro_rules! launch_flashblocks_node {
 /// It also joins the task rather than dropping it: a panic inside the spawned
 /// RPC call used to pass silently.
 pub fn assert_preconf_answer_matches_the_block(
-    joined: Result<Result<PreconfTxEvent, jsonrpsee::core::ClientError>, tokio::task::JoinError>,
+    joined: Result<
+        Result<PreconfTxEvent, mantle_reth_integration_tests::TransportError>,
+        tokio::task::JoinError,
+    >,
     hash: B256,
     sealed: &[B256],
 ) {

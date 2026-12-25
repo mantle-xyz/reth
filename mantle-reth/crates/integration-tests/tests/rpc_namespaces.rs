@@ -1,34 +1,32 @@
 //! Mantle RPC extensions must respect each transport's namespace selection.
 
 use crate::helpers::{mantle_payload_attributes, mantle_test_chain_spec};
-use jsonrpsee::{
-    core::{ClientError, client::ClientT},
-    rpc_params,
-};
+use alloy_json_rpc::RpcError;
 use mantle_reth_cli::node::MantleNode;
 use mantle_reth_flashblocks::FlashblocksConfig;
+use mantle_reth_integration_tests::RpcClient;
 use reth_node_core::args::RpcServerArgs;
 use reth_optimism_node::args::RollupArgs;
 use serde_json::Value;
 
-async fn assert_eth_methods(client: &impl ClientT, enabled: bool, consumer: bool) {
+async fn assert_eth_methods(client: &RpcClient, enabled: bool, consumer: bool) {
     let mut methods =
         vec!["eth_sendRawTransactionWithPreconf", "eth_estimateTotalFee", "eth_simulateV1"];
     if consumer {
         methods.extend(["eth_call", "eth_getLogs", "eth_subscribe"]);
     }
     for method in methods {
-        let result = client.request::<Value, _>(method, rpc_params![]).await;
-        let ClientError::Call(error) = result.expect_err("missing arguments must fail") else {
+        let result = client.request::<_, Value>(method, ()).await;
+        let RpcError::ErrorResp(error) = result.expect_err("missing arguments must fail") else {
             panic!("expected an RPC error for {method}");
         };
         if enabled {
-            assert_ne!(error.code(), -32601, "{method} must be registered");
+            assert_ne!(error.code, -32601, "{method} must be registered");
         } else {
-            assert_eq!(error.code(), -32601, "{method} must not be registered");
+            assert_eq!(error.code, -32601, "{method} must not be registered");
         }
     }
-    let version: String = client.request("web3_clientVersion", rpc_params![]).await.unwrap();
+    let version: String = client.request("web3_clientVersion", ()).await.unwrap();
     assert!(!version.is_empty());
 }
 

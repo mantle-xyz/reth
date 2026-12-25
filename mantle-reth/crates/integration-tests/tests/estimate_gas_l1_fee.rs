@@ -11,7 +11,7 @@ use alloy_genesis::{Genesis, GenesisAccount};
 use alloy_network::eip2718::Encodable2718;
 use alloy_primitives::{Address, B64, B256, Bytes, TxKind, U256, address, hex};
 use alloy_rpc_types_engine::PayloadAttributes;
-use jsonrpsee::{core::client::ClientT, http_client::HttpClient};
+use mantle_reth_integration_tests::RpcClient;
 use op_alloy_consensus::TxDeposit;
 use op_alloy_rpc_types_engine::OpPayloadAttributes;
 use reth_node_api::TreeConfig;
@@ -112,10 +112,10 @@ fn chain_spec_with_token_ratio() -> Arc<reth_optimism_chainspec::OpChainSpec> {
 }
 
 async fn estimate_gas(
-    client: &HttpClient,
+    client: &RpcClient,
     calldata: &str,
     balance: u128,
-) -> Result<U256, jsonrpsee::core::client::Error> {
+) -> Result<U256, mantle_reth_integration_tests::TransportError> {
     client
         .request(
             "eth_estimateGas",
@@ -134,7 +134,7 @@ async fn estimate_gas(
         .await
 }
 
-async fn assert_insufficient(client: &HttpClient, calldata: &str, balance: u128, total: u128) {
+async fn assert_insufficient(client: &RpcClient, calldata: &str, balance: u128, total: u128) {
     let err = estimate_gas(client, calldata, balance)
         .await
         .expect_err("balance below the complete L2 + L1 + operator total must be rejected");

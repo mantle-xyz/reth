@@ -246,7 +246,7 @@ fn write_journal(entries: &[JournalEntry]) -> (std::path::PathBuf, std::path::Pa
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_resubmit_cannot_disturb_a_replaying_commitment() {
     use super::helpers::send_preconf;
-    use jsonrpsee::core::ClientError;
+    use alloy_json_rpc::RpcError;
 
     let recipient: Address = RECIPIENT.parse().unwrap();
     let chain_id = mantle_test_chain_spec().chain().id();
@@ -281,8 +281,8 @@ async fn a_resubmit_cannot_disturb_a_replaying_commitment() {
         .await
         .expect_err("a replaying commitment takes on no second client");
     assert!(
-        matches!(&err, ClientError::Call(e)
-            if e.message().contains("already in progress")),
+        matches!(&err, RpcError::ErrorResp(e)
+            if e.message.contains("already in progress")),
         "expected AlreadyInProgress, got {err:?}",
     );
 

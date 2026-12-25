@@ -16,10 +16,10 @@
 
 use super::helpers::{PreconfCfgBuilder, send_preconf, wait_fifo_entry};
 use crate::launch_preconf_node_with_fifo;
+use alloy_json_rpc::RpcError;
 use alloy_network::eip2718::Encodable2718;
 use alloy_primitives::{Address, TxKind, U256};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
-use jsonrpsee::core::ClientError;
 use reth_e2e_test_utils::{transaction::TransactionTestContext, wallet::Wallet};
 
 const RECIPIENT: &str = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
@@ -79,7 +79,7 @@ async fn a_second_transaction_is_refused_once_the_queue_holds_a_block_of_gas() {
     // Word for word what the pool answers when it has no room, because the
     // client should not have to learn two vocabularies for one condition.
     match err {
-        ClientError::Call(ref e) => assert_eq!(e.message(), "txpool is full"),
+        RpcError::ErrorResp(ref e) => assert_eq!(e.message, "txpool is full"),
         other => panic!("expected Call error, got {other:?}"),
     }
 

@@ -43,10 +43,10 @@
 
 use super::helpers::{PreconfCfgBuilder, send_preconf, wait_latest_nonce};
 use crate::{canonize_built, launch_preconf_node, launch_preconf_node_with_fifo};
+use alloy_json_rpc::RpcError;
 use alloy_network::eip2718::Encodable2718;
 use alloy_primitives::{Address, TxKind, U256};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
-use jsonrpsee::core::ClientError;
 use reth_e2e_test_utils::{transaction::TransactionTestContext, wallet::Wallet};
 
 const RECIPIENT: &str = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
@@ -92,11 +92,11 @@ async fn non_whitelisted_returns_not_eligible() {
     let elapsed = start.elapsed();
 
     match err {
-        ClientError::Call(ref e) => {
+        RpcError::ErrorResp(ref e) => {
             assert!(
-                e.message().to_lowercase().contains("not preconf eligible"),
+                e.message.to_lowercase().contains("not preconf eligible"),
                 "unexpected error message: {}",
-                e.message()
+                e.message
             );
         }
         other => panic!("expected Call error, got {other:?}"),
@@ -143,18 +143,18 @@ async fn nonce_gap_rejected_synchronously() {
     let elapsed = start.elapsed();
 
     match err {
-        ClientError::Call(ref e) => {
-            let msg = e.message().to_lowercase();
+        RpcError::ErrorResp(ref e) => {
+            let msg = e.message.to_lowercase();
             // Pin the exact `PreconfError::NonceGap` Display prefix — a
             // generic `contains("nonce")` fallback would silently accept
             // pool-layer `NonceTooLow` / `nonce mismatch` errors, hiding
             // a regression where rpc.rs's synchronous nonce-gap gate is
             // bypassed and the tx reaches the pool.
-            assert!(msg.contains("nonce gap"), "unexpected error message: {}", e.message(),);
+            assert!(msg.contains("nonce gap"), "unexpected error message: {}", e.message,);
             assert!(
-                e.message().contains('5'),
+                e.message.contains('5'),
                 "message must mention the offending tx nonce (5); got {}",
-                e.message(),
+                e.message,
             );
         }
         other => panic!("expected Call error, got {other:?}"),
@@ -203,12 +203,12 @@ async fn per_tx_gas_ceiling_rejected_at_rpc_not_by_the_pool() {
     let elapsed = start.elapsed();
 
     match err {
-        ClientError::Call(ref e) => {
+        RpcError::ErrorResp(ref e) => {
             // Exact, because naming both numbers is the point: a refusal
             // that merely says "too big" leaves the client guessing which cap
             // it hit.
             assert_eq!(
-                e.message(),
+                e.message,
                 "preconf gas limit exceeded: tx gas limit 21000 exceeds preconf_max_gas_per_tx 20000",
             );
         }
@@ -268,8 +268,8 @@ async fn a_stale_nonce_is_refused_at_admission() {
     let elapsed = start.elapsed();
 
     match err {
-        ClientError::Call(ref e) => assert_eq!(
-            e.message(),
+        RpcError::ErrorResp(ref e) => assert_eq!(
+            e.message,
             "pool rejected: transaction nonce is not consistent: next nonce 1, tx nonce 0",
         ),
         other => panic!("expected Call error, got {other:?}"),

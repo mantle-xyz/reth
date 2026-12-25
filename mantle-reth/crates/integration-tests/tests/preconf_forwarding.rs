@@ -44,7 +44,6 @@ use crate::helpers::{
     with_configured_mantle_node_rpc_opts,
 };
 use jsonrpsee::{
-    core::client::ClientT,
     server::{RpcModule, Server, ServerHandle},
     types::ErrorObjectOwned,
 };
@@ -64,10 +63,9 @@ async fn start_mock_sequencer(response: Value) -> (String, ServerHandle) {
     // forwarded raw-tx params (reth forwards the hex-encoded bytes; the mock ignores them).
     let mut module = RpcModule::new(response);
     module
-        .register_async_method(
-            "eth_sendRawTransactionWithPreconf",
-            |_params, ctx, _ext| async move { Ok::<Value, ErrorObjectOwned>((*ctx).clone()) },
-        )
+        .register_async_method("eth_sendRawTransactionWithPreconf", |_params, ctx| async move {
+            Ok::<Value, ErrorObjectOwned>((*ctx).clone())
+        })
         .expect("register mock sequencer method");
 
     let handle = server.start(module);

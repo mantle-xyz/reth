@@ -3,6 +3,21 @@
 //! Each `[[test]]` target is its own crate root, so machinery shared between
 //! suites lives here rather than in any one target's `helpers`.
 
+pub use alloy_json_rpc::ErrorPayload;
+pub use alloy_rpc_client::RpcClient;
+/// `RpcError<TransportErrorKind>`: what every `RpcClient` call returns on failure.
+pub use alloy_transport::TransportError;
+
+/// The JSON-RPC error response carried by `err`.
+///
+/// Panics with the original error when `err` is not an error response (a
+/// transport, serialization or null-response failure), so a test that expects
+/// the server to reject a request fails loudly when the request never reached
+/// it.
+pub fn rpc_error(err: &TransportError) -> &ErrorPayload {
+    err.as_error_resp().unwrap_or_else(|| panic!("expected a JSON-RPC error response, got {err}"))
+}
+
 /// Launches a `MantleNode` on a temporary datadir and returns
 /// `(NodeTestContext, http client, Wallet, chain_id)`.
 ///

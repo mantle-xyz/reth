@@ -8,8 +8,8 @@ use alloy_genesis::{Genesis, GenesisAccount};
 use alloy_network::eip2718::Encodable2718;
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256, address, hex, keccak256};
 use alloy_rlp::{Encodable, Header};
-use jsonrpsee::{core::client::ClientT, http_client::HttpClient, rpc_params};
 use mantle_reth_cli::node::MantleNode;
+use mantle_reth_integration_tests::RpcClient;
 use op_alloy_consensus::{TxDeposit, encode_jovian_extra_data};
 use op_revm::BvmEth;
 use reth_chainspec::BaseFeeParams;
@@ -110,11 +110,11 @@ async fn build_and_import(
     payload
 }
 
-async fn receipt(client: &HttpClient, hash: B256) -> Value {
+async fn receipt(client: &RpcClient, hash: B256) -> Value {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Some(receipt) = client
-                .request::<Option<Value>, _>("eth_getTransactionReceipt", rpc_params![hash])
+                .request::<_, Option<Value>>("eth_getTransactionReceipt", (hash,))
                 .await
                 .expect("receipt RPC")
             {
@@ -127,16 +127,14 @@ async fn receipt(client: &HttpClient, hash: B256) -> Value {
     .expect("mandatory deposit must have a canonical receipt")
 }
 
-async fn assert_state(client: &HttpClient, deposits: u64, transferred: u64) {
+async fn assert_state(client: &RpcClient, deposits: u64, transferred: u64) {
     let nonce: U256 = client
-        .request("eth_getTransactionCount", rpc_params![DEPOSITOR, "latest"])
+        .request("eth_getTransactionCount", (DEPOSITOR, "latest"))
         .await
         .expect("sender nonce");
     assert_eq!(nonce, U256::from(deposits), "failed deposits still increment the nonce");
-    let balance: U256 = client
-        .request("eth_getBalance", rpc_params![DEPOSITOR, "latest"])
-        .await
-        .expect("native balance");
+    let balance: U256 =
+        client.request("eth_getBalance", (DEPOSITOR, "latest")).await.expect("native balance");
     assert_eq!(balance, U256::from(deposits) * U256::from(NATIVE_MINT));
 
     for (slot, expected) in [
@@ -145,7 +143,7 @@ async fn assert_state(client: &HttpClient, deposits: u64, transferred: u64) {
         (BvmEth::get_total_supply_slot(), deposits * ETH_MINT),
     ] {
         let stored: B256 = client
-            .request("eth_getStorageAt", rpc_params![BvmEth::ADDRESS, slot, "latest"])
+            .request("eth_getStorageAt", (BvmEth::ADDRESS, slot, "latest"))
             .await
             .expect("BVM_ETH storage");
         assert_eq!(stored, B256::from(U256::from(expected)), "BVM_ETH slot {slot}");
@@ -203,7 +201,7 @@ async fn oversized_deposits_fail_without_stalling_sequencer_or_verifier() {
                             assert_eq!(logs[0]["data"], json!(B256::from(U256::from(ETH_MINT))));
 
                             let tx: Value = client
-                                .request("eth_getTransactionByHash", rpc_params![hash])
+                                .request("eth_getTransactionByHash", (hash,))
                                 .await
                                 .expect("included deposit RPC");
                             assert_eq!(
@@ -231,7 +229,7 @@ async fn oversized_deposits_fail_without_stalling_sequencer_or_verifier() {
                         assert!(used > U256::ZERO && used < U256::from(DEPOSIT_GAS));
                         assert_state(client, 3, VALID_TRANSFER).await;
                         let head: Value = client
-                            .request("eth_getBlockByNumber", rpc_params!["latest", false])
+                            .request("eth_getBlockByNumber", ("latest", false))
                             .await
                             .expect("canonical head RPC");
                         assert_eq!(head["hash"], json!(next.block().hash()));

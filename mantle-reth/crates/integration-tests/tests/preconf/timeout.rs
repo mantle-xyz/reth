@@ -75,7 +75,7 @@ async fn deadline_elapsed_returns_timeout_and_evicts_pool() {
     let start = std::time::Instant::now();
     let event = send_preconf(&http, raw_tx)
         .await
-        .expect("timeout must surface as Ok(Timeout event), not as a jsonrpsee error");
+        .expect("timeout must surface as Ok(Timeout event), not as a JSON-RPC error");
     let elapsed = start.elapsed();
 
     assert!(

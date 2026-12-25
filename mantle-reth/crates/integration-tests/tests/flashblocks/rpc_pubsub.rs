@@ -2,17 +2,21 @@
 //!
 //! A standalone jsonrpsee websocket server carries the module, so the
 //! subscription sink and its notifications go over the wire exactly as they
-//! would on the node's own RPC server.
+//! would on the node's own RPC server. The server hands out subscription IDs
+//! with the node's own `EthSubscriptionIdProvider`; the client is alloy's.
+//!
+//! alloy merges subscriptions with identical parameters on one connection into
+//! a single `eth_subscribe`, so a test that wants two independent
+//! subscriptions must give them different parameters.
 
 use std::time::Duration;
 
+use alloy_network::AnyNetwork;
 use alloy_primitives::{U256, keccak256};
-use jsonrpsee::{
-    core::client::{Subscription, SubscriptionClientT},
-    rpc_params,
-    server::ServerBuilder,
-    ws_client::WsClientBuilder,
-};
+use alloy_provider::{Provider, RootProvider};
+use alloy_pubsub::Subscription;
+use jsonrpsee::server::ServerBuilder;
+use mantle_reth_integration_tests::rpc_error;
 
 use crate::consumer_helpers::{
     FlashblockBuilder, LOGGER, l1_info_deposit, launch_flashblocks_consumer, signed_call,
@@ -22,7 +26,7 @@ use crate::consumer_helpers::{
 /// Value the overlay's user transaction moves into [`LOGGER`].
 const VALUE: U256 = U256::from_limbs([7_000_000_000_000_000_000, 0, 0, 0]);
 
-/// Serves the pubsub module over a websocket and returns `(client, server handle)`.
+/// Serves the pubsub module over a websocket and returns `(provider, server handle)`.
 macro_rules! pubsub_client {
     ($node:expr, $harness:expr) => {{
         let module =
@@ -34,13 +38,21 @@ macro_rules! pubsub_client {
                 ),
             ));
         let server = ServerBuilder::default()
+            .set_config(
+                jsonrpsee::server::ServerConfig::builder()
+                    .set_id_provider(reth_rpc_eth_types::EthSubscriptionIdProvider::default())
+                    .build(),
+            )
             .build("127.0.0.1:0")
             .await
             .expect("bind the subscription server");
         let url = format!("ws://{}", server.local_addr().expect("server address"));
         let handle = server.start(module);
-        let client = WsClientBuilder::default().build(&url).await.expect("connect");
-        (client, handle)
+        let client = alloy_rpc_client::ClientBuilder::default()
+            .ws(alloy_transport_ws::WsConnect::new(url))
+            .await
+            .expect("connect");
+        (RootProvider::<AnyNetwork>::new(client), handle)
     }};
 }
 
@@ -64,11 +76,10 @@ macro_rules! announce_slice {
 
 /// Awaits one notification, failing the test rather than hanging.
 async fn next_item(subscription: &mut Subscription<serde_json::Value>) -> serde_json::Value {
-    tokio::time::timeout(Duration::from_secs(10), subscription.next())
+    tokio::time::timeout(Duration::from_secs(10), subscription.recv())
         .await
         .expect("a notification should arrive")
         .expect("the subscription should stay open")
-        .expect("the notification should deserialize")
 }
 
 /// `newFlashblocks` and its `newSubblocks` alias carry the whole pending block on every slice.
@@ -78,10 +89,8 @@ async fn new_flashblocks_carries_the_pending_block() {
         let (harness, node) = launch_flashblocks_consumer!(3, 3);
         let (client, _handle) = pubsub_client!(node, harness);
 
-        let mut subscription: Subscription<serde_json::Value> = client
-            .subscribe("eth_subscribe", rpc_params![kind], "eth_unsubscribe")
-            .await
-            .expect("subscribe");
+        let mut subscription: Subscription<serde_json::Value> =
+            client.subscribe((kind,)).await.expect("subscribe");
 
         let tx_hash = announce_slice!(harness);
 
@@ -100,10 +109,8 @@ async fn pending_logs_yields_matching_logs() {
     let (client, _handle) = pubsub_client!(node, harness);
 
     let filter = serde_json::json!({ "address": format!("{LOGGER:#x}") });
-    let mut subscription: Subscription<serde_json::Value> = client
-        .subscribe("eth_subscribe", rpc_params!["pendingLogs", filter], "eth_unsubscribe")
-        .await
-        .expect("subscribe");
+    let mut subscription: Subscription<serde_json::Value> =
+        client.subscribe(("pendingLogs", filter)).await.expect("subscribe");
 
     let tx_hash = announce_slice!(harness);
 
@@ -124,18 +131,10 @@ async fn pending_logs_rejects_non_filter_parameters_before_accepting() {
         serde_json::json!({ "transactionHashes": [] }),
         serde_json::json!({ "addresses": [format!("{LOGGER:#x}")] }),
     ] {
-        let result = client
-            .subscribe::<serde_json::Value, _>(
-                "eth_subscribe",
-                rpc_params!["pendingLogs", parameter.clone()],
-                "eth_unsubscribe",
-            )
-            .await;
+        let result =
+            client.subscribe::<_, serde_json::Value>(("pendingLogs", parameter.clone())).await;
         let error = result.expect_err("invalid filters must not receive a subscription ID");
-        let jsonrpsee::core::client::Error::Call(error) = error else {
-            panic!("expected a JSON-RPC parameter error for {parameter}, got {error}");
-        };
-        assert_eq!(error.code(), -32602, "invalid filter: {parameter}");
+        assert_eq!(rpc_error(&error).code, -32602, "invalid filter: {parameter}");
     }
 }
 
@@ -147,24 +146,13 @@ async fn pending_logs_accepts_omitted_null_and_empty_filters() {
     let mut subscriptions = Vec::new();
     subscriptions.push(
         client
-            .subscribe::<serde_json::Value, _>(
-                "eth_subscribe",
-                rpc_params!["pendingLogs"],
-                "eth_unsubscribe",
-            )
+            .subscribe::<_, serde_json::Value>(("pendingLogs",))
             .await
             .expect("omitting the filter is valid"),
     );
     for parameter in [serde_json::Value::Null, serde_json::json!({})] {
         subscriptions.push(
-            client
-                .subscribe(
-                    "eth_subscribe",
-                    rpc_params!["pendingLogs", parameter],
-                    "eth_unsubscribe",
-                )
-                .await
-                .expect("an empty filter is valid"),
+            client.subscribe(("pendingLogs", parameter)).await.expect("an empty filter is valid"),
         );
     }
     let tx_hash = announce_slice!(harness);
@@ -181,10 +169,8 @@ async fn new_flashblock_transactions_defaults_to_hashes() {
         let (harness, node) = launch_flashblocks_consumer!(3, 3);
         let (client, _handle) = pubsub_client!(node, harness);
 
-        let mut subscription: Subscription<serde_json::Value> = client
-            .subscribe("eth_subscribe", rpc_params![kind], "eth_unsubscribe")
-            .await
-            .expect("subscribe");
+        let mut subscription: Subscription<serde_json::Value> =
+            client.subscribe((kind,)).await.expect("subscribe");
 
         announce_slice!(harness);
 
@@ -201,10 +187,8 @@ async fn new_flashblock_transactions_with_true_yields_full_objects() {
         let (harness, node) = launch_flashblocks_consumer!(3, 3);
         let (client, _handle) = pubsub_client!(node, harness);
 
-        let mut subscription: Subscription<serde_json::Value> = client
-            .subscribe("eth_subscribe", rpc_params![kind, true], "eth_unsubscribe")
-            .await
-            .expect("subscribe");
+        let mut subscription: Subscription<serde_json::Value> =
+            client.subscribe((kind, true)).await.expect("subscribe");
 
         announce_slice!(harness);
 
@@ -223,10 +207,8 @@ async fn new_flashblock_transactions_with_a_filter_selects_matching_transactions
         let (client, _handle) = pubsub_client!(node, harness);
 
         let filter = serde_json::json!({ "address": format!("{LOGGER:#x}") });
-        let mut subscription: Subscription<serde_json::Value> = client
-            .subscribe("eth_subscribe", rpc_params![kind, filter], "eth_unsubscribe")
-            .await
-            .expect("subscribe");
+        let mut subscription: Subscription<serde_json::Value> =
+            client.subscribe((kind, filter)).await.expect("subscribe");
 
         let tx_hash = announce_slice!(harness);
 
@@ -245,7 +227,7 @@ async fn a_standard_kind_is_delegated() {
     let (client, _handle) = pubsub_client!(node, harness);
 
     let subscription: Subscription<serde_json::Value> = client
-        .subscribe("eth_subscribe", rpc_params!["newHeads"], "eth_unsubscribe")
+        .subscribe(("newHeads",))
         .await
         .expect("newHeads must be accepted by the extended module");
     drop(subscription);

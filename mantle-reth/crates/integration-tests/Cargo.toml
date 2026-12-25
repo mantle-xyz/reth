@@ -49,6 +49,7 @@ harness = true
 
 [dependencies]
 # mantle-reth
+mantle-reth-block-size = { workspace = true }
 mantle-reth-chainspec = { workspace = true }
 mantle-reth-cli = { workspace = true }
 reth-optimism-trie.workspace = true
@@ -132,7 +133,18 @@ url = { workspace = true }
 eyre = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
-jsonrpsee = { workspace = true, features = ["http-client", "server", "ws-client"] }
+# Server side only: the mock historical node, the mock sequencer and the
+# standalone pub/sub server. Clients are alloy's `RpcClient` (reth v2.12's
+# in-tree jsonrpsee has no HTTP / WebSocket client).
+jsonrpsee = { workspace = true, features = ["server"] }
+# JSON-RPC clients: `RpcServerHandle::http_client()` / `ws_client()` and
+# `AuthServerHandle::http_client()` return `alloy_rpc_client::RpcClient`.
+alloy-json-rpc = { workspace = true }
+alloy-provider = { workspace = true, features = ["pubsub", "ws"] }
+alloy-pubsub = { workspace = true }
+alloy-rpc-client = { workspace = true, features = ["reqwest", "ws", "pubsub"] }
+alloy-transport = { workspace = true }
+alloy-transport-ws = { workspace = true }
 
 [dev-dependencies]
 reth-node-metrics.workspace = true

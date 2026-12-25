@@ -3,8 +3,8 @@
 use alloy_genesis::Genesis;
 use alloy_primitives::{Address, B64, B256};
 use alloy_rpc_types_engine::PayloadAttributes;
-use jsonrpsee::http_client::HttpClient;
 use mantle_reth_cli::{node::MantleNode, proofs_history::with_proofs_history};
+use mantle_reth_integration_tests::RpcClient;
 use op_alloy_rpc_types_engine::OpPayloadAttributes;
 use reth_chainspec::EthChainSpec;
 use reth_db::test_utils::create_test_rw_db_with_path;
@@ -68,7 +68,7 @@ pub(crate) async fn with_mantle_node<F, Fut>(
     tree_config: TreeConfig,
     test: F,
 ) where
-    F: FnOnce(NodeHelperType<MantleNode>, HttpClient) -> Fut,
+    F: FnOnce(NodeHelperType<MantleNode>, RpcClient) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
     with_configured_mantle_node(
@@ -95,7 +95,7 @@ pub(crate) async fn with_configured_mantle_node<F, Fut>(
     tree_config: TreeConfig,
     test: F,
 ) where
-    F: FnOnce(NodeHelperType<MantleNode>, HttpClient) -> Fut,
+    F: FnOnce(NodeHelperType<MantleNode>, RpcClient) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
     with_configured_mantle_node_opts(
@@ -124,7 +124,7 @@ pub(crate) async fn with_configured_mantle_node_opts<F, Fut>(
     proofs_history: Option<(RollupArgs, PathBuf)>,
     test: F,
 ) where
-    F: FnOnce(NodeHelperType<MantleNode>, HttpClient) -> Fut,
+    F: FnOnce(NodeHelperType<MantleNode>, RpcClient) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
     with_configured_mantle_node_rpc_opts(
@@ -149,7 +149,7 @@ pub(crate) async fn with_configured_mantle_node_rpc_opts<F, Fut>(
     rpc: RpcServerArgs,
     test: F,
 ) where
-    F: FnOnce(NodeHelperType<MantleNode>, HttpClient) -> Fut,
+    F: FnOnce(NodeHelperType<MantleNode>, RpcClient) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
     reth_tracing::init_test_tracing();
@@ -224,7 +224,7 @@ pub(crate) async fn with_configured_mantle_node_rpc_opts<F, Fut>(
 /// needs the RPC client (e.g. estimateGas / estimateTotalFee against genesis state).
 pub(crate) async fn with_mantle_rpc_client<F, Fut>(test: F)
 where
-    F: FnOnce(HttpClient) -> Fut,
+    F: FnOnce(RpcClient) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
     with_mantle_node(

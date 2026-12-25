@@ -52,10 +52,10 @@
 
 use super::helpers::{PreconfCfgBuilder, send_preconf, wait_fifo_entry};
 use crate::{canonicalize_payload, launch_preconf_node, launch_preconf_node_with_fifo};
+use alloy_json_rpc::RpcError;
 use alloy_network::eip2718::Encodable2718;
 use alloy_primitives::{Address, TxKind, U256};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
-use jsonrpsee::core::ClientError;
 use mantle_reth_rpc_ext::PreconfStatus;
 use reth_e2e_test_utils::{transaction::TransactionTestContext, wallet::Wallet};
 
@@ -115,12 +115,12 @@ async fn active_hash_resubmit_returns_already_in_progress() {
         .expect_err("second submission of an active hash must be rejected");
 
     match err {
-        ClientError::Call(ref e) => {
-            let msg = e.message().to_lowercase();
+        RpcError::ErrorResp(ref e) => {
+            let msg = e.message.to_lowercase();
             assert!(
                 msg.contains("already in progress") || msg.contains("in progress"),
                 "unexpected error message: {}",
-                e.message(),
+                e.message,
             );
         }
         other => panic!("expected Call error, got {other:?}"),
@@ -288,9 +288,9 @@ async fn waiting_slot_blocks_different_hash_replacement() {
     // the `pool rejected:` wording is kept all the same, because this is what
     // clients already parse.
     match err {
-        ClientError::Call(ref e) => {
+        RpcError::ErrorResp(ref e) => {
             assert_eq!(
-                e.message(),
+                e.message,
                 "pool rejected: cannot replace active preconf commitment for the same \
                  (sender, nonce)",
             );
@@ -383,7 +383,7 @@ async fn canceled_slot_replaceable_by_different_hash() {
     let err_2 =
         t2.await.expect("t2 join").expect_err("tx2 must be budget-rejected → fifo Canceled");
     assert!(
-        matches!(err_2, ClientError::Call(ref e) if e.message().to_lowercase().contains("gas budget")),
+        matches!(err_2, RpcError::ErrorResp(ref e) if e.message.to_lowercase().contains("gas budget")),
         "expected BlockGasBudgetExceeded to produce fifo Canceled state; got {err_2:?}",
     );
 
@@ -597,12 +597,12 @@ async fn failed_slot_replaceable_by_different_hash() {
         .expect("preconf task join")
         .expect_err("preconf tx must fail at builder (nonce race)");
     match preconf_err {
-        ClientError::Call(ref e) => {
-            let msg = e.message().to_lowercase();
+        RpcError::ErrorResp(ref e) => {
+            let msg = e.message.to_lowercase();
             assert!(
                 msg.contains("builder rejected") || msg.contains("nonce"),
                 "expected BuilderRejected-flavour error (fifo Failed marker); got {}",
-                e.message(),
+                e.message,
             );
         }
         other => panic!("expected Call error, got {other:?}"),

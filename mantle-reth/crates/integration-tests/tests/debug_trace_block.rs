@@ -7,15 +7,12 @@ use crate::helpers::{
     mantle_payload_attributes, mantle_test_chain_spec, with_configured_mantle_node_rpc_opts,
     with_mantle_node,
 };
+use alloy_json_rpc::RpcError;
 use alloy_network::eip2718::Encodable2718;
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256, address};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
-use jsonrpsee::{
-    core::client::{ClientT, Error as ClientError},
-    http_client::HttpClient,
-    rpc_params,
-};
 use mantle_reth_cli::node::MantleNode;
+use mantle_reth_integration_tests::{RpcClient, TransportError};
 use reth_chainspec::EthChainSpec;
 use reth_e2e_test_utils::{transaction::TransactionTestContext, wallet::Wallet};
 use reth_node_api::TreeConfig;
@@ -66,27 +63,24 @@ async fn signed_transfer(chain_id: u64, wallet: &Wallet, nonce: u64, to: Address
 
 /// The three block-tracing methods with `options`: by number, by hash and on the raw RLP block.
 async fn trace_block_three_ways(
-    client: &HttpClient,
+    client: &RpcClient,
     number: u64,
     hash: B256,
     rlp: Bytes,
     options: Value,
-) -> [(&'static str, Result<Vec<Value>, ClientError>); 3] {
+) -> [(&'static str, Result<Vec<Value>, TransportError>); 3] {
     [
         (
             "debug_traceBlockByNumber",
             client
-                .request(
-                    "debug_traceBlockByNumber",
-                    rpc_params![format!("{number:#x}"), options.clone()],
-                )
+                .request("debug_traceBlockByNumber", (format!("{number:#x}"), options.clone()))
                 .await,
         ),
         (
             "debug_traceBlockByHash",
-            client.request("debug_traceBlockByHash", rpc_params![hash, options.clone()]).await,
+            client.request("debug_traceBlockByHash", (hash, options.clone())).await,
         ),
-        ("debug_traceBlock", client.request("debug_traceBlock", rpc_params![rlp, options]).await),
+        ("debug_traceBlock", client.request("debug_traceBlock", (rlp, options)).await),
     ]
 }
 
@@ -155,7 +149,7 @@ async fn trace_block_fails_the_whole_call_when_one_trace_fails() {
             for (method, result) in trace_block_three_ways(&client, number, hash, rlp, options).await
             {
                 let err = result.expect_err("one failing trace fails the whole call");
-                assert!(matches!(&err, ClientError::Call(_)), "{method}: a JSON-RPC error: {err:?}");
+                assert!(matches!(&err, RpcError::ErrorResp(_)), "{method}: a JSON-RPC error: {err:?}");
                 assert!(err.to_string().contains("boom"), "{method}: the tracer's error: {err}");
             }
         },
@@ -175,10 +169,9 @@ async fn trace_block_needs_the_debug_namespace() {
             let _node = node;
             for method in ["debug_traceBlockByNumber", "debug_traceBlockByHash", "debug_traceBlock"]
             {
-                let error =
-                    client.request::<Value, _>(method, rpc_params![]).await.expect_err("must fail");
+                let error = client.request::<_, Value>(method, ()).await.expect_err("must fail");
                 assert!(
-                    matches!(&error, ClientError::Call(error) if error.code() == -32601),
+                    matches!(&error, RpcError::ErrorResp(error) if error.code == -32601),
                     "{method} must not be registered: {error:?}"
                 );
             }
@@ -253,10 +246,7 @@ async fn trace_block_call_tracer_matches_per_transaction_traces() {
 
             let options = json!({ "tracer": "callTracer", "tracerConfig": { "withLog": true } });
             let traces: Vec<Value> = client
-                .request(
-                    "debug_traceBlockByNumber",
-                    rpc_params![format!("{number:#x}"), options.clone()],
-                )
+                .request("debug_traceBlockByNumber", (format!("{number:#x}"), options.clone()))
                 .await
                 .expect("debug_traceBlockByNumber");
             assert_eq!(
@@ -267,7 +257,7 @@ async fn trace_block_call_tracer_matches_per_transaction_traces() {
 
             // Each transaction's `logIndex`es, numbered across the block, from its receipt.
             let receipts: Vec<Value> = client
-                .request("eth_getBlockReceipts", rpc_params![format!("{number:#x}")])
+                .request("eth_getBlockReceipts", (format!("{number:#x}"),))
                 .await
                 .expect("eth_getBlockReceipts");
             let receipt_log_indexes = |hash: B256| -> Vec<u64> {
@@ -288,7 +278,7 @@ async fn trace_block_call_tracer_matches_per_transaction_traces() {
             for hash in &hashes {
                 let mut in_block = entry(&traces, *hash)["result"].clone();
                 let mut alone: Value = client
-                    .request("debug_traceTransaction", rpc_params![*hash, options.clone()])
+                    .request("debug_traceTransaction", (*hash, options.clone()))
                     .await
                     .expect("debug_traceTransaction");
 

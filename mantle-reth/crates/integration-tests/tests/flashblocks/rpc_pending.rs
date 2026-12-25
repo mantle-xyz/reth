@@ -228,7 +228,6 @@ async fn pending_estimation_uses_the_overlay_block_number() {
 /// Pending total-fee estimates work with no consumer snapshot or pending provider block.
 #[tokio::test(flavor = "multi_thread")]
 async fn pending_total_fee_falls_back_without_a_preview() {
-    use jsonrpsee::core::client::ClientT;
     use mantle_reth_rpc_ext::{MantleEthApiExtServer, MantleRpcExt};
     use op_revm::constants::{GAS_ORACLE_CONTRACT, TOKEN_RATIO_SLOT};
     use reth_chainspec::EthChainSpec;
@@ -275,7 +274,7 @@ async fn pending_total_fee_falls_back_without_a_preview() {
         .rpc_server_handle()
         .http_client()
         .unwrap()
-        .request("eth_estimateTotalFee", jsonrpsee::rpc_params![request.clone(), "pending"])
+        .request("eth_estimateTotalFee", (request.clone(), "pending"))
         .await
         .expect("registered RPC without a consumer overlay");
     assert_eq!(total, latest);
@@ -302,7 +301,6 @@ async fn pending_total_fee_falls_back_without_a_preview() {
 /// A provider pending block remains usable when local pending construction is disabled.
 #[tokio::test(flavor = "multi_thread")]
 async fn pending_total_fee_uses_actual_pending_when_local_pending_is_disabled() {
-    use jsonrpsee::core::client::ClientT;
     use reth_provider::BlockReader;
     let (mut node, client, _, _) = mantle_reth_integration_tests::launch_mantle_node!(
         crate::consumer_helpers::flashblocks_test_chain_spec(),
@@ -331,14 +329,11 @@ async fn pending_total_fee_uses_actual_pending_when_local_pending_is_disabled() 
         "from": test_sender(), "to": test_sender().create(0), "gasPrice": "0x1"
     });
     let pending: U256 = client
-        .request("eth_estimateTotalFee", jsonrpsee::rpc_params![request.clone(), "pending"])
+        .request("eth_estimateTotalFee", (request.clone(), "pending"))
         .await
         .expect("estimate against the actual pending deployment and NUMBER");
     assert!(pending > U256::from(21_000), "pending contract must execute");
-    let latest: U256 = client
-        .request("eth_estimateTotalFee", jsonrpsee::rpc_params![request, "latest"])
-        .await
-        .unwrap();
+    let latest: U256 = client.request("eth_estimateTotalFee", (request, "latest")).await.unwrap();
     assert_eq!(latest, U256::from(21_000), "deployment is not canonical");
 }
 

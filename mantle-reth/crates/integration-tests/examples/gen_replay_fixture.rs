@@ -10,7 +10,6 @@
 //!   -- <tx_hash> <out_path> [rpc_url]
 //! ```
 
-use jsonrpsee::{core::client::ClientT, http_client::HttpClientBuilder, rpc_params};
 use serde_json::{Map, Value, json};
 
 const DEFAULT_RPC: &str = "https://rpc.mantle.xyz";
@@ -44,23 +43,18 @@ async fn main() -> eyre::Result<()> {
     let out_path = args[2].clone();
     let rpc_url = args.get(3).map(String::as_str).unwrap_or(DEFAULT_RPC);
 
-    let client = HttpClientBuilder::default().build(rpc_url)?;
+    let client = alloy_rpc_client::ClientBuilder::default().http(rpc_url.parse()?);
 
-    let tx: Value = client.request("eth_getTransactionByHash", rpc_params![&tx_hash]).await?;
+    let tx: Value = client.request("eth_getTransactionByHash", (&tx_hash,)).await?;
     if tx.is_null() {
         eyre::bail!("tx not found: {tx_hash}");
     }
-    let receipt: Value = client.request("eth_getTransactionReceipt", rpc_params![&tx_hash]).await?;
+    let receipt: Value = client.request("eth_getTransactionReceipt", (&tx_hash,)).await?;
     let block_hex = receipt["blockNumber"].as_str().unwrap().to_string();
-    let block: Value =
-        client.request("eth_getBlockByNumber", rpc_params![&block_hex, false]).await?;
-    let raw_tx: Value =
-        client.request("eth_getRawTransactionByHash", rpc_params![&tx_hash]).await?;
+    let block: Value = client.request("eth_getBlockByNumber", (&block_hex, false)).await?;
+    let raw_tx: Value = client.request("eth_getRawTransactionByHash", (&tx_hash,)).await?;
     let prestate: Value = client
-        .request(
-            "debug_traceTransaction",
-            rpc_params![&tx_hash, json!({ "tracer": "prestateTracer" })],
-        )
+        .request("debug_traceTransaction", (&tx_hash, json!({ "tracer": "prestateTracer" })))
         .await?;
 
     let is_deposit = tx["type"].as_str() == Some(DEPOSIT_TX_TYPE);
@@ -76,9 +70,8 @@ async fn main() -> eyre::Result<()> {
 
     let mut l1_block_info = Map::new();
     for (name, addr, slot) in L1_FEE_SLOTS {
-        let val: Value = client
-            .request("eth_getStorageAt", rpc_params![*addr, format!("0x{slot:x}"), &block_hex])
-            .await?;
+        let val: Value =
+            client.request("eth_getStorageAt", (*addr, format!("0x{slot:x}"), &block_hex)).await?;
         l1_block_info.insert((*name).to_string(), val);
     }
 

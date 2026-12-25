@@ -17,10 +17,10 @@ use super::helpers::{PreconfCfgBuilder, send_preconf, wait_fifo_entry, wait_late
 use crate::{
     canonicalize_payload, canonize_built, launch_preconf_node, launch_preconf_node_with_fifo,
 };
+use alloy_json_rpc::RpcError;
 use alloy_network::eip2718::Encodable2718;
 use alloy_primitives::{Address, TxKind, U256};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
-use jsonrpsee::core::ClientError;
 use mantle_reth_rpc_ext::PreconfStatus;
 use reth_e2e_test_utils::{transaction::TransactionTestContext, wallet::Wallet};
 
@@ -144,19 +144,19 @@ async fn block_gas_budget_exceeded_rejects_third_tx() {
     );
 
     match err2 {
-        ClientError::Call(ref e) => {
-            let msg = e.message().to_lowercase();
+        RpcError::ErrorResp(ref e) => {
+            let msg = e.message.to_lowercase();
             assert!(
                 msg.contains("block gas budget") || msg.contains("gas budget"),
                 "unexpected error message: {}",
-                e.message(),
+                e.message,
             );
             // The `Display` impl carries all three numeric fields for
             // SDK diagnostics — pin the block-limit + tx-limit values.
             assert!(
-                e.message().contains("50000") && e.message().contains("21000"),
+                e.message.contains("50000") && e.message.contains("21000"),
                 "expected max=50000 and limit=21000 in error message; got {}",
-                e.message(),
+                e.message,
             );
         }
         other => panic!("expected Call error, got {other:?}"),
@@ -263,11 +263,11 @@ async fn canceled_tx_recoverable_in_next_slot() {
     let _ = t1.await.expect("t1 join").expect("tx1 must succeed");
     let err2 = t2_first.await.expect("t2 join").expect_err("tx2 must be budget-rejected in slot 1");
     match err2 {
-        ClientError::Call(ref e) => {
+        RpcError::ErrorResp(ref e) => {
             assert!(
-                e.message().to_lowercase().contains("gas budget"),
+                e.message.to_lowercase().contains("gas budget"),
                 "expected BlockGasBudgetExceeded; got {}",
-                e.message(),
+                e.message,
             );
         }
         other => panic!("expected Call error, got {other:?}"),
@@ -429,17 +429,13 @@ async fn block_gas_budget_rejects_third_sender_in_same_slot() {
     assert!(matches!(ev_a.status, PreconfStatus::Success), "sender A: {:?}", ev_a.reason);
     assert!(matches!(ev_b.status, PreconfStatus::Success), "sender B: {:?}", ev_b.reason);
     match err_c {
-        ClientError::Call(ref e) => {
-            let msg = e.message().to_lowercase();
+        RpcError::ErrorResp(ref e) => {
+            let msg = e.message.to_lowercase();
+            assert!(msg.contains("gas budget"), "sender C unexpected error message: {}", e.message,);
             assert!(
-                msg.contains("gas budget"),
-                "sender C unexpected error message: {}",
-                e.message(),
-            );
-            assert!(
-                e.message().contains("50000") && e.message().contains("21000"),
+                e.message.contains("50000") && e.message.contains("21000"),
                 "expected max=50000 and limit=21000 in error message; got {}",
-                e.message(),
+                e.message,
             );
         }
         other => panic!("expected Call error, got {other:?}"),
@@ -558,13 +554,13 @@ async fn canceled_tx_same_slot_resubmit_is_rejected_again() {
         .expect("t2 first join")
         .expect_err("first tx2 submit must be budget-rejected");
     let first_message = match err_first {
-        ClientError::Call(ref e) => {
+        RpcError::ErrorResp(ref e) => {
             assert!(
-                e.message().to_lowercase().contains("gas budget"),
+                e.message.to_lowercase().contains("gas budget"),
                 "expected BlockGasBudgetExceeded on first submit; got {}",
-                e.message(),
+                e.message,
             );
-            e.message().to_string()
+            e.message.to_string()
         }
         other => panic!("expected Call error on first submit, got {other:?}"),
     };
@@ -579,17 +575,16 @@ async fn canceled_tx_same_slot_resubmit_is_rejected_again() {
     let elapsed = start.elapsed();
 
     match err_second {
-        ClientError::Call(ref e) => {
+        RpcError::ErrorResp(ref e) => {
             assert!(
-                e.message().to_lowercase().contains("gas budget"),
+                e.message.to_lowercase().contains("gas budget"),
                 "same-slot resubmit must report BlockGasBudgetExceeded again; got {}",
-                e.message(),
+                e.message,
             );
             // `max` / `used` / `limit` are re-derived from the same block state,
             // so clients see identical values across the two submits.
             assert_eq!(
-                e.message(),
-                first_message,
+                e.message, first_message,
                 "second submit error text must match the first submit exactly",
             );
         }

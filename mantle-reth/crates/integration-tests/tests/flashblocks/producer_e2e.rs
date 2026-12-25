@@ -11,7 +11,6 @@ use alloy_network::eip2718::Encodable2718;
 use alloy_primitives::{Address, B256, Bytes, TxKind, address, keccak256};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
 use futures_util::StreamExt;
-use jsonrpsee::core::client::ClientT;
 use mantle_reth_flashblocks_types::MantleFlashblockPayload;
 use mantle_reth_preconf::flashblocks::FlashblockProducerConfig;
 use op_alloy_consensus::DEPOSIT_TX_TYPE_ID;

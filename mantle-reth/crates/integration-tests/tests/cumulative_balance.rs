@@ -16,7 +16,7 @@ use alloy_network::eip2718::Encodable2718;
 use alloy_primitives::{Address, B64, B256, Bytes, TxKind, U256, address, hex};
 use alloy_rpc_types_engine::PayloadAttributes;
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
-use jsonrpsee::{core::client::ClientT, http_client::HttpClient};
+use mantle_reth_integration_tests::RpcClient;
 use op_alloy_consensus::TxDeposit;
 use op_alloy_rpc_types_engine::OpPayloadAttributes;
 use reth_chainspec::EthChainSpec;
@@ -118,7 +118,7 @@ async fn signed_transfer(chain_id: u64, wallet: &Wallet, nonce: u64) -> Bytes {
 }
 
 /// Returns true once a receipt exists for `hash` (short retry to absorb head-settle lag).
-async fn receipt_exists(client: &HttpClient, hash: B256) -> bool {
+async fn receipt_exists(client: &RpcClient, hash: B256) -> bool {
     for _ in 0..20 {
         let r: Option<serde_json::Value> = client
             .request("eth_getTransactionReceipt", vec![serde_json::json!(format!("{hash:#x}"))])
