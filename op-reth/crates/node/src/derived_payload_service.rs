@@ -81,12 +81,28 @@ fn has_non_deposit_transaction(attributes: &OpPayloadAttrs) -> bool {
 #[derive(Debug, Clone)]
 pub struct DerivedPayloadServiceBuilder<S> {
     inner: S,
+    /// [MANTLE] See [`Self::with_request_listener`].
+    listener: Option<Arc<dyn DerivedRequestListener>>,
+}
+
+/// [MANTLE] Told about the derived payloads a [`DerivedPayloadServiceBuilder`]'s service builds
+/// itself, which the wrapped payload service never hears of.
+pub trait DerivedRequestListener: std::fmt::Debug + Send + Sync {
+    /// A derived payload was requested. Called for every request, also one that an earlier build
+    /// answers, and before the request is answered.
+    fn derived_payload_requested(&self);
 }
 
 impl<S> DerivedPayloadServiceBuilder<S> {
     /// Wraps `inner`.
     pub const fn new(inner: S) -> Self {
-        Self { inner }
+        Self { inner, listener: None }
+    }
+
+    /// [MANTLE] Tells `listener` about every request for a derived payload.
+    pub fn with_request_listener(mut self, listener: Arc<dyn DerivedRequestListener>) -> Self {
+        self.listener = Some(listener);
+        self
     }
 }
 
@@ -120,7 +136,8 @@ where
             ctx.provider().clone(),
             OpPayloadBuilder::new(pool, ctx.provider().clone(), evm_config),
         );
-        Ok(DerivedPayloadService::spawn(wrapped, builder, ctx.task_executor().clone()).await?)
+        let runtime = ctx.task_executor().clone();
+        Ok(DerivedPayloadService::spawn(wrapped, builder, runtime, self.listener).await?)
     }
 }
 
@@ -241,6 +258,8 @@ struct DerivedPayloadService<T: PayloadTypes> {
     events: broadcast::Sender<Events<T>>,
     state: Mutex<State<T::BuiltPayload>>,
     metrics: DerivedPayloadMetrics,
+    /// [MANTLE] Told about every request this service builds or has built.
+    listener: Option<Arc<dyn DerivedRequestListener>>,
 }
 
 impl<T> DerivedPayloadService<T>
@@ -253,6 +272,7 @@ where
         wrapped: PayloadBuilderHandle<T>,
         builder: impl DerivedPayloadBuilder<T::BuiltPayload>,
         runtime: Runtime,
+        listener: Option<Arc<dyn DerivedRequestListener>>,
     ) -> Result<PayloadBuilderHandle<T>, PayloadBuilderError> {
         let mut wrapped_events = wrapped.subscribe().await?.receiver;
         let (events, _) = broadcast::channel(PAYLOAD_EVENTS_BUFFER_SIZE);
@@ -282,6 +302,7 @@ where
                 built: VecDeque::with_capacity(BUILT_PAYLOADS),
             }),
             metrics: DerivedPayloadMetrics::default(),
+            listener,
         });
         let (tx, mut commands) = mpsc::unbounded_channel();
         runtime.spawn_critical_task("derived payload service", async move {
@@ -298,6 +319,9 @@ where
             PayloadServiceCommand::BuildNewPayload(input, span, tx)
                 if builds_at_forkchoice_updated(&input.attributes) =>
             {
+                if let Some(listener) = &self.listener {
+                    listener.derived_payload_requested();
+                }
                 self.build(*input, span, tx);
             }
             PayloadServiceCommand::BuildNewPayload(input, span, tx) => {
@@ -692,6 +716,7 @@ mod tests {
             PayloadBuilderHandle::new(to_wrapped),
             builder,
             Runtime::test(),
+            None,
         )
         .await
         .unwrap();

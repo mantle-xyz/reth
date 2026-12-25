@@ -112,6 +112,10 @@ const COUNTERS: &[&str] = &[
     // and replayed nothing. Steady state is 0.
     "preconf.build.canon_catchup_timeout_total",
     "preconf.build.watchdog_cancel_total",
+    // A derived payload was requested while a preconf build was in progress,
+    // which was abandoned. Steady state is 0; it moves when L1 replaces unsafe
+    // blocks.
+    "preconf.build.derived_superseded_total",
     "preconf.fifo.da_rejected_total",
     "preconf.fifo.block_gas_rejected_total",
     "preconf.fifo.block_rlp_rejected_total",

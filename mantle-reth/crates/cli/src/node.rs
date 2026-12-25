@@ -486,13 +486,17 @@ impl MantleNode {
             builder_config,
             flashblocks,
         );
+        let live_build = Arc::new(payload_service.live_build());
 
         ComponentsBuilder::default()
             .node_types::<N>()
             .executor(OpExecutorBuilder::default())
             .pool(pool_builder)
             // Required of every payload service that replaces `OpNode`'s.
-            .payload(DerivedPayloadServiceBuilder::new(payload_service))
+            .payload(
+                DerivedPayloadServiceBuilder::new(payload_service)
+                    .with_request_listener(live_build),
+            )
             .network(OpNetworkBuilder::new(args.disable_txpool_gossip, !args.discovery_v4))
             .consensus(OpConsensusBuilder::default())
     }
