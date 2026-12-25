@@ -97,16 +97,22 @@ mod tests {
     use super::*;
     use alloy_consensus::Header;
     use alloy_primitives::{Bytes, keccak256};
-    use reth_chain_state::{CanonicalInMemoryState, ExecutedBlock, NewCanonicalChain};
+    use reth_chain_state::{
+        CanonicalInMemoryState, CanonicalInMemoryStateWriter, ChainInfoHeaders, ExecutedBlock,
+        InMemoryState, NewCanonicalChain,
+    };
     use reth_db::transaction::DbTxMut;
     use reth_ethereum_primitives::{Block, EthPrimitives, Receipt};
-    use reth_primitives_traits::{RecoveredBlock, SealedBlock};
+    use reth_primitives_traits::{RecoveredBlock, SealedBlock, SealedHeader};
     use reth_provider::{
         BlockExecutionOutput, NodePrimitivesProvider, test_utils::create_test_provider_factory,
     };
 
     /// Stands in for reth's `BlockchainProvider`. Block hashes come from reth's current in-memory
     /// chain, then from the database, which reports `persisted_hash` at every height.
+    ///
+    /// The in-memory state is read-only; tests change it through the
+    /// [`CanonicalInMemoryStateWriter`] returned by [`Reader::new`], as reth's engine does.
     struct Reader<F> {
         factory: F,
         state: CanonicalInMemoryState,
@@ -114,12 +120,22 @@ mod tests {
     }
 
     impl<F> Reader<F> {
-        fn new(factory: F) -> Self {
-            Self {
+        fn new(factory: F) -> (Self, CanonicalInMemoryStateWriter) {
+            let (_, in_memory_state_writer) = InMemoryState::new();
+            let writer = CanonicalInMemoryStateWriter::new(
+                ChainInfoHeaders {
+                    canonical_head: SealedHeader::default(),
+                    safe: None,
+                    finalized: None,
+                },
+                in_memory_state_writer,
+            );
+            let reader = Self {
                 factory,
-                state: CanonicalInMemoryState::empty(),
+                state: writer.canonical_in_memory_state().clone(),
                 persisted_hash: B256::repeat_byte(0xcc),
-            }
+            };
+            (reader, writer)
         }
     }
 
@@ -186,19 +202,19 @@ mod tests {
     }
 
     /// Commits blocks `1..=3` to reth's in-memory state, deploying `contract()` in block 2.
-    fn commit_in_memory_chain(state: &CanonicalInMemoryState) -> Vec<ExecutedBlock> {
+    fn commit_in_memory_chain(writer: &mut CanonicalInMemoryStateWriter) -> Vec<ExecutedBlock> {
         let first = executed_block(1, B256::repeat_byte(0xaa), []);
         let second = executed_block(2, first.recovered_block().hash(), [contract()]);
         let third = executed_block(3, second.recovered_block().hash(), []);
         let blocks = vec![first, second, third];
-        state.update_chain(NewCanonicalChain::Commit { new: blocks.clone() });
+        writer.update_chain(NewCanonicalChain::Commit { new: blocks.clone() });
         blocks
     }
 
     #[test]
     fn block_hashes_follow_parent_ancestry_across_reorg() {
-        let reader = Reader::new(create_test_provider_factory());
-        let blocks = commit_in_memory_chain(&reader.state);
+        let (reader, mut writer) = Reader::new(create_test_provider_factory());
+        let blocks = commit_in_memory_chain(&mut writer);
         let hashes: Vec<_> = blocks.iter().map(|block| block.recovered_block().hash()).collect();
         let auxiliary = RethAuxiliaryProvider::new(&reader, blocks[2].recovered_block().num_hash());
 
@@ -207,7 +223,7 @@ mod tests {
         let fork_third = executed_block(3, fork_second.recovered_block().hash(), []);
         let fork_hashes =
             [fork_second.recovered_block().hash(), fork_third.recovered_block().hash()];
-        reader.state.update_chain(NewCanonicalChain::Reorg {
+        writer.update_chain(NewCanonicalChain::Reorg {
             new: vec![fork_second, fork_third],
             old: blocks[1..].to_vec(),
         });
@@ -228,8 +244,8 @@ mod tests {
 
     #[test]
     fn in_memory_parent_reads_persisted_bytecode() {
-        let reader = Reader::new(create_test_provider_factory());
-        let blocks = commit_in_memory_chain(&reader.state);
+        let (reader, mut writer) = Reader::new(create_test_provider_factory());
+        let blocks = commit_in_memory_chain(&mut writer);
         let auxiliary = RethAuxiliaryProvider::new(&reader, blocks[2].recovered_block().num_hash());
 
         // Code deployed below the in-memory window is only on disk.
@@ -246,14 +262,14 @@ mod tests {
 
     #[test]
     fn snapshot_outlives_eviction() {
-        let reader = Reader::new(create_test_provider_factory());
-        let blocks = commit_in_memory_chain(&reader.state);
+        let (reader, mut writer) = Reader::new(create_test_provider_factory());
+        let blocks = commit_in_memory_chain(&mut writer);
         let parent = blocks[2].recovered_block().num_hash();
         let auxiliary = RethAuxiliaryProvider::new(&reader, parent);
 
         // reth persists and evicts the chain after the snapshot is taken. The test database never
         // receives the bytecode, so it can only come from the snapshot.
-        reader.state.remove_persisted_blocks(parent);
+        writer.on_blocks_persisted(parent, parent, None);
         assert!(reader.state.state_by_hash(parent.hash).is_none());
 
         let (hash, code) = contract();
@@ -263,7 +279,7 @@ mod tests {
 
     #[test]
     fn persisted_parent_reads_database() {
-        let reader = Reader::new(create_test_provider_factory());
+        let (reader, _writer) = Reader::new(create_test_provider_factory());
         let (hash, code) = contract();
         let parent = BlockNumHash::new(10, B256::repeat_byte(0x10));
         let auxiliary = RethAuxiliaryProvider::new(&reader, parent);

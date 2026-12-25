@@ -275,7 +275,7 @@ where
 mod tests {
     use super::*;
     use crate::{BlockStateDiff, OpProofsInitProvider, OpProofsStorage, db::MdbxProofsStorage};
-    use alloy_eips::{BlockHashOrNumber, BlockNumHash, NumHash};
+    use alloy_eips::{BlockNumHash, NumHash};
     use alloy_primitives::{B256, BlockNumber, U256};
     use mockall::mock;
     use reth_primitives_traits::Account;
@@ -296,11 +296,6 @@ mod tests {
 
         impl BlockHashReader for ChainReader {
             fn block_hash(&self, number: BlockNumber) -> ProviderResult<Option<B256>>;
-
-            fn convert_block_hash(
-                &self,
-                _hash_or_number: BlockHashOrNumber,
-            ) -> ProviderResult<Option<B256>>;
 
             fn canonical_hashes_range(
                 &self,
