@@ -578,7 +578,9 @@ mod tests {
         use alloy_consensus::{Header, SignableTransaction, TxEip1559};
         use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256};
         use evm2::{
-            block::{BlockExecutor as _, BundleSource, BundleState},
+            block::{
+                BlockExecutor as _, BundleSource, BundleState, bundle_state::AccountInfoRevert,
+            },
             evm::{AccountInfo, CacheDB, DynDatabase, InMemoryDB},
         };
         use mantle_reth_chainspec::MANTLE_MAINNET;
@@ -691,6 +693,49 @@ mod tests {
             accounts
         }
 
+        /// Where a bundle's single revert block fails to restore the parent
+        /// state, one line per mismatch. Every account must go back to its
+        /// parent balance, nonce and code hash, or be deleted if the parent
+        /// had none; every slot must go back to its parent value. A revert
+        /// block taken at a slice boundary would restore that slice's values
+        /// instead.
+        fn reverts_not_to_parent(bundle: &BundleState) -> Vec<String> {
+            let [block] = &bundle.reverts[..] else {
+                panic!("{} revert blocks", bundle.reverts.len())
+            };
+            let mut parent = parent_state();
+            let mut mismatches = Vec::new();
+            for (address, revert) in block {
+                let before = parent.get_account(address).expect("in-memory read");
+                let same = |info: &AccountInfo, before: &AccountInfo| {
+                    (info.balance, info.nonce, info.code_hash) ==
+                        (before.balance, before.nonce, before.code_hash)
+                };
+                let restored = match (&revert.account, &before) {
+                    (AccountInfoRevert::DeleteIt, None) => true,
+                    (AccountInfoRevert::RevertTo(info), Some(before)) => same(info, before),
+                    // Unchanged in the block: what it ends with is the parent's.
+                    (AccountInfoRevert::DoNothing, Some(before)) => bundle
+                        .state
+                        .get(address)
+                        .and_then(|account| account.info.as_ref())
+                        .is_some_and(|info| same(info, before)),
+                    _ => false,
+                };
+                if !restored {
+                    mismatches.push(format!("{address}: {:?}, parent {before:?}", revert.account));
+                }
+                for (slot, value) in &revert.storage {
+                    let before = parent.get_storage(address, slot).expect("in-memory read");
+                    if value.to_previous_value() != before {
+                        mismatches
+                            .push(format!("{address} slot {slot}: {value:?}, parent {before}"));
+                    }
+                }
+            }
+            mismatches
+        }
+
         /// What the build does at every slice boundary — read the receipts to
         /// assemble the slice header — and three snapshots of the block on top
         /// leave no trace: each snapshot holds one revert block, and the block
@@ -716,31 +761,38 @@ mod tests {
             assert_eq!(executor.finish().expect("finishes").state, in_one_go());
         }
 
-        /// A block built in slices persists what one execution would: the same
-        /// accounts, contracts and reverts, and one revert block that restores
-        /// every account the block changed. Stands in for the old test that
-        /// showed a lost revert block could not be recovered.
+        /// A block built in slices, its receipts read at every boundary as the
+        /// build does, persists one revert block, and that block restores the
+        /// parent state — checked against the parent itself, not against
+        /// another execution: the sender's balance and nonce from before the
+        /// first slice, `STORE`'s slot 0 back to 1 rather than a slice's 2 or
+        /// 3, `RECEIVER` deleted. It covers every account the block changed.
+        /// Stands in for the old test that showed a lost revert block could
+        /// not be recovered.
         #[test]
         fn a_block_built_in_slices_persists_exactly_one_revert_block() {
-            let reference = in_one_go();
             let mut executor = executor(CacheDB::new(parent_state()));
             executor.apply_pre_execution_changes().expect("pre-execution changes apply");
+            let mut executed = 0;
             for slice in slices() {
                 for tx in &slice {
                     executor.execute_transaction(tx).expect("executes");
                 }
+                executed += slice.len();
+                assert_eq!(executor.receipts().len(), executed);
             }
             let sliced = executor.finish().expect("finishes").state;
 
-            assert_eq!(sliced.state, reference.state);
-            assert_eq!(sliced.contracts, reference.contracts);
-            assert_eq!(reverted_accounts(&sliced), reverted_accounts(&reference));
+            assert_eq!(reverts_not_to_parent(&sliced), Vec::<String>::new());
             let mut changed: Vec<_> = sliced.state.keys().copied().collect();
             changed.sort();
             assert_eq!(reverted_accounts(&sliced), changed);
             for account in [SENDER, RECEIVER, STORE] {
                 assert!(changed.contains(&account), "{account}");
             }
+            let reference = in_one_go();
+            assert_eq!(sliced.state, reference.state);
+            assert_eq!(sliced.contracts, reference.contracts);
         }
 
         /// The counter-example: upstream flashblocks' way of carrying state
@@ -782,6 +834,11 @@ mod tests {
             assert_eq!(extended.reverts.len(), 3);
             assert_eq!(reference.reverts.len(), 1);
             assert_ne!(extended, reference);
+            // Keeping only the last slice's revert block does not help: it
+            // restores the state the slice started from, not the parent's.
+            let mut last = extended.clone();
+            last.reverts.drain(..2);
+            assert!(!reverts_not_to_parent(&last).is_empty());
         }
     }
 }
