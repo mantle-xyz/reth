@@ -485,7 +485,11 @@ async fn canceled_slot_replaceable_by_different_hash() {
 ///    in-flight state's sender nonce is still 0, but tx.nonce=1 — nonce mismatch → the builder
 ///    returns Err(nonce_...) → `apply_preconf_tx` wraps as `PreconfError::BuilderRejected(...)` →
 ///    `apply_one_preconf` marks the fifo entry `Failed` and sends the Err to the responder.
-///    Client's `send_preconf` awaits and receives `Err(Call { "builder rejected: ..." })`.
+///    Client's `send_preconf` awaits and receives `Err(Call { "builder rejected: ..." })`. The
+///    ~200ms holds because the test's payload timestamps are in the past: the builder's slot
+///    deadline (the attributes' timestamp) has already passed, so its pool quota schedule falls
+///    back to a single `tick_interval` and the first tick comes one sweep interval after the build
+///    starts. With a deadline in the future the first tick moves with the wall clock.
 ///
 /// 4. After the `sweep_ticker` fires and pool arm applies the shadow tx nonce=0, the block is
 ///    sealed containing just that tx. Canon slot 1 → sender's on-chain nonce = 1; the `Failed` fifo
