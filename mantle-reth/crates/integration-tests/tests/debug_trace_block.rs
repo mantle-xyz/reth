@@ -28,6 +28,30 @@ const LATER_TO: Address = address!("00000000000000000000000000000000000000bb");
 /// one empty log.
 const LOGGER_INIT_CODE: [u8; 15] = alloy_primitives::hex!("6560006000a0006000526006601af3");
 
+/// `mantle_payload_attributes` plus an Arsia L1-attributes deposit (all fee
+/// parameters zero) as the first transaction of every block.
+///
+/// The receipt RPCs derive each receipt's L1 fee fields from the block's
+/// L1-attributes transaction and refuse a block without one, so the block whose
+/// log indexes are checked against `eth_getBlockReceipts` needs it.
+fn attrs_with_l1_info(timestamp: u64) -> reth_optimism_node::payload::OpPayloadAttrs {
+    const L1_BLOCK: Address = address!("4200000000000000000000000000000000000015");
+    let mut calldata = vec![0u8; 178];
+    calldata[0..4].copy_from_slice(&alloy_primitives::hex!("49e72383")); // setL1BlockValuesArsia
+    let deposit = op_alloy_consensus::TxDeposit {
+        source_hash: B256::with_last_byte(1),
+        from: Address::ZERO,
+        to: TxKind::Call(L1_BLOCK),
+        gas_limit: 1_000_000,
+        is_system_transaction: true,
+        input: calldata.into(),
+        ..Default::default()
+    };
+    let mut attrs = mantle_payload_attributes(timestamp);
+    attrs.0.transactions = Some(vec![deposit.encoded_2718().into()]);
+    attrs
+}
+
 /// A node serving the debug namespace over HTTP, which the block-tracing methods need.
 fn debug_rpc() -> RpcServerArgs {
     RpcServerArgs::default()
@@ -223,7 +247,7 @@ async fn trace_block_call_tracer_matches_per_transaction_traces() {
     with_configured_mantle_node_rpc_opts(
         MantleNode::default(),
         chain_spec,
-        mantle_payload_attributes,
+        attrs_with_l1_info,
         TreeConfig::default(),
         None,
         debug_rpc(),
