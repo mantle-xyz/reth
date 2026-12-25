@@ -534,6 +534,7 @@ mod tests {
     use super::*;
     use alloy_consensus::{Header, private::alloy_primitives::B256};
     use alloy_eips::{BlockNumHash, NumHash, eip1898::BlockWithParent};
+    use reth_chain_state::{CanonicalInMemoryStateWriter, InMemoryState};
     use reth_db::test_utils::tempdir_path;
     use reth_ethereum_primitives::{Block, Receipt};
     use reth_execution_types::{Chain, ExecutionOutcome};
@@ -543,7 +544,11 @@ mod tests {
         OpProofsProviderRw, OpProofsStore, db::MdbxProofsStorage, engine::EngineHandle,
     };
     use reth_primitives_traits::{Account, RecoveredBlock, SealedBlock, SealedHeader};
-    use reth_provider::{BlockWriter, CanonChainTracker};
+    use reth_provider::{
+        BlockWriter, ChainSpecProvider, ProviderFactory, RocksDBProviderFactory,
+        StaticFileProviderFactory, providers::BlockchainProvider,
+    };
+    use reth_storage_overlay::OverlayManager;
     use reth_trie::{
         HashedPostState, HashedPostStateSorted, LazyTrieData, SortedTrieData,
         updates::TrieUpdatesSorted,
@@ -653,16 +658,48 @@ mod tests {
         BlockStateDiff { sorted_post_state: post_state.into_sorted(), ..Default::default() }
     }
 
+    /// Returns the test ExEx context with a provider whose canonical head the test can move, and
+    /// the writer that moves it.
+    ///
+    /// reth v2.12's `BlockchainProvider::new`, which `test_exex_context` uses, fixes the canonical
+    /// head at the one on disk when the provider is created; only a
+    /// [`CanonicalInMemoryStateWriter`] can change it. `test_exex_context`'s factory has a
+    /// read-only in-memory state with no writer, so the provider is rebuilt over a factory on the
+    /// same storage whose in-memory state the returned writer writes, as
+    /// `BlockchainProvider::with_canonical_in_memory_state` requires.
+    async fn test_exex_context_with_head_writer()
+    -> (TestExExContext, TestExExHandle, CanonicalInMemoryStateWriter) {
+        let (mut ctx, handle) =
+            reth_exex_test_utils::test_exex_context().await.expect("exex test context");
+        let factory = &handle.provider_factory;
+        let (in_memory_state, in_memory_state_writer) = InMemoryState::new();
+        let provider_factory = ProviderFactory::new(
+            factory.db_ref().clone(),
+            factory.chain_spec(),
+            factory.static_file_provider(),
+            factory.rocksdb_provider(),
+            OverlayManager::new(in_memory_state),
+            handle.runtime.clone(),
+        )
+        .expect("provider factory over the test storage");
+        let writer = CanonicalInMemoryStateWriter::new(
+            provider_factory.chain_info_headers().expect("chain info headers"),
+            in_memory_state_writer,
+        );
+        ctx.components.provider = BlockchainProvider::with_canonical_in_memory_state(
+            provider_factory,
+            writer.canonical_in_memory_state().clone(),
+        );
+        (ctx, handle, writer)
+    }
+
     // Inserts empty blocks 1..=tip on top of reth's genesis and makes the last one reth's head.
     // Returns the canonical headers indexed by block number, genesis included.
-    fn insert_canonical_chain<P>(
+    fn insert_canonical_chain(
         handle: &TestExExHandle,
-        provider: &P,
+        writer: &mut CanonicalInMemoryStateWriter,
         tip: u64,
-    ) -> Vec<SealedHeader>
-    where
-        P: CanonChainTracker<Header = Header>,
-    {
+    ) -> Vec<SealedHeader> {
         let mut headers = vec![handle.genesis.clone_sealed_header()];
         let rw = handle.provider_factory.provider_rw().expect("provider rw");
         for number in 1..=tip {
@@ -675,7 +712,7 @@ mod tests {
             headers.push(block.clone_sealed_header());
         }
         rw.commit().expect("commit");
-        provider.set_canonical_head(headers.last().expect("genesis").clone());
+        writer.set_canonical_head(headers.last().expect("genesis").clone());
         headers
     }
 
@@ -1157,15 +1194,13 @@ mod tests {
     /// Makes `block` reth's canonical block at its height.
     fn make_canonical(
         handle: &reth_exex_test_utils::TestExExHandle,
-        provider: &impl reth_provider::CanonChainTracker<Header = alloy_consensus::Header>,
+        writer: &mut CanonicalInMemoryStateWriter,
         block: &RecoveredBlock<Block>,
     ) {
-        use reth_provider::BlockWriter;
-
         let rw = handle.provider_factory.provider_rw().expect("provider rw");
         rw.insert_block(block).expect("insert block");
         rw.commit().expect("commit");
-        provider.set_canonical_head(block.clone_sealed_header());
+        writer.set_canonical_head(block.clone_sealed_header());
     }
 
     #[tokio::test]
@@ -1177,8 +1212,7 @@ mod tests {
         let store = Arc::new(MdbxProofsStorage::new(dir.as_path()).expect("env"));
         init_storage(store.clone());
 
-        let (ctx, handle) =
-            reth_exex_test_utils::test_exex_context().await.expect("exex test context");
+        let (ctx, handle, mut writer) = test_exex_context_with_head_writer().await;
         let provider = ctx.components.provider.clone();
         let pruner = OpProofStoragePruner::new(store.clone(), provider.clone(), 20);
         // The test context's EVM config is a no-op that cannot execute blocks.
@@ -1202,7 +1236,7 @@ mod tests {
         // reth's canonical block 1 has the state root execution produces, standing in for the
         // block that replaced the notification's block in a reorg.
         let canonical = block_one_with_state_root(current_state_hash);
-        make_canonical(&handle, &provider, &canonical);
+        make_canonical(&handle, &mut writer, &canonical);
 
         let notif =
             ExExNotification::ChainCommitted { new: Arc::new(mk_chain_without_updates(1, 1)) };
@@ -1242,8 +1276,7 @@ mod tests {
         let store = Arc::new(MdbxProofsStorage::new(dir.as_path()).expect("env"));
         init_storage(store.clone());
 
-        let (ctx, handle) =
-            reth_exex_test_utils::test_exex_context().await.expect("exex test context");
+        let (ctx, handle, mut writer) = test_exex_context_with_head_writer().await;
         let provider = ctx.components.provider.clone();
         let pruner = OpProofStoragePruner::new(store.clone(), provider.clone(), 20);
         // The test context's EVM config is a no-op that cannot execute blocks.
@@ -1264,7 +1297,7 @@ mod tests {
         // the one execution produces. Executing it again would fail the same way, so the failure
         // stops the ExEx.
         let block = mk_block(1);
-        make_canonical(&handle, &provider, &block);
+        make_canonical(&handle, &mut writer, &block);
         let chain = if with_trie_data {
             mk_chain_with_updates(1, 1, None)
         } else {
@@ -1344,10 +1377,9 @@ mod tests {
     async fn run_unwinds_proofs_storage_ahead_of_reth<S: OpProofsStore + Clone + 'static>(
         store: S,
     ) {
-        let (ctx, handle) =
-            reth_exex_test_utils::test_exex_context().await.expect("exex test context");
+        let (ctx, handle, mut writer) = test_exex_context_with_head_writer().await;
 
-        let canonical = insert_canonical_chain(&handle, &ctx.components.provider, 3);
+        let canonical = insert_canonical_chain(&handle, &mut writer, 3);
         init_storage_at(store.clone(), canonical[0].num_hash());
         for header in &canonical[1..] {
             store_block(&store, header.parent_hash, header.num_hash(), Default::default());
@@ -1370,10 +1402,9 @@ mod tests {
     async fn run_unwinds_proofs_storage_on_diverged_fork<S: OpProofsStore + Clone + 'static>(
         store: S,
     ) {
-        let (ctx, handle) =
-            reth_exex_test_utils::test_exex_context().await.expect("exex test context");
+        let (ctx, handle, mut writer) = test_exex_context_with_head_writer().await;
 
-        let canonical = insert_canonical_chain(&handle, &ctx.components.provider, 3);
+        let canonical = insert_canonical_chain(&handle, &mut writer, 3);
         init_storage_at(store.clone(), canonical[0].num_hash());
         store_block(&store, canonical[0].hash(), canonical[1].num_hash(), Default::default());
         // The proofs storage followed a fork from block 2 on that reth no longer has. The stored
@@ -1389,10 +1420,9 @@ mod tests {
     >(
         store: S,
     ) {
-        let (ctx, handle) =
-            reth_exex_test_utils::test_exex_context().await.expect("exex test context");
+        let (ctx, handle, mut writer) = test_exex_context_with_head_writer().await;
 
-        let canonical = insert_canonical_chain(&handle, &ctx.components.provider, 4);
+        let canonical = insert_canonical_chain(&handle, &mut writer, 4);
         init_storage_at(store.clone(), canonical[0].num_hash());
         for header in &canonical[1..=2] {
             store_block(&store, header.parent_hash, header.num_hash(), Default::default());
@@ -1413,10 +1443,9 @@ mod tests {
     >(
         store: S,
     ) {
-        let (ctx, handle) =
-            reth_exex_test_utils::test_exex_context().await.expect("exex test context");
+        let (ctx, handle, mut writer) = test_exex_context_with_head_writer().await;
 
-        let canonical = insert_canonical_chain(&handle, &ctx.components.provider, 3);
+        let canonical = insert_canonical_chain(&handle, &mut writer, 3);
         init_storage_at(store.clone(), canonical[0].num_hash());
         // The proofs storage followed a fork from block 1 on, so only its earliest block is
         // canonical.

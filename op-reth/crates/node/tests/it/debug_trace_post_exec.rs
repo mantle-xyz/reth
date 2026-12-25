@@ -8,20 +8,20 @@
 //! [#485]: https://github.com/ethereum-optimism/protocol-team/issues/485
 //! [premium#163]: https://github.com/ethereum-optimism/optimism-premium/issues/163
 
-use crate::lagoon::{TRANSFER_GAS, default_trace_gas, http_client, launch_node};
+use crate::lagoon::{TRANSFER_GAS, default_trace_gas, http_client, launch_node, rpc_error};
 use alloy_consensus::{
     Block, BlockBody, EMPTY_ROOT_HASH, Header, Sealable, SignableTransaction, TxEip1559,
 };
 use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256};
-use alloy_rpc_types_eth::TransactionRequest;
-use alloy_rpc_types_trace::{common::TraceResult, geth::GethDebugTracingOptions};
-use jsonrpsee::core::ClientError;
+use alloy_rpc_types_trace::{
+    common::TraceResult,
+    geth::{GethDebugTracingOptions, GethTrace},
+};
 use op_alloy_consensus::{OpTxEnvelope, SDMGasEntry, TxDeposit, build_post_exec_tx};
 use reth_chainspec::EthChainSpec;
 use reth_evm::execute::BlockValidationError;
 use reth_optimism_chainspec::{OpChainSpec, OpChainSpecBuilder};
 use reth_optimism_node::args::RollupArgs;
-use reth_rpc_api::clients::DebugApiClient;
 use std::sync::Arc;
 
 /// `debug_traceBlock` over a raw block that ends in a post-exec (0x7d) transaction returns one
@@ -38,12 +38,12 @@ async fn test_debug_trace_block_with_post_exec_tx() -> eyre::Result<()> {
     let client = http_client(&node);
     let block = raw_sdm_block(&chain_spec, 30_000_000)?;
 
-    let traces = DebugApiClient::<TransactionRequest>::debug_trace_block(
-        &client,
-        alloy_rlp::encode(&block).into(),
-        Some(GethDebugTracingOptions::default()),
-    )
-    .await?;
+    let traces: Vec<TraceResult<GethTrace, String>> = client
+        .request(
+            "debug_traceBlock",
+            (Bytes::from(alloy_rlp::encode(&block)), Some(GethDebugTracingOptions::default())),
+        )
+        .await?;
 
     assert_eq!(traces.len(), 3, "one trace per transaction, including the post-exec tx");
     for (index, trace) in traces.iter().enumerate() {
@@ -68,23 +68,20 @@ async fn test_debug_trace_block_rejects_exhausted_budget() -> eyre::Result<()> {
     let client = http_client(&node);
     let block = raw_sdm_block(&chain_spec, TRANSFER_GAS)?;
 
-    let error = DebugApiClient::<TransactionRequest>::debug_trace_block(
-        &client,
-        alloy_rlp::encode(&block).into(),
-        Some(GethDebugTracingOptions::default()),
-    )
-    .await
-    .expect_err("debug_traceBlock must reject the transfer");
-
-    let ClientError::Call(error) = error else {
-        panic!("debug_traceBlock must fail with a call error: {error:?}");
-    };
+    let error = client
+        .request::<_, Vec<TraceResult<GethTrace, String>>>(
+            "debug_traceBlock",
+            (Bytes::from(alloy_rlp::encode(&block)), Some(GethDebugTracingOptions::default())),
+        )
+        .await
+        .expect_err("debug_traceBlock must reject the transfer");
+    let error = rpc_error(&error);
     let rejection = BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
         transaction_gas_limit: TRANSFER_GAS,
         block_available_gas: 0,
     };
     assert_eq!(
-        error.message(),
+        error.message,
         rejection.to_string(),
         "debug_traceBlock error must be the executor's rejection",
     );
@@ -139,7 +136,9 @@ fn raw_sdm_block(
         value: U256::ZERO,
         gas_limit: 21_000,
         is_system_transaction: false,
+        eth_value: U256::ZERO,
         input: Bytes::new(),
+        eth_tx_value: None,
     };
     let transactions = vec![
         OpTxEnvelope::Deposit(deposit.seal_slow()),

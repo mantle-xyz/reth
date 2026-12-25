@@ -5,12 +5,15 @@ use crate::lagoon::{
     signed_transaction,
 };
 use alloy_consensus::BlockHeader;
+use alloy_eips::BlockId;
 use alloy_primitives::{Bytes, TxKind, U256};
-use alloy_rpc_types_eth::{BlockNumberOrTag, TransactionRequest};
-use alloy_rpc_types_trace::geth::GethTrace;
+use alloy_rpc_types_eth::{AccountInfo, BlockNumberOrTag, Index};
+use alloy_rpc_types_trace::{
+    common::TraceResult,
+    geth::{GethDebugTracingOptions, GethTrace},
+};
 use reth_chainspec::EthChainSpec;
 use reth_e2e_test_utils::wallet::Wallet;
-use reth_rpc_api::clients::DebugApiClient;
 
 /// The sender starts with exactly the settled cost of the first deployment plus the second
 /// transaction's upfront `gas_limit * max_fee`, so the second transaction replays only if the
@@ -58,23 +61,18 @@ async fn later_transaction_affordability_depends_on_prior_refund() -> eyre::Resu
     assert_eq!(block.body().transactions.len(), 3, "two deployments and the post-exec tx");
     let client = http_client(&node);
 
-    let sender_before_second = DebugApiClient::<TransactionRequest>::debug_account_info_at(
-        &client,
-        block.hash().into(),
-        0usize.into(),
-        sender,
-    )
-    .await?
-    .unwrap();
+    let sender_before_second: Option<AccountInfo> = client
+        .request("debug_accountInfoAt", (BlockId::from(block.hash()), Index::from(0usize), sender))
+        .await?;
+    let sender_before_second = sender_before_second.unwrap();
     assert_eq!(
         sender_before_second.balance,
         U256::from(transaction_gas_limit) * U256::from(gas_price),
         "debug_accountAt balance after the first deployment",
     );
     let second = block.body().transactions[1].tx_hash();
-    let trace =
-        DebugApiClient::<TransactionRequest>::debug_trace_transaction(&client, second, None)
-            .await?;
+    let trace: GethTrace =
+        client.request("debug_traceTransaction", (second, None::<GethDebugTracingOptions>)).await?;
     let GethTrace::Default(frame) = trace else {
         panic!("unexpected trace of the second deployment: {trace:?}");
     };
@@ -82,12 +80,12 @@ async fn later_transaction_affordability_depends_on_prior_refund() -> eyre::Resu
         frame.gas, settled_deploy_gas,
         "debug_traceTransaction gas of the second deployment"
     );
-    let traces = DebugApiClient::<TransactionRequest>::debug_trace_block_by_number(
-        &client,
-        BlockNumberOrTag::Number(block.number()),
-        None,
-    )
-    .await?;
+    let traces: Vec<TraceResult<GethTrace, String>> = client
+        .request(
+            "debug_traceBlockByNumber",
+            (BlockNumberOrTag::Number(block.number()), None::<GethDebugTracingOptions>),
+        )
+        .await?;
     assert_eq!(
         default_trace_gas(&traces[1]),
         settled_deploy_gas,

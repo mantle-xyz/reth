@@ -3,14 +3,11 @@
 //! so the rollup node can replace the block with a deposits-only one, and the engine receives a
 //! valid payload's executed block from `engine_getPayload`.
 
+use crate::lagoon::{RpcClient, TransportError};
 use alloy_consensus::{Sealable, SignableTransaction, TxEip1559};
 use alloy_network::eip2718::Encodable2718;
 use alloy_primitives::{Address, B64, B256, Bytes, Signature, TxKind, U256};
 use alloy_rpc_types_engine::{ForkchoiceState, ForkchoiceUpdated, PayloadStatus};
-use jsonrpsee::{
-    core::{ClientError, client::ClientT},
-    rpc_params,
-};
 use op_alloy_consensus::{OpTxEnvelope, SDMGasEntry, TxDeposit, build_post_exec_tx};
 use op_alloy_rpc_types_engine::{OpExecutionPayloadEnvelopeV3, OpExecutionPayloadEnvelopeV4};
 use reth_chainspec::EthChainSpec;
@@ -30,29 +27,32 @@ use reth_provider::{
 };
 use reth_tasks::Runtime;
 use reth_transaction_pool::noop::NoopTransactionPool;
+use serde_json::json;
 use std::{sync::Arc, time::Duration};
 
-const INVALID_PAYLOAD_ATTRIBUTES: i32 = -38003;
+const INVALID_PAYLOAD_ATTRIBUTES: i64 = -38003;
 
 async fn fcu(
-    client: &impl ClientT,
+    client: &RpcClient,
     state: ForkchoiceState,
     attrs: &OpPayloadAttrs,
-) -> Result<ForkchoiceUpdated, ClientError> {
-    client.request("engine_forkchoiceUpdatedV3", rpc_params![state, attrs.0.clone()]).await
+) -> Result<ForkchoiceUpdated, TransportError> {
+    client.request("engine_forkchoiceUpdatedV3", (state, attrs.0.clone())).await
 }
 
 #[track_caller]
-fn assert_invalid_attributes(result: Result<ForkchoiceUpdated, ClientError>, case: &str) {
-    match result {
-        Err(ClientError::Call(err)) => {
-            assert_eq!(err.code(), INVALID_PAYLOAD_ATTRIBUTES, "{case}: unexpected error {err:?}");
+fn assert_invalid_attributes(result: Result<ForkchoiceUpdated, TransportError>, case: &str) {
+    match result.as_ref().map_err(TransportError::as_error_resp) {
+        Err(Some(err)) => {
+            assert_eq!(err.code, INVALID_PAYLOAD_ATTRIBUTES, "{case}: unexpected error {err:?}");
             assert!(
-                err.data().is_some_and(|data| data.get().contains("invalid payload attributes")),
+                err.data
+                    .as_ref()
+                    .is_some_and(|data| data.get().contains("invalid payload attributes")),
                 "{case}: not rejected by the payload builder: {err:?}"
             );
         }
-        other => panic!("{case}: expected INVALID_PAYLOAD_ATTRIBUTES, got {other:?}"),
+        _ => panic!("{case}: expected INVALID_PAYLOAD_ATTRIBUTES, got {result:?}"),
     }
 }
 
@@ -177,24 +177,24 @@ async fn run(
 
         let (block, new_payload) = if jovian {
             let payload: OpExecutionPayloadEnvelopeV4 =
-                client.request("engine_getPayloadV5", rpc_params![id]).await?;
+                client.request("engine_getPayloadV5", (id,)).await?;
             let block = payload.execution_payload.payload_inner.payload_inner.payload_inner.clone();
-            let params = rpc_params![
+            let params = json!([
                 payload.execution_payload,
                 Vec::<B256>::new(),
                 payload.parent_beacon_block_root,
                 payload.execution_requests
-            ];
+            ]);
             (block, ("engine_newPayloadV4", params))
         } else {
             let payload: OpExecutionPayloadEnvelopeV3 =
-                client.request("engine_getPayloadV3", rpc_params![id]).await?;
+                client.request("engine_getPayloadV3", (id,)).await?;
             let block = payload.execution_payload.payload_inner.payload_inner.clone();
-            let params = rpc_params![
+            let params = json!([
                 payload.execution_payload,
                 Vec::<B256>::new(),
                 payload.parent_beacon_block_root
-            ];
+            ]);
             (block, ("engine_newPayloadV3", params))
         };
         assert_eq!(block.transactions, transactions, "the block keeps every derived transaction");
@@ -217,7 +217,7 @@ async fn run(
         assert!(status.is_valid(), "newPayload of the built block {prev_randao}: {status:?}");
         canonical = ForkchoiceState::same_hash(block.block_hash);
         let updated: ForkchoiceUpdated =
-            client.request("engine_forkchoiceUpdatedV3", rpc_params![canonical]).await?;
+            client.request("engine_forkchoiceUpdatedV3", (canonical,)).await?;
         assert!(updated.payload_status.is_valid(), "FCU to the built block: {updated:?}");
     }
 

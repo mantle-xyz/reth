@@ -8,12 +8,10 @@
 //! [configuration footguns]: https://github.com/ethereum-optimism/optimism/pull/21337
 //! [upstream issues]: https://github.com/paradigmxyz/reth/pull/25612
 
+use crate::lagoon::RpcClient;
 use alloy_eips::eip7825::MAX_TX_GAS_LIMIT_OSAKA;
 use alloy_primitives::{Address, Bytes, TxKind, U256};
-use alloy_rpc_types_eth::{
-    Block, Header, Receipt, Transaction, TransactionInput, TransactionRequest,
-};
-use op_alloy_consensus::OpTxEnvelope;
+use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
 use reth_node_builder::{NodeBuilder, NodeHandle};
 use reth_node_core::{
     args::{NetworkArgs, RpcServerArgs},
@@ -21,17 +19,11 @@ use reth_node_core::{
 };
 use reth_optimism_chainspec::OpChainSpecBuilder;
 use reth_optimism_node::OpNode;
-use reth_rpc_api::clients::EthApiClient;
 use reth_tasks::Runtime;
 
-/// Call `eth_estimateGas` over the given RPC client. Generic over the client so the (unnameable)
-/// jsonrpsee `HttpClient` type does not have to be spelled out; only the request type matters for
-/// this method.
-async fn estimate_gas<C>(client: &C, request: TransactionRequest) -> eyre::Result<U256>
-where
-    C: EthApiClient<TransactionRequest, Transaction, Block, Receipt, Header, OpTxEnvelope> + Sync,
-{
-    Ok(EthApiClient::estimate_gas(client, request, None, None, None).await?)
+/// Call `eth_estimateGas` over the given RPC client at the default block, without overrides.
+async fn estimate_gas(client: &RpcClient, request: TransactionRequest) -> eyre::Result<U256> {
+    Ok(client.request("eth_estimateGas", (request,)).await?)
 }
 
 /// `eth_estimateGas` for a contract call with no explicit `gas` must succeed on a Karst/Osaka
