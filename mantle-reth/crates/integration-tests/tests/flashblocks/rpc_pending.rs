@@ -889,22 +889,21 @@ async fn pending_simulation_keeps_captured_block_hashes_after_canonical_advances
     assert_eq!(output.as_ref(), user_hash.as_slice());
 }
 
-/// The Arsia guard must inspect the preview parent and actual simulated timestamps,
-/// including empty blocks inserted for number gaps. Simulated blocks step 12s from
-/// the preview, as they do from a canonical parent.
+/// Simulated blocks step 12s from the preview, as they do from a canonical
+/// parent, and the empty blocks inserted for a number gap step the same way.
+///
+/// This used to activate Arsia at block 20 and check that a simulation crossing
+/// the activation is rejected. op-evm2 does not execute pre-Arsia blocks, so a
+/// pre-Arsia preview cannot be built any more; the rejection is covered by
+/// `mantle-reth-rpc-ext`'s `detects_first_and_later_arsia_crossings` and
+/// `allows_simulation_without_an_arsia_transition`.
 #[tokio::test(flavor = "multi_thread")]
-async fn pending_simulation_checks_the_actual_arsia_boundary() {
-    use crate::consumer_helpers::{flashblocks_test_chain_spec, l2_ts};
+async fn pending_simulation_steps_twelve_seconds_from_the_preview() {
+    use crate::consumer_helpers::l2_ts;
     use mantle_reth_rpc_ext::{MantleEthApiExtServer, MantleRpcExt};
-    let activation = l2_ts(20);
-    let mut spec = flashblocks_test_chain_spec().as_ref().clone();
-    spec.inner.hardforks.insert(
-        mantle_reth_chainspec::MantleHardfork::Arsia,
-        reth_chainspec::ForkCondition::Timestamp(activation),
-    );
-    let (harness, node) = launch_flashblocks_consumer!(3, 3, std::sync::Arc::new(spec));
+    let (harness, node) = launch_flashblocks_consumer!(3, 3);
     harness.send(FlashblockBuilder::new(1, 0).transactions(vec![l1_info_deposit(1)]).build()).await;
-    assert!(harness.pending().is_some(), "pre-Arsia preview");
+    assert!(harness.pending().is_some(), "premise: a preview at block 1");
     let api = MantleRpcExt::new(
         node.inner.provider.clone(),
         node.rpc.inner.eth_api().clone().into(),
@@ -918,22 +917,23 @@ async fn pending_simulation_checks_the_actual_arsia_boundary() {
             Some(BlockNumberOrTag::Pending.into()),
         )
         .await
-        .expect("default time is preview + 12, before activation");
+        .expect("simulate on the preview");
+    assert_eq!(result[0]["number"], "0x2");
     assert_eq!(result[0]["timestamp"], format!("{:#x}", l2_ts(13)));
-    for block in [
-        serde_json::json!({ "blockOverrides": { "time": format!("{activation:#x}") }, "calls": [] }),
-        // Preview 1, fillers 2/3 at +12/+24, requested block 4 at +36 crosses activation.
-        serde_json::json!({ "blockOverrides": { "number": "0x4" }, "calls": [] }),
-    ] {
-        let error = api
-            .simulate_v1(
-                serde_json::json!({ "blockStateCalls": [block] }),
-                Some(BlockNumberOrTag::Pending.into()),
-            )
-            .await
-            .expect_err("crossing Arsia is rejected");
-        assert!(error.message().contains("Arsia activation boundary"), "{error}");
-    }
+    // Preview 1, fillers 2/3 at +12/+24, requested block 4 at +36.
+    let result = api
+        .simulate_v1(
+            serde_json::json!({ "blockStateCalls": [
+                { "blockOverrides": { "number": "0x4" }, "calls": [] }
+            ] }),
+            Some(BlockNumberOrTag::Pending.into()),
+        )
+        .await
+        .expect("simulate across a number gap");
+    let blocks = result.as_array().expect("simulated blocks");
+    let last = blocks.last().expect("at least the requested block");
+    assert_eq!(last["number"], "0x4");
+    assert_eq!(last["timestamp"], format!("{:#x}", l2_ts(37)));
 }
 
 /// Switching to a preview EVM must retain Mantle's additional operator-fee funds check.
