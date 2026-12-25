@@ -33,8 +33,8 @@ use reth_node_builder::{
 use reth_optimism_chainspec::OpChainSpec;
 use reth_optimism_forks::OpHardforks;
 use reth_optimism_node::{
-    OpAddOns, OpConsensusBuilder, OpExecutorBuilder, OpNetworkBuilder, OpNodeTypes,
-    args::RollupArgs, engine::OpEngineTypes,
+    DerivedPayloadServiceBuilder, OpAddOns, OpConsensusBuilder, OpExecutorBuilder,
+    OpNetworkBuilder, OpNodeTypes, args::RollupArgs, engine::OpEngineTypes,
 };
 use reth_optimism_payload_builder::config::{OpBuilderConfig, OpDAConfig, OpGasLimitConfig};
 use reth_optimism_primitives::OpPrimitives;
@@ -354,7 +354,7 @@ where
 pub type MantleNodeComponentBuilder<N> = ComponentsBuilder<
     N,
     MantlePoolBuilder,
-    MantlePreconfServiceBuilder<OpPrimitives>,
+    DerivedPayloadServiceBuilder<MantlePreconfServiceBuilder<OpPrimitives>>,
     OpNetworkBuilder,
     OpExecutorBuilder,
     OpConsensusBuilder,
@@ -491,7 +491,8 @@ impl MantleNode {
             .node_types::<N>()
             .executor(OpExecutorBuilder::default())
             .pool(pool_builder)
-            .payload(payload_service)
+            // Required of every payload service that replaces `OpNode`'s.
+            .payload(DerivedPayloadServiceBuilder::new(payload_service))
             .network(OpNetworkBuilder::new(args.disable_txpool_gossip, !args.discovery_v4))
             .consensus(OpConsensusBuilder::default())
     }
@@ -511,7 +512,7 @@ where
     type ComponentsBuilder = ComponentsBuilder<
         N,
         MantlePoolBuilder,
-        MantlePreconfServiceBuilder<OpPrimitives>,
+        DerivedPayloadServiceBuilder<MantlePreconfServiceBuilder<OpPrimitives>>,
         OpNetworkBuilder,
         OpExecutorBuilder,
         OpConsensusBuilder,
