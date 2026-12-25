@@ -406,7 +406,7 @@ dependencies = [
 [[package]]
 name = "alloy-op-hardforks"
 version = "0.5.0"
-source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#a5c78555860eb1e474231569b3447863ac5832ef"
+source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#3ad4347ab6cd5ed66e5bb03e31eee88b7f321a6b"
 dependencies = [
  "alloy-chains",
  "alloy-hardforks",
@@ -6273,7 +6273,7 @@ checksum = "cfe21416a02c693fb9f980befcb230ecc70b0b3d1cc4abf88b9675c4c1457f0c"
 [[package]]
 name = "op-alloy-consensus"
 version = "2.0.0"
-source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#a5c78555860eb1e474231569b3447863ac5832ef"
+source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#3ad4347ab6cd5ed66e5bb03e31eee88b7f321a6b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -6303,7 +6303,7 @@ checksum = "a79f352fc3893dcd670172e615afef993a41798a1d3fc0db88a3e60ef2e70ecc"
 [[package]]
 name = "op-alloy-network"
 version = "2.0.0"
-source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#a5c78555860eb1e474231569b3447863ac5832ef"
+source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#3ad4347ab6cd5ed66e5bb03e31eee88b7f321a6b"
 dependencies = [
  "alloy-consensus",
  "alloy-network",
@@ -6316,7 +6316,7 @@ dependencies = [
 [[package]]
 name = "op-alloy-rpc-jsonrpsee"
 version = "2.0.0"
-source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#a5c78555860eb1e474231569b3447863ac5832ef"
+source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#3ad4347ab6cd5ed66e5bb03e31eee88b7f321a6b"
 dependencies = [
  "alloy-primitives",
  "jsonrpsee",
@@ -6325,7 +6325,7 @@ dependencies = [
 [[package]]
 name = "op-alloy-rpc-types"
 version = "2.0.0"
-source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#a5c78555860eb1e474231569b3447863ac5832ef"
+source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#3ad4347ab6cd5ed66e5bb03e31eee88b7f321a6b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -6346,7 +6346,7 @@ dependencies = [
 [[package]]
 name = "op-alloy-rpc-types-engine"
 version = "2.0.0"
-source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#a5c78555860eb1e474231569b3447863ac5832ef"
+source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#3ad4347ab6cd5ed66e5bb03e31eee88b7f321a6b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -6365,7 +6365,7 @@ dependencies = [
 [[package]]
 name = "op-evm2"
 version = "0.1.0"
-source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#a5c78555860eb1e474231569b3447863ac5832ef"
+source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#3ad4347ab6cd5ed66e5bb03e31eee88b7f321a6b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -6403,7 +6403,7 @@ dependencies = [
 [[package]]
 name = "op-revm"
 version = "20.0.0"
-source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#a5c78555860eb1e474231569b3447863ac5832ef"
+source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#3ad4347ab6cd5ed66e5bb03e31eee88b7f321a6b"
 dependencies = [
  "alloy-sol-types",
  "auto_impl",
