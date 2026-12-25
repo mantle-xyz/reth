@@ -5407,6 +5407,7 @@ dependencies = [
  "alloy-eips",
  "alloy-op-hardforks",
  "alloy-primitives",
+ "alloy-rpc-types-engine",
  "clap",
  "eyre",
  "futures-util",
