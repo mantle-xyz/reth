@@ -95,6 +95,8 @@ async fn derived_attributes_are_built_at_fcu() -> eyre::Result<()> {
 async fn derived_attributes_are_built_at_fcu_with_preconf() -> eyre::Result<()> {
     let dir = tempfile::tempdir()?;
     let config = PreconfConfig {
+        enabled: true,
+        all_preconfs: true,
         journal_path: Some(dir.path().join("preconf.jsonl")),
         ..Default::default()
     };
