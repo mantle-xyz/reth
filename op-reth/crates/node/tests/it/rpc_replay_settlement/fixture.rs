@@ -1,12 +1,13 @@
 //! A sequenced Lagoon block with SDM refunds and the RPC accessors the family tests share.
 
 use crate::lagoon::{
-    self, TRANSFER_GAS, http_client, launch_node, prestate_tracer, sdm_rollup_args,
+    self, RpcClient, TRANSFER_GAS, http_client, launch_node, prestate_tracer, sdm_rollup_args,
     signed_transaction,
 };
 use alloy_consensus::{BlockHeader, TxReceipt};
+use alloy_eips::BlockId;
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256};
-use alloy_rpc_types_eth::TransactionRequest;
+use alloy_rpc_types_eth::{AccountInfo, Index};
 use alloy_rpc_types_trace::{
     common::TraceResult,
     geth::{
@@ -14,14 +15,12 @@ use alloy_rpc_types_trace::{
         GethDebugTracingOptions, GethTrace, PreStateConfig, PreStateFrame,
     },
 };
-use jsonrpsee::{http_client::HttpClient, ws_client::WsClient};
 use reth_chainspec::EthChainSpec;
 use reth_e2e_test_utils::{NodeHelperType, wallet::Wallet};
 use reth_optimism_node::OpNode;
 use reth_optimism_payload_builder::OpBuiltPayload;
 use reth_optimism_primitives::OpTransactionSigned;
 use reth_provider::{ReceiptProvider, StateProviderFactory};
-use reth_rpc_api::clients::DebugApiClient;
 
 /// Index of the post-exec transaction in a [`SettledBlock`]; the regular transactions precede it.
 pub(super) const POST_EXEC_INDEX: usize = 4;
@@ -45,7 +44,7 @@ pub(super) const REVERT_OUTPUT: U256 = U256::from_limbs([42, 0, 0, 0]);
 /// transfer (not refunded, since it already sits on the EIP-7623 floor), a second deployment
 /// (refunded) and a deployment whose init code reverts with [`REVERT_OUTPUT`].
 pub(super) struct SettledBlock {
-    client: HttpClient,
+    client: RpcClient,
     pub(super) node: NodeHelperType<OpNode>,
     pub(super) payload: OpBuiltPayload,
     pub(super) sender: Address,
@@ -123,11 +122,11 @@ impl SettledBlock {
     }
 
     /// The HTTP client, built once at [`SettledBlock::sequence`] and shared by every accessor.
-    pub(super) const fn client(&self) -> &HttpClient {
+    pub(super) const fn client(&self) -> &RpcClient {
         &self.client
     }
 
-    pub(super) async fn ws_client(&self) -> WsClient {
+    pub(super) async fn ws_client(&self) -> RpcClient {
         self.node.inner.add_ons_handle.rpc_server_handles().rpc.ws_client().await.unwrap()
     }
 
@@ -159,24 +158,22 @@ impl SettledBlock {
         index: usize,
         address: Address,
     ) -> eyre::Result<U256> {
-        let account = DebugApiClient::<TransactionRequest>::debug_account_info_at(
-            self.client(),
-            self.block_hash().into(),
-            index.into(),
-            address,
-        )
-        .await?
-        .unwrap_or_default();
+        let account: Option<AccountInfo> = self
+            .client()
+            .request(
+                "debug_accountInfoAt",
+                (BlockId::from(self.block_hash()), Index::from(index), address),
+            )
+            .await?;
+        let account = account.unwrap_or_default();
         Ok(account.balance)
     }
 
     pub(super) async fn block_traces(&self) -> eyre::Result<Vec<TraceResult<GethTrace, String>>> {
-        Ok(DebugApiClient::<TransactionRequest>::debug_trace_block_by_hash(
-            self.client(),
-            self.block_hash(),
-            None,
-        )
-        .await?)
+        Ok(self
+            .client()
+            .request("debug_traceBlockByHash", (self.block_hash(), None::<GethDebugTracingOptions>))
+            .await?)
     }
 
     pub(super) async fn trace_transaction(
@@ -184,12 +181,10 @@ impl SettledBlock {
         index: usize,
         options: Option<GethDebugTracingOptions>,
     ) -> eyre::Result<GethTrace> {
-        Ok(DebugApiClient::<TransactionRequest>::debug_trace_transaction(
-            self.client(),
-            self.transaction_hash(index),
-            options,
-        )
-        .await?)
+        Ok(self
+            .client()
+            .request("debug_traceTransaction", (self.transaction_hash(index), options))
+            .await?)
     }
 
     pub(super) async fn call_trace(&self, index: usize) -> eyre::Result<CallFrame> {
@@ -206,12 +201,10 @@ impl SettledBlock {
     pub(super) async fn block_prestate_diffs(&self) -> eyre::Result<Vec<DiffMode>> {
         let options =
             prestate_tracer(PreStateConfig { diff_mode: Some(true), ..Default::default() });
-        let traces = DebugApiClient::<TransactionRequest>::debug_trace_block_by_hash(
-            self.client(),
-            self.block_hash(),
-            Some(options),
-        )
-        .await?;
+        let traces: Vec<TraceResult<GethTrace, String>> = self
+            .client()
+            .request("debug_traceBlockByHash", (self.block_hash(), Some(options)))
+            .await?;
         Ok(traces
             .into_iter()
             .enumerate()
