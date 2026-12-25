@@ -21,6 +21,7 @@ mod cache_replay;
 mod consumer_pipeline;
 mod da_footprint_header;
 mod preconf_forwarding;
+mod processor_wiring;
 mod producer_consumer_loop;
 mod producer_e2e;
 mod reconciliation;
