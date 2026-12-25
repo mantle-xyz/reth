@@ -471,7 +471,8 @@ async fn canceled_slot_replaceable_by_different_hash() {
 /// 1. Whitelist only `(wallet, RECIPIENT_A)`. A "shadow" non-preconf- eligible tx to `RECIPIENT_B`
 ///    is injected at nonce=0 via `inject_tx` (plain `eth_sendRawTransaction`). Pool admits it to
 ///    `Pending`. An ordinary submission never reaches the preconf queue, so no fifo entry exists
-///    for nonce=0.
+///    for nonce=0. This happens before the FCU that opens slot 1: the build takes its pool iterator
+///    once, when it starts, so a tx that arrives after the build started is not in block 1 at all.
 ///
 /// 2. A preconf tx to `RECIPIENT_A` at nonce=1 is submitted via `send_preconf`. Admission's
 ///    nonce-gap check reads the queue's account view layered on the chain, which has nothing at
@@ -501,6 +502,10 @@ async fn canceled_slot_replaceable_by_different_hash() {
 /// `preconf_tx_set::tests::a_failed_commitment_releases_its_slot_at_once`
 /// covers the fifo-layer state transition; this test covers the wire
 /// contract through validator + pool + fifo + dispatch.
+///
+/// The shadow tx used to be injected after that FCU, which raced the build
+/// start: when the build won, its pool snapshot had no shadow tx and block 1
+/// came out empty (`sealed=[]`), about two runs in three on a fast machine.
 ///
 /// **Marked `#[ignore]` because the setup is time-sensitive under
 /// parallel test load**: the fifo `Failed` trigger relies on the biased
@@ -534,18 +539,6 @@ async fn failed_slot_replaceable_by_different_hash() {
     let (mut node, http, wallet, chain_id) = launch_preconf_node!(cfg).await;
 
     // ── Slot 1: engineer fifo Failed via nonce-race ───────────────────
-    let attrs = node.payload.next_attributes();
-    let fcu_state = node.current_forkchoice_state().expect("forkchoice state");
-    let payload_id = node
-        .inner
-        .add_ons_handle
-        .beacon_engine_handle
-        .fork_choice_updated(fcu_state, Some(attrs))
-        .await
-        .expect("FCU 1")
-        .payload_id
-        .expect("payload_id 1");
-
     // Shadow non-preconf-eligible tx: nonce=0 to RECIPIENT_B (whitelist miss).
     let shadow_tx: alloy_primitives::Bytes = {
         let request = TransactionRequest {
@@ -568,8 +561,20 @@ async fn failed_slot_replaceable_by_different_hash() {
         .await
         .expect("shadow tx admitted via plain sendRawTransaction");
 
-    // Let the pool digest the shadow tx before submitting the preconf one.
-    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    // The build takes its pool iterator once, when it starts: the shadow tx
+    // has to be pending before the FCU that opens slot 1, or whether block 1
+    // can include it depends on whether the injection beats the build start.
+    let attrs = node.payload.next_attributes();
+    let fcu_state = node.current_forkchoice_state().expect("forkchoice state");
+    let payload_id = node
+        .inner
+        .add_ons_handle
+        .beacon_engine_handle
+        .fork_choice_updated(fcu_state, Some(attrs))
+        .await
+        .expect("FCU 1")
+        .payload_id
+        .expect("payload_id 1");
 
     // Preconf tx: nonce=1 to RECIPIENT_A (whitelist hit). Different
     // value from the eventual replacement so signed hashes differ.
