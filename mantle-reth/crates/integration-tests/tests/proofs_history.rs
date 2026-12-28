@@ -12,12 +12,10 @@ use crate::helpers::{
     mantle_payload_attributes, mantle_test_chain_spec, with_configured_mantle_node_opts,
     with_configured_mantle_node_rpc_opts,
 };
+use alloy_json_rpc::RpcError;
 use alloy_primitives::Address;
-use jsonrpsee::{
-    core::client::{ClientT, Error as ClientError},
-    rpc_params,
-};
 use mantle_reth_cli::node::MantleNode;
+use mantle_reth_integration_tests::TransportError;
 use reth_node_api::TreeConfig;
 use reth_node_core::args::RpcServerArgs;
 use reth_optimism_node::args::{ProofsHistoryStorageArgs, ProofsStorageVersion, RollupArgs};
@@ -62,7 +60,7 @@ async fn proofs_history_wiring_serves_sidecar_rpc() {
             // 1. The debug override is installed. Without the wiring this is `Method not found` —
             //    which is exactly how the silent no-op presented in production.
             let status: Value = client
-                .request("debug_proofsSyncStatus", rpc_params![])
+                .request("debug_proofsSyncStatus", ())
                 .await
                 .expect("debug_proofsSyncStatus should exist once the overrides are installed");
 
@@ -77,7 +75,7 @@ async fn proofs_history_wiring_serves_sidecar_rpc() {
             let proof: Value = client
                 .request(
                     "eth_getProof",
-                    rpc_params![Address::ZERO, Vec::<String>::new(), format!("0x{latest:x}")],
+                    (Address::ZERO, Vec::<String>::new(), format!("0x{latest:x}")),
                 )
                 .await
                 .expect("in-window eth_getProof should be served");
@@ -89,10 +87,7 @@ async fn proofs_history_wiring_serves_sidecar_rpc() {
             if earliest > 0 {
                 let below = format!("0x{:x}", earliest - 1);
                 let out: Result<Value, _> = client
-                    .request(
-                        "eth_getProof",
-                        rpc_params![Address::ZERO, Vec::<String>::new(), below],
-                    )
+                    .request("eth_getProof", (Address::ZERO, Vec::<String>::new(), below))
                     .await;
                 assert!(
                     out.is_err(),
@@ -103,11 +98,11 @@ async fn proofs_history_wiring_serves_sidecar_rpc() {
             // 4. The debug overrides are not served on a transport without the debug namespace.
             let ws = node.inner.rpc_server_handle().ws_client().await.expect("ws client");
             let error = ws
-                .request::<Value, _>("debug_proofsSyncStatus", rpc_params![])
+                .request::<_, Value>("debug_proofsSyncStatus", ())
                 .await
                 .expect_err("debug is not enabled on WS");
             assert!(
-                matches!(&error, ClientError::Call(error) if error.code() == -32601),
+                matches!(&error, RpcError::ErrorResp(error) if error.code == -32601),
                 "debug_proofsSyncStatus must not be registered on WS: {error:?}"
             );
         },
@@ -150,22 +145,22 @@ async fn proofs_history_keeps_mantle_rpc_extensions() {
         async |_node, client| {
             // `eth_estimateTotalFee(tx, block)` — Mantle-only; with the hook dropped this was
             // `-32601`.
-            let fee: Result<Value, ClientError> = client
+            let fee: Result<Value, TransportError> = client
                 .request(
                     "eth_estimateTotalFee",
-                    rpc_params![serde_json::json!({
+                    (serde_json::json!({
                         "from": Address::ZERO,
                         "to": Address::ZERO,
                         "value": "0x0",
-                    })],
+                    }),),
                 )
                 .await;
             assert_registered("eth_estimateTotalFee", &fee, METHOD_NOT_FOUND);
 
             // `eth_sendRawTransactionWithPreconf(raw)` — Mantle-only. With preconf disabled and no
             // sequencer configured it rejects with a different error, but it is registered.
-            let preconf: Result<Value, ClientError> =
-                client.request("eth_sendRawTransactionWithPreconf", rpc_params!["0x"]).await;
+            let preconf: Result<Value, TransportError> =
+                client.request("eth_sendRawTransactionWithPreconf", ("0x",)).await;
             assert_registered("eth_sendRawTransactionWithPreconf", &preconf, METHOD_NOT_FOUND);
         },
     )
@@ -174,15 +169,11 @@ async fn proofs_history_keeps_mantle_rpc_extensions() {
 
 /// Asserts a JSON-RPC call reached a registered method: it either succeeded or failed with
 /// something other than `-32601 Method not found`.
-fn assert_registered(
-    method: &str,
-    out: &Result<Value, jsonrpsee::core::ClientError>,
-    not_found: i32,
-) {
-    if let Err(jsonrpsee::core::ClientError::Call(err)) = out {
+fn assert_registered(method: &str, out: &Result<Value, TransportError>, not_found: i32) {
+    if let Err(alloy_json_rpc::RpcError::ErrorResp(err)) = out {
         assert_ne!(
-            err.code(),
-            not_found,
+            err.code,
+            i64::from(not_found),
             "{method} must stay registered with --proofs-history, got -32601: {err}"
         );
     }

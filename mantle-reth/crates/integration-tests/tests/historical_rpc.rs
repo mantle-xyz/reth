@@ -2,13 +2,13 @@
 
 use crate::helpers::{mantle_payload_attributes, with_configured_mantle_node_rpc_opts};
 use alloy_genesis::Genesis;
+use alloy_json_rpc::RpcError;
 use jsonrpsee::{
-    core::client::{ClientT, Error as ClientError},
-    rpc_params,
     server::{RpcModule, Server, ServerHandle},
     types::ErrorObjectOwned,
 };
 use mantle_reth_cli::node::MantleNode;
+use mantle_reth_integration_tests::RpcClient;
 use reth_e2e_test_utils::{transaction::TransactionTestContext, wallet::Wallet};
 use reth_node_api::TreeConfig;
 use reth_node_core::args::RpcServerArgs;
@@ -32,7 +32,7 @@ async fn start_history(requests: &Requests) -> (ServerHandle, String) {
     let mut module = RpcModule::new(requests.clone());
     let mut answer = |method, result: Value| {
         module
-            .register_method(method, move |params, requests, _| {
+            .register_method(method, move |params, requests| {
                 requests.lock().unwrap().push(params.parse::<Vec<Value>>()?);
                 Ok::<_, ErrorObjectOwned>(result.clone())
             })
@@ -57,7 +57,7 @@ async fn start_history(requests: &Requests) -> (ServerHandle, String) {
         "debug_getRawReceipts",
     ] {
         module
-            .register_method(method, |params, requests, _| {
+            .register_method(method, |params, requests| {
                 requests.lock().unwrap().push(params.parse::<Vec<Value>>()?);
                 Ok::<_, ErrorObjectOwned>(RawValue::from_string(HISTORY_RESULT.to_owned()).unwrap())
             })
@@ -85,25 +85,23 @@ fn rpc_with_debug() -> RpcServerArgs {
         .with_ws_api("eth,net,web3,debug".parse().unwrap())
 }
 
-async fn check_routes(client: &impl ClientT, requests: &Requests) {
+async fn check_routes(client: &RpcClient, requests: &Requests) {
     requests.lock().unwrap().clear();
     let historical: Value =
-        client.request("eth_getBlockByNumber", rpc_params![OLD_BLOCK, true]).await.unwrap();
+        client.request("eth_getBlockByNumber", (OLD_BLOCK, true)).await.unwrap();
     assert_eq!(historical, json!({"number":OLD_BLOCK,"tokenRatio":"0xf73"}));
     assert_eq!(*requests.lock().unwrap(), vec![vec![json!(OLD_BLOCK), json!(true)]]);
 
-    let local: Value =
-        client.request("eth_getBlockByNumber", rpc_params![LOCAL_BLOCK, false]).await.unwrap();
+    let local: Value = client.request("eth_getBlockByNumber", (LOCAL_BLOCK, false)).await.unwrap();
     assert_eq!(local["number"], LOCAL_BLOCK);
-    let future: Value =
-        client.request("eth_getBlockByNumber", rpc_params![NEXT_BLOCK, false]).await.unwrap();
+    let future: Value = client.request("eth_getBlockByNumber", (NEXT_BLOCK, false)).await.unwrap();
     assert!(future.is_null());
 
     let error = client
-        .request::<Value, _>("eth_getBlockRange", rpc_params![OLD_BLOCK, LOCAL_BLOCK, false])
+        .request::<_, Value>("eth_getBlockRange", (OLD_BLOCK, LOCAL_BLOCK, false))
         .await
         .unwrap_err();
-    assert!(matches!(error, ClientError::Call(error) if error.code() == -32601));
+    assert!(matches!(error, RpcError::ErrorResp(error) if error.code == -32601));
     assert_eq!(requests.lock().unwrap().len(), 1);
 
     for (method, params, forwarded) in [
@@ -132,11 +130,7 @@ async fn check_routes(client: &impl ClientT, requests: &Requests) {
     ] {
         requests.lock().unwrap().clear();
         let values: Vec<Value> = serde_json::from_value(params).unwrap();
-        let mut rpc_params = jsonrpsee::core::params::ArrayParams::new();
-        for value in &values {
-            rpc_params.insert(value).unwrap();
-        }
-        let result = client.request::<Box<RawValue>, _>(method, rpc_params).await;
+        let result = client.request::<_, Box<RawValue>>(method, values.clone()).await;
         let recorded = requests.lock().unwrap();
         if forwarded {
             assert_eq!(result.unwrap().get(), HISTORY_RESULT, "{method}: {values:?}");
@@ -150,16 +144,16 @@ async fn check_routes(client: &impl ClientT, requests: &Requests) {
 
 /// A filter whose range starts before the cutoff lives on the history endpoint: polling and
 /// removing it go there too, until it is removed.
-async fn check_filters(client: &impl ClientT, requests: &Requests) {
+async fn check_filters(client: &RpcClient, requests: &Requests) {
     requests.lock().unwrap().clear();
     let range = json!({ "fromBlock": OLD_BLOCK, "toBlock": OLD_BLOCK });
-    let id: String = client.request("eth_newFilter", rpc_params![range.clone()]).await.unwrap();
+    let id: String = client.request("eth_newFilter", (range.clone(),)).await.unwrap();
     assert_eq!(id, HISTORY_FILTER);
     for method in ["eth_getFilterLogs", "eth_getFilterChanges"] {
-        let result: Box<RawValue> = client.request(method, rpc_params![&id]).await.unwrap();
+        let result: Box<RawValue> = client.request(method, (&id,)).await.unwrap();
         assert_eq!(result.get(), HISTORY_RESULT, "{method}");
     }
-    let removed: bool = client.request("eth_uninstallFilter", rpc_params![&id]).await.unwrap();
+    let removed: bool = client.request("eth_uninstallFilter", (&id,)).await.unwrap();
     assert!(removed);
     let id_param = vec![json!(id)];
     assert_eq!(
@@ -168,18 +162,15 @@ async fn check_filters(client: &impl ClientT, requests: &Requests) {
     );
 
     // Removed, so the id is now unknown everywhere this node looks.
-    let error =
-        client.request::<Value, _>("eth_getFilterChanges", rpc_params![&id]).await.unwrap_err();
-    assert!(matches!(error, ClientError::Call(_)), "{error:?}");
+    let error = client.request::<_, Value>("eth_getFilterChanges", (&id,)).await.unwrap_err();
+    assert!(matches!(error, RpcError::ErrorResp(_)), "{error:?}");
 
-    let local: String = client
-        .request("eth_newFilter", rpc_params![json!({ "fromBlock": LOCAL_BLOCK })])
-        .await
-        .unwrap();
+    let local: String =
+        client.request("eth_newFilter", (json!({ "fromBlock": LOCAL_BLOCK }),)).await.unwrap();
     assert_ne!(local, HISTORY_FILTER);
-    let logs: Vec<Value> = client.request("eth_getFilterLogs", rpc_params![&local]).await.unwrap();
+    let logs: Vec<Value> = client.request("eth_getFilterLogs", (&local,)).await.unwrap();
     assert!(logs.is_empty());
-    let removed: bool = client.request("eth_uninstallFilter", rpc_params![&local]).await.unwrap();
+    let removed: bool = client.request("eth_uninstallFilter", (&local,)).await.unwrap();
     assert!(removed);
     assert_eq!(requests.lock().unwrap().len(), 4);
 }
@@ -211,21 +202,19 @@ async fn historical_rpc_cutoff_http_and_ws() {
             let hash = node.rpc.inject_tx(raw.clone()).await.unwrap();
             assert!(node.inner.pool.get(&hash).is_some());
             requests.lock().unwrap().clear();
-            let pending: Value =
-                http.request("eth_getTransactionByHash", rpc_params![hash]).await.unwrap();
+            let pending: Value = http.request("eth_getTransactionByHash", (hash,)).await.unwrap();
             assert_eq!(pending["hash"], json!(hash));
             assert!(pending["blockHash"].is_null());
-            let pending_ws: Value =
-                ws.request("eth_getTransactionByHash", rpc_params![hash]).await.unwrap();
+            let pending_ws: Value = ws.request("eth_getTransactionByHash", (hash,)).await.unwrap();
             assert_eq!(pending_ws, pending);
             for (method, expected) in [
                 ("eth_getRawTransactionByHash", json!(raw)),
                 ("debug_getRawTransaction", json!(raw)),
                 ("eth_getTransactionReceipt", Value::Null),
             ] {
-                let result: Value = http.request(method, rpc_params![hash]).await.unwrap();
+                let result: Value = http.request(method, (hash,)).await.unwrap();
                 assert_eq!(result, expected);
-                let result: Value = ws.request(method, rpc_params![hash]).await.unwrap();
+                let result: Value = ws.request(method, (hash,)).await.unwrap();
                 assert_eq!(result, expected);
             }
             // History was asked once; after its miss the hash is served locally.
@@ -234,7 +223,7 @@ async fn historical_rpc_cutoff_http_and_ws() {
             let unknown = alloy_primitives::B256::ZERO;
             for _ in 0..2 {
                 let result: Value =
-                    http.request("eth_getTransactionByHash", rpc_params![unknown]).await.unwrap();
+                    http.request("eth_getTransactionByHash", (unknown,)).await.unwrap();
                 assert!(result.is_null());
             }
             assert_eq!(requests.lock().unwrap().len(), 2);
@@ -266,13 +255,11 @@ async fn historical_rpc_configured_cutoff() {
         move |node, http| async move {
             // Keeps the node, and so its RPC server, alive while the requests run.
             let _node = node;
-            let historical: Value = http
-                .request("eth_getBlockByNumber", rpc_params![LOCAL_BLOCK, false])
-                .await
-                .unwrap();
+            let historical: Value =
+                http.request("eth_getBlockByNumber", (LOCAL_BLOCK, false)).await.unwrap();
             assert_eq!(historical, json!({"number":OLD_BLOCK,"tokenRatio":"0xf73"}));
             let future: Value =
-                http.request("eth_getBlockByNumber", rpc_params![NEXT_BLOCK, false]).await.unwrap();
+                http.request("eth_getBlockByNumber", (NEXT_BLOCK, false)).await.unwrap();
             assert!(future.is_null());
             assert_eq!(*requests.lock().unwrap(), vec![vec![json!(LOCAL_BLOCK), json!(false)]]);
         },

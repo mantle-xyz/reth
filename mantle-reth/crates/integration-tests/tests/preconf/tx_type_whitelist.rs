@@ -25,18 +25,19 @@
 
 use super::helpers::{PreconfCfgBuilder, send_preconf};
 use crate::launch_preconf_node;
-use jsonrpsee::core::ClientError;
+use alloy_json_rpc::RpcError;
+use mantle_reth_integration_tests::TransportError;
 use reth_e2e_test_utils::{transaction::TransactionTestContext, wallet::Wallet};
 
 /// Assert a refusal names the transaction type rather than some earlier gate.
-fn assert_unsupported_tx_type(err: &ClientError, ty: &str) {
+fn assert_unsupported_tx_type(err: &TransportError, ty: &str) {
     match err {
-        ClientError::Call(e) => {
-            let msg = e.message().to_lowercase();
+        RpcError::ErrorResp(e) => {
+            let msg = e.message.to_lowercase();
             assert!(
                 msg.contains("unsupported transaction type"),
                 "expected a by-type refusal for {ty}, got: {}",
-                e.message()
+                e.message
             );
             // Discriminating: had the allowlist refused first, the message
             // would say so and this test would be asserting nothing about
@@ -45,7 +46,7 @@ fn assert_unsupported_tx_type(err: &ClientError, ty: &str) {
                 !msg.contains("not preconf eligible"),
                 "refused by the allowlist, not by type — the test setup no longer \
                  isolates the type gate: {}",
-                e.message()
+                e.message
             );
         }
         other => panic!("expected Call error, got {other:?}"),
@@ -107,11 +108,11 @@ async fn a_blob_tx_is_refused_by_type_not_by_the_pool() {
 
     // The point of the test: not merely that it was refused, but that the
     // refusal no longer comes through the pool's catch-all wrapper.
-    if let ClientError::Call(e) = &err {
+    if let RpcError::ErrorResp(e) = &err {
         assert!(
-            !e.message().to_lowercase().contains("pool rejected"),
+            !e.message.to_lowercase().contains("pool rejected"),
             "blob refusal must be decided by type before the pool is consulted; got: {}",
-            e.message()
+            e.message
         );
     }
 }

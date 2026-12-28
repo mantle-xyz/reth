@@ -24,6 +24,7 @@ use alloy_rlp::Encodable;
 use alloy_rpc_types_eth::{AccessList, AccessListItem, TransactionInput, TransactionRequest};
 use alloy_signer_local::PrivateKeySigner;
 use futures_util::StreamExt;
+use mantle_reth_block_size::{BLOCK_SIZE_PACKING_TARGET, BlockSizeBudget, RawSizeAdmission};
 use mantle_reth_cli::node::MantleNode;
 use mantle_reth_flashblocks_types::MantleFlashblockPayload;
 use mantle_reth_preconf::{
@@ -42,10 +43,7 @@ use reth_node_api::{
 use reth_optimism_chainspec::OpChainSpec;
 use reth_optimism_consensus::OpBeaconConsensus;
 use reth_optimism_node::{OpBuiltPayload, args::RollupArgs, payload::OpPayloadAttrs};
-use reth_optimism_payload_builder::{
-    OpPayloadBuilder,
-    block_size::{BLOCK_SIZE_PACKING_TARGET, BlockSizeBudget, RawSizeAdmission},
-};
+use reth_optimism_payload_builder::OpPayloadBuilder;
 use std::{
     collections::HashSet,
     sync::Arc,

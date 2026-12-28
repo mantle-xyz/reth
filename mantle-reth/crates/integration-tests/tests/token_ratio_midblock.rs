@@ -33,29 +33,29 @@
 //! * canonical (v98 / op-geth / reth receipt path): 96*2984 + 96*2980 = 572544
 //! * elysium execution (this binary): 96*2984 + 96*2984 = 572928  (+384)
 //!
-//! The assertion below pins the **canonical** value, so on the current elysium
-//! op-revm this test fails by exactly +384 (documenting the bug); once the upstream
-//! op-revm ordering is fixed it passes.
+//! The assertion below pins the **canonical** value.
+//!
+//! ## On op-evm2
+//!
+//! The node now executes with op-evm2, so these runs drive op-evm2's executor
+//! (`op_evm`) over the same storage layout and expect the same canonical fees.
+//! op-evm2 reloads the `L1Block` parameters once per block and the token ratio
+//! from the gas oracle before charging every non-deposit transaction, so a ratio
+//! the previous transaction wrote applies to the next one.
 //!
 //! Run with:
 //!   cargo test -p mantle-reth-integration-tests --test token_ratio_midblock -- --nocapture
 
-use alloy_primitives::{Address, Bytes, U256};
-use op_revm::{
-    DefaultOp, OpBuilder, OpSpecId, OpTransaction,
+use alloy_consensus::{TxEip1559, transaction::Recovered};
+use alloy_primitives::{Address, Bytes, TxKind, U256, keccak256};
+use evm2::{AccountInfo, bytecode::Bytecode, env::BlockEnv, evm::InMemoryDB};
+use op_evm2::{
+    OpEvmTypes, OpSpecId, OpTx, OpTypedTx, OpVersion,
     constants::{
         ECOTONE_L1_FEE_SCALARS_SLOT, GAS_ORACLE_CONTRACT, L1_BASE_FEE_SLOT, L1_BLOCK_CONTRACT,
         L1_FEE_RECIPIENT, TOKEN_RATIO_SLOT,
     },
-    transaction::deposit::DepositTransactionParts,
-};
-use revm::{
-    ExecuteCommitEvm, ExecuteEvm,
-    bytecode::Bytecode,
-    context::{BlockEnv, Context, TxEnv},
-    database::{CacheDB, EmptyDB},
-    primitives::{KECCAK_EMPTY, TxKind, keccak256},
-    state::AccountInfo,
+    op_evm, op_precompiles,
 };
 
 const RATIO_BEFORE: u64 = 2984;
@@ -64,6 +64,7 @@ const RATIO_AFTER: u64 = 2980;
 /// estimated_size_scaled(1e8) * l1_fee_scaled(960000) / 1e12 = 96.
 const BASE_L1_FEE: u64 = 96;
 const BLOCK_NUMBER: u64 = 87_212;
+const CHAIN_ID: u64 = 5000;
 
 /// Gas-oracle bytecode that SSTOREs the new ratio (2980) to slot 0:
 /// PUSH2 0x0BA4; PUSH1 0x00; SSTORE; STOP
@@ -78,92 +79,95 @@ const ORACLE_DEC_RATIO_4: [u8; 11] =
 const RATIO_DEC_STEP: u64 = 4;
 
 /// Short non-deposit envelope (first byte != 0x7E) that compresses well below the
-/// MIN_TX_SIZE floor, so `estimate_tx_compressed_size` returns exactly 1e8.
+/// MIN_TX_SIZE floor, so `estimate_tx_compressed_size` returns exactly 1e8. The L1
+/// fee is computed over these bytes, as op-revm's `enveloped_tx` was.
 fn short_envelope() -> Bytes {
     Bytes::from(vec![0x02u8; 40])
 }
 
-fn user_tx(caller: Address, to: Address, nonce: u64) -> OpTransaction<TxEnv> {
-    OpTransaction {
-        base: TxEnv {
-            caller,
-            kind: TxKind::Call(to),
-            gas_limit: 200_000,
-            gas_price: 0,
-            gas_priority_fee: Some(0),
-            value: U256::ZERO,
-            data: Bytes::new(),
-            nonce,
-            chain_id: Some(5000),
-            ..Default::default()
-        },
-        enveloped_tx: Some(short_envelope()),
-        deposit: DepositTransactionParts::default(),
+/// A zero-priced call from `caller` to `to`, L1-fee'd over [`short_envelope`].
+fn user_tx(caller: Address, to: Address, nonce: u64) -> Recovered<OpTx> {
+    let typed = OpTypedTx::Eip1559(TxEip1559 {
+        chain_id: CHAIN_ID,
+        nonce,
+        gas_limit: 200_000,
+        max_fee_per_gas: 0,
+        max_priority_fee_per_gas: 0,
+        to: TxKind::Call(to),
+        value: U256::ZERO,
+        ..Default::default()
+    });
+    Recovered::new_unchecked(OpTx::new(typed, short_envelope()), caller)
+}
+
+fn account(balance: U256, code: &[u8]) -> AccountInfo {
+    AccountInfo {
+        balance,
+        code_hash: keccak256(code),
+        code: Some(Bytecode::new_raw(Bytes::copy_from_slice(code))),
+        ..Default::default()
     }
 }
 
-/// Build a CacheDB with a funded caller, the gas oracle (given bytecode + starting
+/// Build a state with a funded caller, the gas oracle (given bytecode + starting
 /// ratio at slot 0), and an L1Block contract configured so each L1 fee unit is
 /// exactly `BASE_L1_FEE` per token_ratio unit (l1_base_fee=1, base-fee scalar=60000,
 /// blob terms=0; the short envelope floors the compressed size to 1e8).
-fn build_db(caller: Address, initial_ratio: u64, oracle_code: &[u8]) -> CacheDB<EmptyDB> {
-    let mut db = CacheDB::new(EmptyDB::default());
-
-    db.insert_account_info(
-        caller,
-        AccountInfo {
-            balance: U256::from(u128::MAX),
-            nonce: 0,
-            code_hash: KECCAK_EMPTY,
-            code: None,
-            account_id: None,
-        },
-    );
-
-    let code = Bytecode::new_raw(Bytes::copy_from_slice(oracle_code));
-    db.insert_account_info(
-        GAS_ORACLE_CONTRACT,
-        AccountInfo {
-            balance: U256::ZERO,
-            nonce: 0,
-            code_hash: keccak256(oracle_code),
-            code: Some(code),
-            account_id: None,
-        },
-    );
-    db.insert_account_storage(GAS_ORACLE_CONTRACT, TOKEN_RATIO_SLOT, U256::from(initial_ratio))
-        .unwrap();
-
-    db.insert_account_info(
-        L1_BLOCK_CONTRACT,
-        AccountInfo {
-            balance: U256::ZERO,
-            nonce: 0,
-            code_hash: KECCAK_EMPTY,
-            code: None,
-            account_id: None,
-        },
-    );
-    db.insert_account_storage(L1_BLOCK_CONTRACT, L1_BASE_FEE_SLOT, U256::from(1u64)).unwrap();
+fn build_db(caller: Address, initial_ratio: u64, oracle_code: &[u8]) -> InMemoryDB {
+    let mut db = InMemoryDB::default();
+    db.insert_account_info(&caller, account(U256::from(u128::MAX), &[]));
+    db.insert_account_info(&GAS_ORACLE_CONTRACT, account(U256::ZERO, oracle_code));
+    db.insert_account_storage(&GAS_ORACLE_CONTRACT, &TOKEN_RATIO_SLOT, &U256::from(initial_ratio));
+    db.insert_account_info(&L1_BLOCK_CONTRACT, account(U256::ZERO, &[]));
+    db.insert_account_storage(&L1_BLOCK_CONTRACT, &L1_BASE_FEE_SLOT, &U256::from(1u64));
     db.insert_account_storage(
-        L1_BLOCK_CONTRACT,
-        ECOTONE_L1_FEE_SCALARS_SLOT,
-        U256::from(60_000u64) << 96,
-    )
-    .unwrap();
-
+        &L1_BLOCK_CONTRACT,
+        &ECOTONE_L1_FEE_SCALARS_SLOT,
+        &(U256::from(60_000u64) << 96),
+    );
     db
 }
 
-fn block_env() -> BlockEnv {
-    BlockEnv {
+fn block_env() -> BlockEnv<OpEvmTypes> {
+    BlockEnv::<OpEvmTypes> {
         number: U256::from(BLOCK_NUMBER),
         beneficiary: "0x3333333333333333333333333333333333333333".parse().unwrap(),
         timestamp: U256::from(1_776_841_200u64),
-        gas_limit: 30_000_000,
-        basefee: 0,
+        gas_limit: U256::from(30_000_000u64),
+        basefee: U256::ZERO,
         ..Default::default()
     }
+}
+
+/// Executes `txs` in order in one Arsia block on op-evm2 and returns, per
+/// transaction, what the L1 fee vault was credited and what the result reports
+/// as its L1 fee.
+fn run(db: InMemoryDB, txs: Vec<Recovered<OpTx>>) -> Vec<(U256, U256)> {
+    let mut committed = db.clone();
+    let mut evm_db = db;
+    let mut evm =
+        op_evm(OpVersion::new(OpSpecId::ARSIA, CHAIN_ID), block_env(), &mut evm_db, op_precompiles);
+    let mut vault_before = U256::ZERO;
+    txs.iter()
+        .enumerate()
+        .map(|(i, tx)| {
+            let detached = evm.transact(tx).unwrap_or_else(|e| panic!("tx{i}: {e:?}")).detach();
+            assert!(detached.result.status, "tx{i} should succeed");
+            committed.commit_pending(&detached.pending_state);
+            let l1_fee = detached.result.ext.l1_fee;
+            evm.state_mut().set_pending_state(detached.pending_state);
+            evm.state_mut().commit_transaction();
+            let vault = committed
+                .cache
+                .accounts
+                .get(&L1_FEE_RECIPIENT)
+                .and_then(Option::as_ref)
+                .map_or(U256::ZERO, |info| info.balance);
+            let credited = vault - vault_before;
+            vault_before = vault;
+            (credited, l1_fee)
+        })
+        .collect()
 }
 
 #[test]
@@ -174,26 +178,12 @@ fn token_ratio_midblock_l1_fee_vault_no_overcredit() {
     // Gas oracle holds the starting ratio (2984) and bytecode that lowers it to 2980.
     let db = build_db(caller, RATIO_BEFORE, &ORACLE_SET_RATIO_2980);
 
-    let mut evm = Context::op()
-        .with_db(db)
-        .with_block(block_env())
-        .modify_cfg_chained(|cfg| {
-            cfg.spec = OpSpecId::ARSIA;
-            cfg.chain_id = 5000;
-        })
-        .build_op();
-
     // tx1: operator tx calling the gas oracle -> SSTORE ratio 2984 -> 2980.
-    let r1 = evm.transact(user_tx(caller, GAS_ORACLE_CONTRACT, 0)).expect("tx1 executes");
-    assert!(r1.result.is_success(), "tx1 (gas-oracle update) should succeed");
-    let tx1_l1 = r1.state.get(&L1_FEE_RECIPIENT).map(|a| a.info.balance).unwrap_or_default();
-    evm.commit(r1.state);
-
     // tx2: ordinary user tx -> its L1 fee must use the *updated* ratio 2980.
-    let r2 = evm.transact(user_tx(caller, eoa, 1)).expect("tx2 executes");
-    assert!(r2.result.is_success(), "tx2 (user transfer) should succeed");
-    let total_l1 = r2.state.get(&L1_FEE_RECIPIENT).map(|a| a.info.balance).unwrap_or_default();
-    let tx2_l1 = total_l1 - tx1_l1;
+    let fees = run(db, vec![user_tx(caller, GAS_ORACLE_CONTRACT, 0), user_tx(caller, eoa, 1)]);
+    let (tx1_l1, tx1_reported) = fees[0];
+    let (tx2_l1, tx2_reported) = fees[1];
+    let total_l1 = tx1_l1 + tx2_l1;
 
     let canonical = U256::from(BASE_L1_FEE * (RATIO_BEFORE + RATIO_AFTER)); // 572544
     let elysium_bug = U256::from(BASE_L1_FEE * (RATIO_BEFORE + RATIO_BEFORE)); // 572928
@@ -212,13 +202,14 @@ fn token_ratio_midblock_l1_fee_vault_no_overcredit() {
         "tx1 L1 fee must use pre-update ratio {RATIO_BEFORE}"
     );
 
-    // The regression guard: tx2 must be charged at the post-update ratio 2980. On the buggy
-    // elysium op-revm this fails by exactly +384 (tx2 charged at 2984).
+    // The regression guard: tx2 must be charged at the post-update ratio 2980.
     assert_eq!(
         total_l1, canonical,
         "L1FeeVault over-credit: tx2 was charged at the stale token_ratio. \
          expected canonical {canonical} (96*({RATIO_BEFORE}+{RATIO_AFTER})), got {total_l1}"
     );
+    // What the executor reports as each transaction's L1 fee is what the vault received.
+    assert_eq!((tx1_reported, tx2_reported), (tx1_l1, tx2_l1), "reported L1 fees");
 }
 
 /// Per-tx L1-fee correctness across a `U U | O | U U | O | U U` sequence with two
@@ -231,9 +222,8 @@ fn token_ratio_midblock_l1_fee_vault_no_overcredit() {
 /// * the next user txs are charged at the post-update ratio.
 ///
 /// This asserts the canonical (v98) per-tx fee for every tx. On the buggy elysium
-/// op-revm the first user tx *after each* oracle update is charged at the stale
-/// ratio (the deduct-caller refetch guard undoes `reset_l2_block` before the
-/// oracle's own SSTORE), so this fails at tx3 by +384.
+/// op-revm the first user tx *after each* oracle update was charged at the stale
+/// ratio, which failed at tx3 by +384.
 #[test]
 fn token_ratio_multi_oracle_per_tx_l1_fee_correct() {
     let caller: Address = "0x1111111111111111111111111111111111111111".parse().unwrap();
@@ -256,35 +246,26 @@ fn token_ratio_multi_oracle_per_tx_l1_fee_correct() {
     ];
 
     let db = build_db(caller, R0, &ORACLE_DEC_RATIO_4);
-    let mut evm = Context::op()
-        .with_db(db)
-        .with_block(block_env())
-        .modify_cfg_chained(|cfg| {
-            cfg.spec = OpSpecId::ARSIA;
-            cfg.chain_id = 5000;
+    let txs = steps
+        .iter()
+        .enumerate()
+        .map(|(i, &(is_oracle, _))| {
+            user_tx(caller, if is_oracle { GAS_ORACLE_CONTRACT } else { eoa }, i as u64)
         })
-        .build_op();
+        .collect();
+    let fees = run(db, txs);
 
-    let mut prev_vault = U256::ZERO;
-    let mut results: Vec<(usize, bool, u64, U256, U256)> = Vec::with_capacity(steps.len());
-    for (i, &(is_oracle, ratio)) in steps.iter().enumerate() {
-        let to = if is_oracle { GAS_ORACLE_CONTRACT } else { eoa };
-        let r = evm.transact(user_tx(caller, to, i as u64)).expect("tx executes");
-        assert!(r.result.is_success(), "tx{i} should succeed");
+    let results: Vec<_> = steps
+        .iter()
+        .zip(&fees)
+        .enumerate()
+        .map(|(i, (&(is_oracle, ratio), &(got, reported)))| {
+            (i, is_oracle, ratio, got, reported, U256::from(BASE_L1_FEE * ratio))
+        })
+        .collect();
 
-        let vault = r.state.get(&L1_FEE_RECIPIENT).map(|a| a.info.balance).unwrap_or_default();
-        let got = vault - prev_vault;
-        let want = U256::from(BASE_L1_FEE * ratio);
-        results.push((i, is_oracle, ratio, got, want));
-
-        prev_vault = vault;
-        evm.commit(r.state);
-    }
-
-    // Print the full per-tx table first so a single run shows the complete elysium
-    // signature (oracle txs self-correct via the refetch; only the user txs that
-    // follow each update are over-charged at the stale ratio).
-    for &(i, is_oracle, ratio, got, want) in &results {
+    // Print the full per-tx table first so a single run shows every mismatch.
+    for &(i, is_oracle, ratio, got, _, want) in &results {
         println!(
             "tx{i} {:<6} ratio_expected={ratio} l1_fee got={got} want={want}{}",
             if is_oracle { "oracle" } else { "user" },
@@ -292,7 +273,7 @@ fn token_ratio_multi_oracle_per_tx_l1_fee_correct() {
         );
     }
 
-    for &(i, is_oracle, ratio, got, want) in &results {
+    for &(i, is_oracle, ratio, got, reported, want) in &results {
         assert_eq!(
             got,
             want,
@@ -300,5 +281,6 @@ fn token_ratio_multi_oracle_per_tx_l1_fee_correct() {
              got {got}, want {want} (= {BASE_L1_FEE}*{ratio})",
             if is_oracle { "oracle" } else { "user" },
         );
+        assert_eq!(reported, got, "tx{i}: reported L1 fee");
     }
 }

@@ -23,10 +23,10 @@
 
 use super::helpers::{PreconfCfgBuilder, mantle_chain_spec_with_delegated_account, send_preconf};
 use crate::launch_preconf_node;
+use alloy_json_rpc::RpcError;
 use alloy_network::eip2718::Encodable2718;
 use alloy_primitives::{Address, B256, TxKind, U256};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
-use jsonrpsee::core::ClientError;
 use mantle_reth_rpc_ext::PreconfStatus;
 use reth_e2e_test_utils::{transaction::TransactionTestContext, wallet::Wallet};
 
@@ -231,8 +231,8 @@ async fn a_delegated_sender_may_hold_only_one_inflight_preconf() {
     // Word for word what `eth_sendRawTransaction` answers when the pool's own
     // delegation limit fires, so a client reads one sentence either way.
     match err {
-        ClientError::Call(ref e) => {
-            assert_eq!(e.message(), "in-flight transaction limit reached for delegated accounts");
+        RpcError::ErrorResp(ref e) => {
+            assert_eq!(e.message, "in-flight transaction limit reached for delegated accounts");
         }
         other => panic!("expected Call error, got {other:?}"),
     }

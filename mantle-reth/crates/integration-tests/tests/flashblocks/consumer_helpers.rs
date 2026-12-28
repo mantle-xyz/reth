@@ -58,6 +58,7 @@ pub struct FlashblockBuilder {
     block_hash: Option<B256>,
     prev_hash: Option<B256>,
     base_fee: U256,
+    gas_limit: u64,
 }
 
 impl FlashblockBuilder {
@@ -75,6 +76,7 @@ impl FlashblockBuilder {
             block_hash: None,
             prev_hash: None,
             base_fee: U256::ZERO,
+            gas_limit: 30_000_000,
         }
     }
 
@@ -139,6 +141,14 @@ impl FlashblockBuilder {
         self
     }
 
+    /// Sets the block gas limit the base slice declares (30M by default). The
+    /// consumer executes the slice under this limit and puts it in the
+    /// pending header.
+    pub const fn gas_limit(mut self, gas_limit: u64) -> Self {
+        self.gas_limit = gas_limit;
+        self
+    }
+
     /// Produces the slice.
     pub fn build(self) -> MantleFlashblockPayload {
         MantleFlashblockPayload {
@@ -150,7 +160,7 @@ impl FlashblockBuilder {
                 fee_recipient: Address::ZERO,
                 prev_randao: B256::ZERO,
                 block_number: self.block_number,
-                gas_limit: 30_000_000,
+                gas_limit: self.gas_limit,
                 timestamp: l2_ts(self.block_number),
                 extra_data: Bytes::default(),
                 base_fee_per_gas: self.base_fee,
@@ -207,17 +217,28 @@ macro_rules! launch_flashblocks_consumer {
             persist_each_block = false
         )
     }};
+    // `payload_attributes` replaces the builder of the blocks the node mines
+    // (`flashblocks_payload_attributes` by default); `rpc` replaces the node's
+    // RPC server arguments.
     (
         $max_trailing_depth:expr,
         $max_leading_depth:expr,
         $chain_spec:expr,persist_each_block =
         $persist:expr
+        $(, payload_attributes = $payload_attributes:expr)?
+        $(, rpc = $rpc:expr)?
     ) => {{
+        #[allow(unused_variables)]
+        let payload_attributes: fn(u64) -> reth_optimism_node::payload::OpPayloadAttrs =
+            crate::consumer_helpers::flashblocks_payload_attributes;
+        $(let payload_attributes: fn(u64) -> reth_optimism_node::payload::OpPayloadAttrs =
+            $payload_attributes;)?
         let (node, _http, _wallet, _chain_id) = mantle_reth_integration_tests::launch_mantle_node!(
             $chain_spec,
             mantle_reth_cli::node::MantleNode::default(),
-            crate::consumer_helpers::flashblocks_payload_attributes,
+            payload_attributes,
             persist_each_block = $persist
+            $(, rpc = $rpc)?
         )
         .await;
 
@@ -522,6 +543,28 @@ pub async fn signed_call_with_fees(
     .into()
 }
 
+/// A call from [`test_sender`] with gas limit `gas`, paying 1 gwei per gas.
+pub async fn signed_call_with_gas(nonce: u64, to: Address, gas: u64) -> Bytes {
+    let request = TransactionRequest {
+        chain_id: Some(TEST_CHAIN_ID),
+        nonce: Some(nonce),
+        to: Some(TxKind::Call(to)),
+        gas: Some(gas),
+        max_fee_per_gas: Some(1_000_000_000),
+        max_priority_fee_per_gas: Some(1_000_000_000),
+        value: Some(U256::ZERO),
+        input: TransactionInput::default(),
+        ..Default::default()
+    };
+    TransactionTestContext::sign_tx(
+        Wallet::default().with_chain_id(TEST_CHAIN_ID).inner.clone(),
+        request,
+    )
+    .await
+    .encoded_2718()
+    .into()
+}
+
 /// A second key from the test mnemonic, unfunded in genesis: an EIP-7702
 /// authority that is not the transaction's sender.
 pub fn second_signer() -> PrivateKeySigner {
@@ -570,6 +613,45 @@ pub async fn signed_set_code(nonce: u64, authorizations: Vec<SignedAuthorization
 /// same code paths as a live chain.
 pub fn flashblocks_test_chain_spec() -> Arc<OpChainSpec> {
     Arc::new(from_mantle_genesis(flashblocks_test_genesis()))
+}
+
+/// Block gas limit of [`large_gas_test_chain_spec`].
+pub const LARGE_GAS_LIMIT: u64 = 300_000_000;
+
+/// Gas of the hashing call that keeps one slice executing for a while.
+///
+/// Calibrated so the call runs for well over 200 ms in the `dev` profile; kept
+/// below [`LARGE_GAS_LIMIT`] minus the 1M gas of the L1-attributes deposit.
+pub const LARGE_CALL_GAS: u64 = 250_000_000;
+
+/// Predeploy of [`large_gas_test_chain_spec`] that hashes 1 MiB of memory per
+/// round while more than 300k gas is left, then stops:
+/// `JUMPDEST PUSH3 0x100000 PUSH1 0 KECCAK256 POP GAS PUSH3 300000 LT PUSH1 0
+/// JUMPI` (the loop of mantle-xyz/devops-issue#121).
+pub const HASH_LOOP: Address = address!("1210000000000000000000000000000000000121");
+
+/// [`flashblocks_test_chain_spec`] with a [`LARGE_GAS_LIMIT`] block gas limit
+/// and [`HASH_LOOP`] in genesis, for a single slice that executes long enough
+/// to show whether the node keeps answering meanwhile.
+pub fn large_gas_test_chain_spec() -> Arc<OpChainSpec> {
+    let mut genesis = flashblocks_test_genesis();
+    genesis.gas_limit = LARGE_GAS_LIMIT;
+    genesis.alloc.insert(
+        HASH_LOOP,
+        GenesisAccount {
+            code: Some(bytes!("5b62100000600020505a620493e010600057")),
+            ..Default::default()
+        },
+    );
+    Arc::new(from_mantle_genesis(genesis))
+}
+
+/// [`flashblocks_payload_attributes`] with a [`LARGE_GAS_LIMIT`] gas limit, so
+/// the blocks the node mines keep genesis' limit.
+pub fn large_gas_payload_attributes(timestamp: u64) -> OpPayloadAttrs {
+    let mut attributes = flashblocks_payload_attributes(timestamp);
+    attributes.0.gas_limit = Some(LARGE_GAS_LIMIT);
+    attributes
 }
 
 fn flashblocks_test_genesis() -> Genesis {

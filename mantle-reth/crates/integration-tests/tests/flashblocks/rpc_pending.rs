@@ -83,7 +83,7 @@ async fn consumer_pending_nonce_reads_only_the_local_overlay() {
 /// Receipt fees use the token ratio immediately before each transaction.
 #[tokio::test(flavor = "multi_thread")]
 async fn pending_receipt_fees_follow_token_ratio_changes_across_slices() {
-    use op_revm::constants::{GAS_ORACLE_CONTRACT, TOKEN_RATIO_SLOT};
+    use op_evm2::constants::{GAS_ORACLE_CONTRACT, TOKEN_RATIO_SLOT};
     use reth_chainspec::EthChainSpec;
     let base = crate::consumer_helpers::flashblocks_test_chain_spec();
     let mut genesis = base.genesis().clone();
@@ -228,9 +228,8 @@ async fn pending_estimation_uses_the_overlay_block_number() {
 /// Pending total-fee estimates work with no consumer snapshot or pending provider block.
 #[tokio::test(flavor = "multi_thread")]
 async fn pending_total_fee_falls_back_without_a_preview() {
-    use jsonrpsee::core::client::ClientT;
     use mantle_reth_rpc_ext::{MantleEthApiExtServer, MantleRpcExt};
-    use op_revm::constants::{GAS_ORACLE_CONTRACT, TOKEN_RATIO_SLOT};
+    use op_evm2::constants::{GAS_ORACLE_CONTRACT, TOKEN_RATIO_SLOT};
     use reth_chainspec::EthChainSpec;
     let mut genesis = crate::consumer_helpers::flashblocks_test_chain_spec().genesis().clone();
     genesis.alloc.insert(
@@ -275,7 +274,7 @@ async fn pending_total_fee_falls_back_without_a_preview() {
         .rpc_server_handle()
         .http_client()
         .unwrap()
-        .request("eth_estimateTotalFee", jsonrpsee::rpc_params![request.clone(), "pending"])
+        .request("eth_estimateTotalFee", (request.clone(), "pending"))
         .await
         .expect("registered RPC without a consumer overlay");
     assert_eq!(total, latest);
@@ -302,7 +301,6 @@ async fn pending_total_fee_falls_back_without_a_preview() {
 /// A provider pending block remains usable when local pending construction is disabled.
 #[tokio::test(flavor = "multi_thread")]
 async fn pending_total_fee_uses_actual_pending_when_local_pending_is_disabled() {
-    use jsonrpsee::core::client::ClientT;
     use reth_provider::BlockReader;
     let (mut node, client, _, _) = mantle_reth_integration_tests::launch_mantle_node!(
         crate::consumer_helpers::flashblocks_test_chain_spec(),
@@ -331,14 +329,11 @@ async fn pending_total_fee_uses_actual_pending_when_local_pending_is_disabled() 
         "from": test_sender(), "to": test_sender().create(0), "gasPrice": "0x1"
     });
     let pending: U256 = client
-        .request("eth_estimateTotalFee", jsonrpsee::rpc_params![request.clone(), "pending"])
+        .request("eth_estimateTotalFee", (request.clone(), "pending"))
         .await
         .expect("estimate against the actual pending deployment and NUMBER");
     assert!(pending > U256::from(21_000), "pending contract must execute");
-    let latest: U256 = client
-        .request("eth_estimateTotalFee", jsonrpsee::rpc_params![request, "latest"])
-        .await
-        .unwrap();
+    let latest: U256 = client.request("eth_estimateTotalFee", (request, "latest")).await.unwrap();
     assert_eq!(latest, U256::from(21_000), "deployment is not canonical");
 }
 
@@ -413,7 +408,7 @@ async fn pending_total_fee_tracks_ratio_and_fee_parameters_across_slices() {
     use alloy_network::eip2718::{Decodable2718, Encodable2718};
     use mantle_reth_flashblocks::{PendingExecutionContext, PendingStateOverrides};
     use mantle_reth_rpc_ext::{MantleEthApiExtServer, MantleRpcExt};
-    use op_revm::constants::{GAS_ORACLE_CONTRACT, TOKEN_RATIO_SLOT};
+    use op_evm2::constants::{GAS_ORACLE_CONTRACT, TOKEN_RATIO_SLOT};
     use reth_chainspec::EthChainSpec;
     use reth_provider::BlockNumReader;
     use std::sync::{
@@ -894,22 +889,21 @@ async fn pending_simulation_keeps_captured_block_hashes_after_canonical_advances
     assert_eq!(output.as_ref(), user_hash.as_slice());
 }
 
-/// The Arsia guard must inspect the preview parent and actual simulated timestamps,
-/// including empty blocks inserted for number gaps. Simulated blocks step 12s from
-/// the preview, as they do from a canonical parent.
+/// Simulated blocks step 12s from the preview, as they do from a canonical
+/// parent, and the empty blocks inserted for a number gap step the same way.
+///
+/// This used to activate Arsia at block 20 and check that a simulation crossing
+/// the activation is rejected. op-evm2 does not execute pre-Arsia blocks, so a
+/// pre-Arsia preview cannot be built any more; the rejection is covered by
+/// `mantle-reth-rpc-ext`'s `detects_first_and_later_arsia_crossings` and
+/// `allows_simulation_without_an_arsia_transition`.
 #[tokio::test(flavor = "multi_thread")]
-async fn pending_simulation_checks_the_actual_arsia_boundary() {
-    use crate::consumer_helpers::{flashblocks_test_chain_spec, l2_ts};
+async fn pending_simulation_steps_twelve_seconds_from_the_preview() {
+    use crate::consumer_helpers::l2_ts;
     use mantle_reth_rpc_ext::{MantleEthApiExtServer, MantleRpcExt};
-    let activation = l2_ts(20);
-    let mut spec = flashblocks_test_chain_spec().as_ref().clone();
-    spec.inner.hardforks.insert(
-        mantle_reth_chainspec::MantleHardfork::Arsia,
-        reth_chainspec::ForkCondition::Timestamp(activation),
-    );
-    let (harness, node) = launch_flashblocks_consumer!(3, 3, std::sync::Arc::new(spec));
+    let (harness, node) = launch_flashblocks_consumer!(3, 3);
     harness.send(FlashblockBuilder::new(1, 0).transactions(vec![l1_info_deposit(1)]).build()).await;
-    assert!(harness.pending().is_some(), "pre-Arsia preview");
+    assert!(harness.pending().is_some(), "premise: a preview at block 1");
     let api = MantleRpcExt::new(
         node.inner.provider.clone(),
         node.rpc.inner.eth_api().clone().into(),
@@ -923,22 +917,23 @@ async fn pending_simulation_checks_the_actual_arsia_boundary() {
             Some(BlockNumberOrTag::Pending.into()),
         )
         .await
-        .expect("default time is preview + 12, before activation");
+        .expect("simulate on the preview");
+    assert_eq!(result[0]["number"], "0x2");
     assert_eq!(result[0]["timestamp"], format!("{:#x}", l2_ts(13)));
-    for block in [
-        serde_json::json!({ "blockOverrides": { "time": format!("{activation:#x}") }, "calls": [] }),
-        // Preview 1, fillers 2/3 at +12/+24, requested block 4 at +36 crosses activation.
-        serde_json::json!({ "blockOverrides": { "number": "0x4" }, "calls": [] }),
-    ] {
-        let error = api
-            .simulate_v1(
-                serde_json::json!({ "blockStateCalls": [block] }),
-                Some(BlockNumberOrTag::Pending.into()),
-            )
-            .await
-            .expect_err("crossing Arsia is rejected");
-        assert!(error.message().contains("Arsia activation boundary"), "{error}");
-    }
+    // Preview 1, fillers 2/3 at +12/+24, requested block 4 at +36.
+    let result = api
+        .simulate_v1(
+            serde_json::json!({ "blockStateCalls": [
+                { "blockOverrides": { "number": "0x4" }, "calls": [] }
+            ] }),
+            Some(BlockNumberOrTag::Pending.into()),
+        )
+        .await
+        .expect("simulate across a number gap");
+    let blocks = result.as_array().expect("simulated blocks");
+    let last = blocks.last().expect("at least the requested block");
+    assert_eq!(last["number"], "0x4");
+    assert_eq!(last["timestamp"], format!("{:#x}", l2_ts(37)));
 }
 
 /// Switching to a preview EVM must retain Mantle's additional operator-fee funds check.
@@ -2852,4 +2847,410 @@ async fn send_raw_transaction_sync_rejects_a_queued_preview_on_a_replaced_parent
     assert!(preview.before_wait.lock().unwrap().is_none(), "the post-send lookup was reached");
     let error = result.expect_err("a queued receipt built on the replaced parent cannot confirm");
     assert!(error.message().contains("wasn't confirmed"), "unexpected error: {error}");
+}
+
+/// A consumer whose node allows a single blocking-IO permit.
+///
+/// The pending estimate takes a permit around each state read and releases it
+/// before the next one; holding one for the whole estimate while the estimator
+/// asks for another would deadlock with a single permit.
+macro_rules! launch_with_one_blocking_io_permit {
+    () => {
+        launch_flashblocks_consumer!(
+            3,
+            3,
+            crate::consumer_helpers::flashblocks_test_chain_spec(),
+            persist_each_block = false,
+            rpc = {
+                let mut rpc =
+                    reth_node_core::args::RpcServerArgs::default().with_unused_ports().with_http();
+                rpc.rpc_max_blocking_io_requests = 1;
+                rpc
+            }
+        )
+    };
+}
+
+/// `eth_estimateGas` at `pending` and `latest` returns with one blocking-IO permit.
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_estimation_completes_with_one_blocking_io_permit() {
+    let (harness, node) = launch_with_one_blocking_io_permit!();
+    let api = eth_api!(node, harness);
+    overlay_with_user_call!(harness);
+
+    let request = serde_json::json!({
+        "from": test_sender(), "to": Address::repeat_byte(0x77), "gasPrice": "0x3b9aca00"
+    });
+    for tag in [BlockNumberOrTag::Pending, BlockNumberOrTag::Latest] {
+        let gas = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            api.estimate_gas(request.clone(), Some(tag.into()), None, None),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("eth_estimateGas at {tag} must not hang on one permit"))
+        .expect("a funded transfer estimates");
+        assert_eq!(gas, U256::from(21_000), "eth_estimateGas at {tag}");
+    }
+}
+
+/// `eth_estimateTotalFee` at `latest` and `pending` returns with one
+/// blocking-IO permit, with the same result as on a node with the default
+/// number of permits fed the same slice.
+#[tokio::test(flavor = "multi_thread")]
+async fn estimate_total_fee_completes_with_one_blocking_io_permit() {
+    use mantle_reth_rpc_ext::{MantleEthApiExtServer, MantleRpcExt};
+    let request = serde_json::json!({
+        "from": test_sender(), "to": Address::repeat_byte(0x77), "gasPrice": "0x3b9aca00"
+    });
+
+    let mut results = Vec::new();
+    for one_permit in [true, false] {
+        let (harness, node) = if one_permit {
+            launch_with_one_blocking_io_permit!()
+        } else {
+            launch_flashblocks_consumer!(3, 3)
+        };
+        overlay_with_user_call!(harness);
+        let api = MantleRpcExt::new(
+            node.inner.provider.clone(),
+            node.rpc.inner.eth_api().clone().into(),
+            None,
+            None,
+        )
+        .with_pending_overrides(Some(harness.state().clone()));
+        let mut fees = Vec::new();
+        for tag in [BlockNumberOrTag::Latest, BlockNumberOrTag::Pending] {
+            let fee = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                api.estimate_total_fee(
+                    serde_json::from_value(request.clone()).unwrap(),
+                    Some(tag.into()),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("eth_estimateTotalFee at {tag} must not hang on one permit"))
+            .expect("a funded transfer has a total fee");
+            fees.push(fee);
+        }
+        results.push(fees);
+    }
+    assert_eq!(results[0], results[1], "one permit returns what the default does");
+}
+
+/// The fixture of the `pending` / `latest` comparisons below.
+mod same_request {
+    use super::*;
+    use alloy_consensus::{SignableTransaction, TxEip1559};
+    use alloy_network::eip2718::Encodable2718;
+    use alloy_primitives::{Signature, TxKind, address};
+    use op_evm2::constants::{GAS_ORACLE_CONTRACT, TOKEN_RATIO_SLOT};
+
+    /// The gas price every priced request uses: 1 gwei, above the base fee of
+    /// blocks 1 and 2.
+    pub(super) const P: u128 = 1_000_000_000;
+
+    /// Burns about 99k gas and returns: a 3000-round countdown,
+    /// `PUSH2 3000 JUMPDEST PUSH1 1 SWAP1 SUB DUP1 PUSH1 3 JUMPI STOP`.
+    pub(super) const BURNER: Address = address!("00000000000000000000000000000000000b0b00");
+
+    /// Calls [`BURNER`] with all its gas and reverts when that call fails.
+    pub(super) const CALLER: Address = address!("00000000000000000000000000000000000ca110");
+
+    /// Holds `P * 60_000`: enough to buy 60k gas, less than [`CALLER`] needs.
+    pub(super) const PARTIAL: Address = address!("5555555555555555555555555555555555555555");
+
+    /// The recipient of the plain transfers.
+    pub(super) const RECIPIENT: Address = address!("7777777777777777777777777777777777777777");
+
+    /// The token ratio in the gas oracle, so the L1 data fee is not zero.
+    const TOKEN_RATIO: u64 = 1;
+
+    fn caller_code() -> Bytes {
+        let mut code = hex::decode("60006000600060006000").unwrap();
+        code.push(0x73);
+        code.extend_from_slice(BURNER.as_slice());
+        code.extend(hex::decode("5af1602957600060 00fd5b00".replace(' ', "")).unwrap());
+        code.into()
+    }
+
+    use alloy_primitives::hex;
+
+    /// The flashblocks test chain with the contracts and balances above.
+    pub(super) fn chain_spec() -> std::sync::Arc<reth_optimism_chainspec::OpChainSpec> {
+        let mut genesis = crate::consumer_helpers::flashblocks_test_chain_spec().genesis().clone();
+        let code =
+            |code: Bytes| alloy_genesis::GenesisAccount { code: Some(code), ..Default::default() };
+        genesis.alloc.insert(BURNER, code(bytes!("610bb85b600190038060035700")));
+        genesis.alloc.insert(CALLER, code(caller_code()));
+        let funded = |balance: u128| alloy_genesis::GenesisAccount {
+            balance: U256::from(balance),
+            ..Default::default()
+        };
+        genesis.alloc.insert(PARTIAL, funded(P * 60_000));
+        // The zero address can buy 21000 gas at `P` and not much more.
+        genesis.alloc.insert(Address::ZERO, funded(P * 21_000));
+        genesis.alloc.insert(
+            GAS_ORACLE_CONTRACT,
+            alloy_genesis::GenesisAccount {
+                storage: Some(
+                    [(B256::from(TOKEN_RATIO_SLOT), B256::from(U256::from(TOKEN_RATIO)))].into(),
+                ),
+                ..Default::default()
+            },
+        );
+        std::sync::Arc::new(mantle_reth_chainspec::from_mantle_genesis(genesis))
+    }
+
+    /// The bytes `Funds::check_estimate` prices for a request with gas price
+    /// `price` and no value or input: `priced_envelope` in
+    /// `op-reth/crates/rpc/src/eth/call/mantle_estimate.rs`.
+    pub(super) fn priced_envelope(price: u128) -> Vec<u8> {
+        TxEip1559 {
+            chain_id: 0,
+            nonce: 0,
+            gas_limit: 21_000,
+            max_fee_per_gas: price,
+            max_priority_fee_per_gas: price,
+            to: TxKind::Create,
+            value: U256::ZERO,
+            access_list: Default::default(),
+            input: Bytes::new(),
+        }
+        .into_signed(Signature::new(U256::ZERO, U256::ZERO, false))
+        .encoded_2718()
+    }
+}
+
+/// Opens the comparison fixture: canonical block 1 (with its L1-attributes
+/// deposit) as `latest`, a preview of block 2 holding only its L1-attributes
+/// deposit as `pending`, so both read the same accounts. Checks the
+/// preconditions and returns `(harness, node, zero address balance, (c2)
+/// gas price, the L1 data fee + operator fee of the (c2) request)`.
+macro_rules! same_request_fixture {
+    () => {{
+        use same_request::*;
+        let spec = chain_spec();
+        let (harness, mut node) = launch_flashblocks_consumer!(3, 3, spec.clone());
+        let block_1 = crate::consumer_helpers::mine_canonical_block!(node);
+        harness.send_canonical(block_1.clone()).await;
+        harness
+            .send(
+                crate::consumer_helpers::base_slice_builder(2).parent_hash(block_1.hash()).build(),
+            )
+            .await;
+        let pending = harness.pending().expect("fixture: a preview of block 2");
+        assert_eq!(pending.latest_block_number(), 2, "fixture: the preview is block 2");
+
+        let api = eth_api!(node, harness);
+        let block = |tag: BlockNumberOrTag| {
+            let api = &api;
+            async move {
+                let tag: mantle_reth_flashblocks::BlockNumberOrTagExt =
+                    serde_json::from_value(serde_json::json!(tag)).expect("block tag");
+                api.block_by_number(tag, false).await.expect("block").expect("block exists")
+            }
+        };
+        let (latest_block, pending_block) =
+            (block(BlockNumberOrTag::Latest).await, block(BlockNumberOrTag::Pending).await);
+        assert_eq!(
+            latest_block["gasLimit"], pending_block["gasLimit"],
+            "fixture: pending and latest have the same block gas limit"
+        );
+
+        let mut latest_info = reth_optimism_evm::extract_l1_info(block_1.body())
+            .expect("fixture: block 1 carries L1 info");
+        let mut pending_info = pending.latest_block_l1_block_info().clone();
+        for info in [&mut latest_info, &mut pending_info] {
+            info.l2_block = None;
+            info.token_ratio = U256::ZERO;
+        }
+        assert_eq!(latest_info, pending_info, "fixture: the same L1 fee parameters on both sides");
+
+        let ratio_at = |tag: BlockNumberOrTag| {
+            let api = &api;
+            async move {
+                api.storage_at(
+                    op_evm2::constants::GAS_ORACLE_CONTRACT,
+                    B256::from(op_evm2::constants::TOKEN_RATIO_SLOT).into(),
+                    Some(tag.into()),
+                )
+                .await
+                .expect("token ratio")
+            }
+        };
+        let ratio = ratio_at(BlockNumberOrTag::Latest).await;
+        assert_eq!(
+            ratio,
+            ratio_at(BlockNumberOrTag::Pending).await,
+            "fixture: the same token ratio"
+        );
+
+        let balance_at = |address: Address, tag: BlockNumberOrTag| {
+            let api = &api;
+            async move { api.get_balance(address, Some(tag.into())).await.expect("balance") }
+        };
+        let zero = balance_at(Address::ZERO, BlockNumberOrTag::Latest).await;
+        assert_eq!(zero, balance_at(Address::ZERO, BlockNumberOrTag::Pending).await);
+        assert_eq!(
+            balance_at(PARTIAL, BlockNumberOrTag::Latest).await,
+            balance_at(PARTIAL, BlockNumberOrTag::Pending).await
+        );
+
+        // (c2): with `Pz2 = Z / 21000` the zero address buys 21000 gas and is
+        // left with less than 21000 wei, so the L1 data fee plus the operator
+        // fee must exceed 21000 wei for the post-estimate check to refuse.
+        let pz2 = (zero / U256::from(21_000)).to::<u128>();
+        assert!(pz2 >= P, "fixture does not meet its premise: Pz2 = {pz2} < P = {P}");
+        let mut info = pending.latest_block_l1_block_info().clone();
+        info.token_ratio = U256::from_be_bytes(ratio.0);
+        let spec_id = op_evm2::env::spec_by_timestamp_after_bedrock(
+            spec.as_ref(),
+            block_1.header().timestamp,
+        );
+        let l1_fee = info.calculate_tx_l1_cost_for_estimate(&priced_envelope(pz2), spec_id, 0);
+        let operator_fee = U256::from(21_000u64) *
+            info.operator_fee_scalar.unwrap_or_default() *
+            U256::from(100u64) +
+            info.operator_fee_constant.unwrap_or_default();
+        let extra = l1_fee + operator_fee;
+        assert!(
+            extra > U256::from(21_000),
+            "fixture does not meet its premise: (c2) L1 data fee + operator fee = {extra} wei, \
+             not above 21000"
+        );
+        (harness, node, zero, pz2, extra)
+    }};
+}
+
+/// The requests compared on `pending` and `latest`, with the case they stand for.
+fn same_request_cases(zero: U256, pz2: u128) -> Vec<(&'static str, serde_json::Value)> {
+    use same_request::*;
+    // (c1): the zero address cannot buy 21000 gas.
+    let pz = std::cmp::max(U256::from(P), zero / U256::from(20_000) + U256::from(1));
+    vec![
+        (
+            "(a) partial balance, contract reverts when short of gas",
+            serde_json::json!({ "from": PARTIAL, "to": CALLER, "gasPrice": format!("{P:#x}") }),
+        ),
+        (
+            "(b) request gas runs out",
+            serde_json::json!({ "from": test_sender(), "to": BURNER, "gas": "0xc350" }),
+        ),
+        (
+            "(c1) no from, zero address cannot buy 21000 gas",
+            serde_json::json!({ "to": RECIPIENT, "gasPrice": format!("{pz:#x}") }),
+        ),
+        (
+            "(c2) no from, zero address cannot pay the L1 data and operator fees",
+            serde_json::json!({ "to": RECIPIENT, "gasPrice": format!("{pz2:#x}") }),
+        ),
+        (
+            "(d) funded transfer",
+            serde_json::json!({ "from": test_sender(), "to": RECIPIENT, "gasPrice": format!("{P:#x}") }),
+        ),
+    ]
+}
+
+/// An RPC outcome reduced to what a client sees.
+fn outcome<T: std::fmt::Debug>(
+    result: Result<T, jsonrpsee::types::ErrorObjectOwned>,
+) -> Result<String, (i32, String)> {
+    result.map(|value| format!("{value:?}")).map_err(|e| (e.code(), e.message().to_owned()))
+}
+
+/// `eth_estimateGas` returns the same on `pending` as on `latest` when both read
+/// the same accounts and block parameters: the same value, or the same error
+/// code and text.
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_and_latest_estimate_gas_agree_on_the_same_request() {
+    let (harness, node, zero, pz2, extra) = same_request_fixture!();
+    let api = eth_api!(node, harness);
+    let need = U256::from(21_000u64) * U256::from(pz2) + extra;
+
+    let expected: Vec<Result<String, (i32, String)>> = vec![
+        Err((-32000, "gas required exceeds allowance (60000)".to_owned())),
+        Err((-32000, "gas required exceeds allowance (50000)".to_owned())),
+        Err((
+            -32000,
+            format!(
+                "gas required exceeds allowance ({})",
+                zero / std::cmp::max(
+                    U256::from(same_request::P),
+                    zero / U256::from(20_000) + U256::from(1)
+                )
+            ),
+        )),
+        Err((
+            -32602,
+            format!(
+                "insufficient funds for gas + L1 data fee + operator fee + value: have {zero}, \
+                 need {need}"
+            ),
+        )),
+        Ok(format!("{:?}", U256::from(21_000))),
+    ];
+    for ((case, request), expected) in same_request_cases(zero, pz2).into_iter().zip(expected) {
+        let pending = outcome(
+            api.estimate_gas(request.clone(), Some(BlockNumberOrTag::Pending.into()), None, None)
+                .await,
+        );
+        let latest = outcome(
+            api.estimate_gas(request.clone(), Some(BlockNumberOrTag::Latest.into()), None, None)
+                .await,
+        );
+        assert_eq!(pending, latest, "{case}: pending and latest must agree");
+        assert_eq!(latest, expected, "{case}");
+    }
+}
+
+/// `eth_estimateTotalFee` returns the same on `pending` as on `latest` when both
+/// read the same accounts and block parameters.
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_and_latest_estimate_total_fee_agree_on_the_same_request() {
+    use mantle_reth_rpc_ext::{MantleEthApiExtServer, MantleRpcExt};
+    let (harness, node, zero, pz2, extra) = same_request_fixture!();
+    let api = MantleRpcExt::new(
+        node.inner.provider.clone(),
+        node.rpc.inner.eth_api().clone().into(),
+        None,
+        None,
+    )
+    .with_pending_overrides(Some(harness.state().clone()));
+    let need = U256::from(21_000u64) * U256::from(pz2) + extra;
+    let wrap =
+        |message: String| Err::<String, _>((-32000, format!("failed to estimate gas: {message}")));
+
+    let pz = std::cmp::max(U256::from(same_request::P), zero / U256::from(20_000) + U256::from(1));
+    let expected: Vec<Option<Result<String, (i32, String)>>> = vec![
+        Some(wrap("gas required exceeds allowance (60000)".to_owned())),
+        Some(wrap("gas required exceeds allowance (50000)".to_owned())),
+        Some(wrap(format!("gas required exceeds allowance ({})", zero / pz))),
+        Some(wrap(format!(
+            "insufficient funds for gas + L1 data fee + operator fee + value: have {zero}, \
+             need {need}"
+        ))),
+        // A success; the totals are compared between the two sides only.
+        None,
+    ];
+    for ((case, request), expected) in same_request_cases(zero, pz2).into_iter().zip(expected) {
+        let at = |tag: BlockNumberOrTag| {
+            let (api, request) = (&api, request.clone());
+            async move {
+                outcome(
+                    api.estimate_total_fee(
+                        serde_json::from_value(request).unwrap(),
+                        Some(tag.into()),
+                    )
+                    .await,
+                )
+            }
+        };
+        let (pending, latest) =
+            (at(BlockNumberOrTag::Pending).await, at(BlockNumberOrTag::Latest).await);
+        assert_eq!(pending, latest, "{case}: pending and latest must agree");
+        match expected {
+            Some(expected) => assert_eq!(latest, expected, "{case}"),
+            None => assert!(latest.is_ok(), "{case}: {latest:?}"),
+        }
+    }
 }

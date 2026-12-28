@@ -385,8 +385,8 @@ async fn a_queued_submission_overtaken_by_the_chain_is_told_its_nonce_was_supers
         .expect("the preconf call has to answer once the build has synced the queue")
         .expect("the rpc task must not panic");
     match answer {
-        Err(jsonrpsee::core::ClientError::Call(e)) => assert_eq!(
-            e.message(),
+        Err(alloy_json_rpc::RpcError::ErrorResp(e)) => assert_eq!(
+            e.message,
             "sender nonce has advanced past 0; this transaction can no longer be applied",
         ),
         other => panic!("expected the NonceSuperseded refusal, got {other:?}"),

@@ -48,8 +48,8 @@ ported.
 | mantle-reth-preconf | passes, with its tests |
 | mantle-reth-flashblocks | passes, with its tests |
 | mantle-reth-rpc-ext | passes, with its tests |
-| mantle-reth-cli | passes, with its tests (formally accepted with the integration tests) |
-| mantle-reth-integration-tests | removed from the workspace: it needs jsonrpsee HTTP/WS clients, which reth v2.12's in-tree jsonrpsee no longer ships. Planned: this crate alone takes crates.io jsonrpsee `=0.26.2`, which `[patch]` does not replace, once the four crates above it compile |
+| mantle-reth-cli | passes, with its tests; the `op-reth` binary builds and `op-reth node --help` lists the Mantle flags |
+| mantle-reth-integration-tests | passes, back in the workspace; the clients are alloy's `RpcClient` (what reth v2.12's RPC server handles return), so no jsonrpsee client is needed |
 
 ## What changed to build op-reth on reth v2.12.1
 

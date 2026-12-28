@@ -23,10 +23,10 @@
 
 use super::helpers::{PreconfCfgBuilder, send_preconf};
 use crate::launch_preconf_node_with_fifo;
+use alloy_json_rpc::RpcError;
 use alloy_network::eip2718::Encodable2718;
 use alloy_primitives::{Address, B256, TxKind, U256, keccak256};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
-use jsonrpsee::core::{ClientError, client::ClientT};
 use reth_e2e_test_utils::{transaction::TransactionTestContext, wallet::Wallet};
 
 const RECIPIENT: &str = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
@@ -131,8 +131,8 @@ async fn a_chain_over_the_balance_lands_as_far_as_the_balance_reaches() {
         .expect("rpc join")
         .expect_err("tx1 cannot be paid for out of what tx0 left behind");
     match err {
-        ClientError::Call(ref e) => {
-            let msg = e.message().to_lowercase();
+        RpcError::ErrorResp(ref e) => {
+            let msg = e.message.to_lowercase();
             // `cumulative` is part of the wire wording this error has always
             // carried — kept verbatim so a client parsing it does not have to
             // care which stage refused — and it is what separates this from
@@ -141,7 +141,7 @@ async fn a_chain_over_the_balance_lands_as_far_as_the_balance_reaches() {
             assert!(
                 msg.contains("insufficient funds") && msg.contains("cumulative"),
                 "expected an insufficient-funds rejection, got: {}",
-                e.message(),
+                e.message,
             );
         }
         other => panic!("expected a Call error, got {other:?}"),

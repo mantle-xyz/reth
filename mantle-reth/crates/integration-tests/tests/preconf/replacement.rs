@@ -52,10 +52,10 @@
 
 use super::helpers::{PreconfCfgBuilder, send_preconf, wait_fifo_entry};
 use crate::{canonicalize_payload, launch_preconf_node, launch_preconf_node_with_fifo};
+use alloy_json_rpc::RpcError;
 use alloy_network::eip2718::Encodable2718;
 use alloy_primitives::{Address, TxKind, U256};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
-use jsonrpsee::core::ClientError;
 use mantle_reth_rpc_ext::PreconfStatus;
 use reth_e2e_test_utils::{transaction::TransactionTestContext, wallet::Wallet};
 
@@ -115,12 +115,12 @@ async fn active_hash_resubmit_returns_already_in_progress() {
         .expect_err("second submission of an active hash must be rejected");
 
     match err {
-        ClientError::Call(ref e) => {
-            let msg = e.message().to_lowercase();
+        RpcError::ErrorResp(ref e) => {
+            let msg = e.message.to_lowercase();
             assert!(
                 msg.contains("already in progress") || msg.contains("in progress"),
                 "unexpected error message: {}",
-                e.message(),
+                e.message,
             );
         }
         other => panic!("expected Call error, got {other:?}"),
@@ -288,9 +288,9 @@ async fn waiting_slot_blocks_different_hash_replacement() {
     // the `pool rejected:` wording is kept all the same, because this is what
     // clients already parse.
     match err {
-        ClientError::Call(ref e) => {
+        RpcError::ErrorResp(ref e) => {
             assert_eq!(
-                e.message(),
+                e.message,
                 "pool rejected: cannot replace active preconf commitment for the same \
                  (sender, nonce)",
             );
@@ -383,7 +383,7 @@ async fn canceled_slot_replaceable_by_different_hash() {
     let err_2 =
         t2.await.expect("t2 join").expect_err("tx2 must be budget-rejected → fifo Canceled");
     assert!(
-        matches!(err_2, ClientError::Call(ref e) if e.message().to_lowercase().contains("gas budget")),
+        matches!(err_2, RpcError::ErrorResp(ref e) if e.message.to_lowercase().contains("gas budget")),
         "expected BlockGasBudgetExceeded to produce fifo Canceled state; got {err_2:?}",
     );
 
@@ -471,7 +471,8 @@ async fn canceled_slot_replaceable_by_different_hash() {
 /// 1. Whitelist only `(wallet, RECIPIENT_A)`. A "shadow" non-preconf- eligible tx to `RECIPIENT_B`
 ///    is injected at nonce=0 via `inject_tx` (plain `eth_sendRawTransaction`). Pool admits it to
 ///    `Pending`. An ordinary submission never reaches the preconf queue, so no fifo entry exists
-///    for nonce=0.
+///    for nonce=0. This happens before the FCU that opens slot 1: the build takes its pool iterator
+///    once, when it starts, so a tx that arrives after the build started is not in block 1 at all.
 ///
 /// 2. A preconf tx to `RECIPIENT_A` at nonce=1 is submitted via `send_preconf`. Admission's
 ///    nonce-gap check reads the queue's account view layered on the chain, which has nothing at
@@ -484,7 +485,11 @@ async fn canceled_slot_replaceable_by_different_hash() {
 ///    in-flight state's sender nonce is still 0, but tx.nonce=1 — nonce mismatch → the builder
 ///    returns Err(nonce_...) → `apply_preconf_tx` wraps as `PreconfError::BuilderRejected(...)` →
 ///    `apply_one_preconf` marks the fifo entry `Failed` and sends the Err to the responder.
-///    Client's `send_preconf` awaits and receives `Err(Call { "builder rejected: ..." })`.
+///    Client's `send_preconf` awaits and receives `Err(Call { "builder rejected: ..." })`. The
+///    ~200ms holds because the test's payload timestamps are in the past: the builder's slot
+///    deadline (the attributes' timestamp) has already passed, so its pool quota schedule falls
+///    back to a single `tick_interval` and the first tick comes one sweep interval after the build
+///    starts. With a deadline in the future the first tick moves with the wall clock.
 ///
 /// 4. After the `sweep_ticker` fires and pool arm applies the shadow tx nonce=0, the block is
 ///    sealed containing just that tx. Canon slot 1 → sender's on-chain nonce = 1; the `Failed` fifo
@@ -501,6 +506,10 @@ async fn canceled_slot_replaceable_by_different_hash() {
 /// `preconf_tx_set::tests::a_failed_commitment_releases_its_slot_at_once`
 /// covers the fifo-layer state transition; this test covers the wire
 /// contract through validator + pool + fifo + dispatch.
+///
+/// The shadow tx used to be injected after that FCU, which raced the build
+/// start: when the build won, its pool snapshot had no shadow tx and block 1
+/// came out empty (`sealed=[]`), about two runs in three on a fast machine.
 ///
 /// **Marked `#[ignore]` because the setup is time-sensitive under
 /// parallel test load**: the fifo `Failed` trigger relies on the biased
@@ -534,18 +543,6 @@ async fn failed_slot_replaceable_by_different_hash() {
     let (mut node, http, wallet, chain_id) = launch_preconf_node!(cfg).await;
 
     // ── Slot 1: engineer fifo Failed via nonce-race ───────────────────
-    let attrs = node.payload.next_attributes();
-    let fcu_state = node.current_forkchoice_state().expect("forkchoice state");
-    let payload_id = node
-        .inner
-        .add_ons_handle
-        .beacon_engine_handle
-        .fork_choice_updated(fcu_state, Some(attrs))
-        .await
-        .expect("FCU 1")
-        .payload_id
-        .expect("payload_id 1");
-
     // Shadow non-preconf-eligible tx: nonce=0 to RECIPIENT_B (whitelist miss).
     let shadow_tx: alloy_primitives::Bytes = {
         let request = TransactionRequest {
@@ -568,8 +565,20 @@ async fn failed_slot_replaceable_by_different_hash() {
         .await
         .expect("shadow tx admitted via plain sendRawTransaction");
 
-    // Let the pool digest the shadow tx before submitting the preconf one.
-    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    // The build takes its pool iterator once, when it starts: the shadow tx
+    // has to be pending before the FCU that opens slot 1, or whether block 1
+    // can include it depends on whether the injection beats the build start.
+    let attrs = node.payload.next_attributes();
+    let fcu_state = node.current_forkchoice_state().expect("forkchoice state");
+    let payload_id = node
+        .inner
+        .add_ons_handle
+        .beacon_engine_handle
+        .fork_choice_updated(fcu_state, Some(attrs))
+        .await
+        .expect("FCU 1")
+        .payload_id
+        .expect("payload_id 1");
 
     // Preconf tx: nonce=1 to RECIPIENT_A (whitelist hit). Different
     // value from the eventual replacement so signed hashes differ.
@@ -597,12 +606,12 @@ async fn failed_slot_replaceable_by_different_hash() {
         .expect("preconf task join")
         .expect_err("preconf tx must fail at builder (nonce race)");
     match preconf_err {
-        ClientError::Call(ref e) => {
-            let msg = e.message().to_lowercase();
+        RpcError::ErrorResp(ref e) => {
+            let msg = e.message.to_lowercase();
             assert!(
                 msg.contains("builder rejected") || msg.contains("nonce"),
                 "expected BuilderRejected-flavour error (fifo Failed marker); got {}",
-                e.message(),
+                e.message,
             );
         }
         other => panic!("expected Call error, got {other:?}"),

@@ -49,6 +49,7 @@ harness = true
 
 [dependencies]
 # mantle-reth
+mantle-reth-block-size = { workspace = true }
 mantle-reth-chainspec = { workspace = true }
 mantle-reth-cli = { workspace = true }
 reth-optimism-trie.workspace = true
@@ -64,6 +65,9 @@ mantle-reth-ws-proxy = { workspace = true }
 # op-reth
 reth-optimism-chainspec = { workspace = true }
 reth-optimism-consensus = { workspace = true }
+# `extract_l1_info`: the pending / latest comparison checks both sides read the
+# same L1 fee parameters.
+reth-optimism-evm = { workspace = true }
 reth-optimism-node = { workspace = true, features = ["test-utils"] }
 reth-optimism-primitives = { workspace = true }
 reth-optimism-rpc = { workspace = true }
@@ -115,7 +119,12 @@ op-alloy-rpc-types-engine = { workspace = true }
 # the wrong thing.
 op-alloy-rpc-types = { workspace = true }
 
-# revm / op-revm (for replay tests)
+# op-evm2: Mantle predeploy constants, and the executor `token_ratio_midblock`
+# drives directly.
+op-evm2 = { workspace = true, features = ["std"] }
+evm2 = { workspace = true, features = ["std"] }
+
+# revm / op-revm: only `tests/replay.rs` (offline mainnet replays) still uses them.
 revm = { workspace = true, features = ["std"] }
 op-revm = { workspace = true, features = ["std"] }
 
@@ -132,7 +141,18 @@ url = { workspace = true }
 eyre = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
-jsonrpsee = { workspace = true, features = ["http-client", "server", "ws-client"] }
+# Server side only: the mock historical node, the mock sequencer and the
+# standalone pub/sub server. Clients are alloy's `RpcClient` (reth v2.12's
+# in-tree jsonrpsee has no HTTP / WebSocket client).
+jsonrpsee = { workspace = true, features = ["server"] }
+# JSON-RPC clients: `RpcServerHandle::http_client()` / `ws_client()` and
+# `AuthServerHandle::http_client()` return `alloy_rpc_client::RpcClient`.
+alloy-json-rpc = { workspace = true }
+alloy-provider = { workspace = true, features = ["pubsub", "ws"] }
+alloy-pubsub = { workspace = true }
+alloy-rpc-client = { workspace = true, features = ["reqwest", "ws", "pubsub"] }
+alloy-transport = { workspace = true }
+alloy-transport-ws = { workspace = true }
 
 [dev-dependencies]
 reth-node-metrics.workspace = true

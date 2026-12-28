@@ -44,7 +44,11 @@ async fn signed_call(chain_id: u64, wallet: &Wallet, calldata: Vec<u8>, gas: u64
 /// submitted, and return the RPC outcome and the sealed transaction hashes.
 async fn submit_and_build(
     raw: impl FnOnce(u64, Wallet) -> std::pin::Pin<Box<dyn std::future::Future<Output = Bytes>>>,
-) -> (Result<mantle_reth_rpc_ext::PreconfTxEvent, jsonrpsee::core::ClientError>, B256, Vec<B256>) {
+) -> (
+    Result<mantle_reth_rpc_ext::PreconfTxEvent, mantle_reth_integration_tests::TransportError>,
+    B256,
+    Vec<B256>,
+) {
     let recipient: Address = RECIPIENT.parse().unwrap();
     let chain_id = mantle_test_chain_spec().chain().id();
     let sender = Wallet::default().with_chain_id(chain_id).inner.address();

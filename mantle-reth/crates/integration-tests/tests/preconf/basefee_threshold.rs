@@ -16,13 +16,11 @@
 
 use super::helpers::{PreconfCfgBuilder, send_preconf, wait_fifo_entry};
 use crate::launch_preconf_node_with_fifo;
+use alloy_json_rpc::RpcError;
 use alloy_network::eip2718::Encodable2718;
 use alloy_primitives::{Address, TxKind, U256};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
-use jsonrpsee::{
-    core::{ClientError, client::ClientT},
-    http_client::HttpClient,
-};
+use mantle_reth_integration_tests::RpcClient;
 use reth_e2e_test_utils::{transaction::TransactionTestContext, wallet::Wallet};
 
 const RECIPIENT: &str = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
@@ -50,7 +48,7 @@ async fn signed_transfer_with_fee(
 /// Base fee of the chain's current head, read off the header rather than
 /// assumed — the EIP-1559 parameters live in genesis and the decay per empty
 /// block is not this file's business to re-derive.
-async fn head_base_fee(http: &HttpClient) -> u128 {
+async fn head_base_fee(http: &RpcClient) -> u128 {
     let block: serde_json::Value = http
         .request("eth_getBlockByNumber", (String::from("latest"), false))
         .await
@@ -122,12 +120,12 @@ async fn a_sub_basefee_tx_is_refused_by_the_builder() {
         .expect_err("a transaction under the base fee cannot execute and must be refused");
 
     match err {
-        ClientError::Call(ref e) => {
-            let msg = e.message().to_lowercase();
+        RpcError::ErrorResp(ref e) => {
+            let msg = e.message.to_lowercase();
             assert!(
                 msg.contains("base fee"),
                 "the refusal must name the base fee so the client knows what to raise; got: {}",
-                e.message()
+                e.message
             );
         }
         other => panic!("expected Call error, got {other:?}"),

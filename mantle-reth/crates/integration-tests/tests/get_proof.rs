@@ -12,7 +12,6 @@
 use crate::helpers::with_mantle_rpc_client;
 use alloy_primitives::{Address, B256, U256, address, b256};
 use alloy_rpc_types_eth::EIP1186AccountProofResponse;
-use jsonrpsee::core::client::ClientT;
 /// An address with no genesis allocation.
 const NONEXISTENT: Address = address!("1234567890123456789012345678901234567890");
 /// One storage key — exercises the `keys != []` storage-proof branch.

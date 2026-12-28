@@ -13,10 +13,10 @@
 
 use super::helpers::{PreconfCfgBuilder, mantle_chain_spec_for, send_preconf};
 use crate::launch_preconf_node;
+use alloy_json_rpc::RpcError;
 use alloy_network::eip2718::Encodable2718;
 use alloy_primitives::{Address, B256, TxKind, U256, keccak256};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
-use jsonrpsee::core::ClientError;
 use mantle_reth_rpc_ext::PreconfStatus;
 use reth_e2e_test_utils::{transaction::TransactionTestContext, wallet::Wallet};
 
@@ -225,13 +225,13 @@ macro_rules! run_gas_budget_case {
         );
 
         match err2 {
-            ClientError::Call(ref e) => {
-                let msg = e.message().to_lowercase();
+            RpcError::ErrorResp(ref e) => {
+                let msg = e.message.to_lowercase();
                 assert!(
                     msg.contains("block gas budget") || msg.contains("gas budget"),
                     "chainId={} unexpected error message: {}",
                     $chain_id,
-                    e.message(),
+                    e.message,
                 );
             }
             other => panic!("chainId={} expected Call error, got {other:?}", $chain_id),

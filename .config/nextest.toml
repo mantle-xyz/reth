@@ -11,3 +11,10 @@ retries = 2
 [profile.default.junit]
 # Lands at `target/nextest/default/junit.xml`.
 path = "junit.xml"
+
+# Measures response times under a 50 ms limit while one slice keeps the node
+# busy for over a second; other tests running beside it would add scheduler
+# delay to those measurements, so it runs with every test thread to itself.
+[[profile.default.overrides]]
+filter = 'package(mantle-reth-integration-tests) & binary(flashblocks) & test(/^rpc_responsiveness::/)'
+threads-required = "num-cpus"

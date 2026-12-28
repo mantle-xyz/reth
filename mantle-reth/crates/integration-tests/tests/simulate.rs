@@ -1,7 +1,6 @@
 //! `eth_simulateV1` through a booted `MantleNode`, for what it has to answer as op-geth does.
 
 use crate::helpers::with_mantle_rpc_client;
-use jsonrpsee::{core::client::ClientT, rpc_params};
 use serde_json::Value;
 
 fn quantity(value: &Value) -> u64 {
@@ -14,10 +13,8 @@ fn quantity(value: &Value) -> u64 {
 #[tokio::test]
 async fn simulated_blocks_step_twelve_seconds_like_op_geth_via_rpc() {
     with_mantle_rpc_client(|client| async move {
-        let latest: Value = client
-            .request("eth_getBlockByNumber", rpc_params!["latest", false])
-            .await
-            .expect("latest block");
+        let latest: Value =
+            client.request("eth_getBlockByNumber", ("latest", false)).await.expect("latest block");
         let (number, time) = (quantity(&latest["number"]), quantity(&latest["timestamp"]));
 
         let payload = serde_json::json!({
@@ -26,10 +23,8 @@ async fn simulated_blocks_step_twelve_seconds_like_op_geth_via_rpc() {
                 { "blockOverrides": { "number": format!("0x{:x}", number + 4) } },
             ],
         });
-        let blocks: Vec<Value> = client
-            .request("eth_simulateV1", rpc_params![payload, "latest"])
-            .await
-            .expect("simulation runs");
+        let blocks: Vec<Value> =
+            client.request("eth_simulateV1", (payload, "latest")).await.expect("simulation runs");
 
         let numbers_and_times: Vec<_> = blocks
             .iter()

@@ -58,8 +58,8 @@ use alloy_network::eip2718::Encodable2718;
 use alloy_primitives::{Address, B64, B256, Bytes, TxKind, U256, address, hex};
 use alloy_rpc_types_engine::PayloadAttributes;
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
-use jsonrpsee::{core::client::ClientT, http_client::HttpClient};
 use mantle_reth_cli::node::MantleNode;
+use mantle_reth_integration_tests::RpcClient;
 use op_alloy_consensus::TxDeposit;
 use op_alloy_rpc_types_engine::OpPayloadAttributes;
 use reth_chainspec::EthChainSpec;
@@ -183,7 +183,7 @@ async fn estimate_total_fee_uses_target_block_token_ratio() {
 /// stays a trivial one-liner.
 async fn run_token_ratio_assertions(
     mut node: NodeHelperType<MantleNode>,
-    client: HttpClient,
+    client: RpcClient,
     chain_id: u64,
     wallet: Wallet,
 ) {
@@ -219,21 +219,20 @@ async fn run_token_ratio_assertions(
     // number and reads `token_ratio` from that block's post-state — the buggy revision reads the
     // parent's (stale) ratio, the fixed one reads the head's, exactly as with an explicit number.
     async fn request_retry(
-        client: &jsonrpsee::http_client::HttpClient,
+        client: &mantle_reth_integration_tests::RpcClient,
         method: &str,
         params: Vec<serde_json::Value>,
         what: &str,
     ) -> U256 {
-        use jsonrpsee::core::client::Error;
         let mut last_transport_err = None;
         for _ in 0..40 {
-            match client.request::<U256, _>(method, params.clone()).await {
+            match client.request::<_, U256>(method.to_owned(), params.clone()).await {
                 Ok(v) => return v,
                 // A JSON-RPC error *response* from the server is deterministic — e.g. the
                 // `estimate_total_fee` state-read error this suite is built around. Surface it
                 // immediately with full detail instead of spinning for 20s and reporting a
                 // generic timeout that hides the real failure.
-                Err(Error::Call(e)) => {
+                Err(alloy_json_rpc::RpcError::ErrorResp(e)) => {
                     panic!("{what}: RPC returned an error response: {e}");
                 }
                 // Transport / connection errors are transient while the node's RPC comes up and

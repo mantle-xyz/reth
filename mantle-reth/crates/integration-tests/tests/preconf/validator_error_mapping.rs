@@ -24,11 +24,12 @@
 
 use super::helpers::{PreconfCfgBuilder, send_preconf};
 use crate::launch_preconf_node;
+use alloy_json_rpc::RpcError;
 use alloy_network::eip2718::Encodable2718;
 use alloy_op_hardforks::MANTLE_META_TX_PREFIX;
 use alloy_primitives::{Address, Bytes, TxKind, U256};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
-use jsonrpsee::core::ClientError;
+use mantle_reth_integration_tests::TransportError;
 use reth_e2e_test_utils::{transaction::TransactionTestContext, wallet::Wallet};
 
 const RECIPIENT: &str = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
@@ -58,15 +59,15 @@ macro_rules! node_admitting_everything {
 /// `alternatives` are accepted interchangeably: reth words some of these
 /// differently across versions, and this file is pinning *that a reason is
 /// stated*, not one exact phrasing.
-fn assert_refused_naming(err: &ClientError, alternatives: &[&str], what: &str) {
+fn assert_refused_naming(err: &TransportError, alternatives: &[&str], what: &str) {
     match err {
-        ClientError::Call(e) => {
-            let msg = e.message().to_lowercase();
+        RpcError::ErrorResp(e) => {
+            let msg = e.message.to_lowercase();
             assert!(
                 alternatives.iter().any(|needle| msg.contains(needle)),
                 "the refusal for {what} must still name its reason (one of {alternatives:?}); \
                  got: {}",
-                e.message()
+                e.message
             );
         }
         other => panic!("expected Call error for {what}, got {other:?}"),

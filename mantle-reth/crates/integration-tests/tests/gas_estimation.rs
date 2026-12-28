@@ -8,7 +8,7 @@
 
 use crate::helpers::with_mantle_rpc_client;
 use alloy_primitives::U256;
-use jsonrpsee::{core::client::ClientT, http_client::HttpClient};
+use mantle_reth_integration_tests::RpcClient;
 
 /// Pre-funded Hardhat account from `assets/genesis.json` (holds ~1M ETH).
 const FUNDED: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
@@ -28,9 +28,9 @@ fn identity_call() -> serde_json::Value {
 
 /// `eth_estimateGas` with params `[request, "latest", null, blockOverrides]`.
 async fn estimate_with_block_overrides(
-    client: &HttpClient,
+    client: &RpcClient,
     block_overrides: serde_json::Value,
-) -> Result<U256, jsonrpsee::core::client::Error> {
+) -> Result<U256, mantle_reth_integration_tests::TransportError> {
     client
         .request(
             "eth_estimateGas",
@@ -401,9 +401,9 @@ async fn estimate_gas_out_of_gas_at_the_ceiling_reads_as_op_geth_via_rpc() {
             .await;
 
         match res {
-            Err(jsonrpsee::core::client::Error::Call(error)) => {
+            Err(alloy_json_rpc::RpcError::ErrorResp(error)) => {
                 assert_eq!(
-                    (error.code(), error.message()),
+                    (error.code, &*error.message),
                     (-32000, "gas required exceeds allowance (100000)")
                 );
             }
@@ -435,11 +435,12 @@ async fn estimate_gas_ceiling_stays_within_the_rpc_gas_cap_via_rpc() {
             )
             .await;
 
-        let Err(jsonrpsee::core::client::Error::Call(error)) = res else {
+        let Err(alloy_json_rpc::RpcError::ErrorResp(error)) = res else {
             panic!("expected the probe's revert, got {res:?}");
         };
         let data: alloy_primitives::Bytes =
-            serde_json::from_str(error.data().expect("revert data").get()).expect("hex data");
+            serde_json::from_str(error.data.as_deref().expect("revert data").get())
+                .expect("hex data");
         let gas_left = U256::from_be_slice(&data);
         // What is left once the transaction's intrinsic gas is paid.
         assert!(

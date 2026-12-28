@@ -23,7 +23,7 @@ async fn q05_forwarding_preserves_business_errors_including_data() {
             SequencerClient::new(format!("http://{}", server.local_addr().unwrap())).await.unwrap();
         let mut module = RpcModule::new(expected.clone());
         module
-            .register_method("eth_sendRawTransactionWithPreconf", |params, error, _| {
+            .register_method("eth_sendRawTransactionWithPreconf", |params, error| {
                 let (raw,): (Bytes,) = params.parse()?;
                 assert_eq!(raw.as_ref(), &[0xab, 0xcd]);
                 Err::<serde_json::Value, _>(error.clone())
@@ -84,9 +84,7 @@ async fn q05_forwarding_preserves_success_and_rejects_malformed_events() {
         let client =
             SequencerClient::new(format!("http://{}", server.local_addr().unwrap())).await.unwrap();
         let mut module = RpcModule::new(raw.clone());
-        module
-            .register_method("eth_sendRawTransactionWithPreconf", |_, raw, _| raw.clone())
-            .unwrap();
+        module.register_method("eth_sendRawTransactionWithPreconf", |_, raw| raw.clone()).unwrap();
         let server = server.start(module);
         let api = MantleRpcExt::new(
             node.inner.provider.clone(),

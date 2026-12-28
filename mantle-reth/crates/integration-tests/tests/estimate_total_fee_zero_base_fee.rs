@@ -7,7 +7,6 @@ use alloy_genesis::{Genesis, GenesisAccount};
 use alloy_network::eip2718::Encodable2718;
 use alloy_primitives::{Address, B64, B256, Bytes, TxKind, U256, address, hex};
 use alloy_rpc_types_engine::PayloadAttributes;
-use jsonrpsee::core::client::ClientT;
 use op_alloy_consensus::TxDeposit;
 use op_alloy_rpc_types_engine::OpPayloadAttributes;
 use reth_node_api::TreeConfig;
@@ -102,14 +101,14 @@ async fn estimate_total_fee_preserves_access_list_when_basefee_zero() {
             let head = node.advance_block().await.expect("mine zero-basefee L1-attributes block");
             node.sync_to(head.block().hash()).await.expect("settle zero-basefee block");
             let header: serde_json::Value = client
-                .request("eth_getBlockByNumber", jsonrpsee::rpc_params!["latest", false])
+                .request("eth_getBlockByNumber", ("latest", false))
                 .await
                 .expect("read zero-basefee head");
             assert_eq!(header["baseFeePerGas"], "0x0", "the header must contain a zero base fee");
 
             // The L2 gas-price fallback stays unchanged. Remove it to check only the L1 fee.
             let tip: U256 = client
-                .request("eth_maxPriorityFeePerGas", jsonrpsee::rpc_params![])
+                .request("eth_maxPriorityFeePerGas", ())
                 .await
                 .expect("read the suggested gas tip");
             let plain = serde_json::json!({
@@ -130,11 +129,11 @@ async fn estimate_total_fee_preserves_access_list_when_basefee_zero() {
                 (with_data, 1_939_888_160_826_000),
             ] {
                 let gas: U256 = client
-                    .request("eth_estimateGas", jsonrpsee::rpc_params![request.clone(), "latest"])
+                    .request("eth_estimateGas", (request.clone(), "latest"))
                     .await
                     .expect("estimate L2 gas on the zero-basefee chain");
                 let total: U256 = client
-                    .request("eth_estimateTotalFee", jsonrpsee::rpc_params![request, "latest"])
+                    .request("eth_estimateTotalFee", (request, "latest"))
                     .await
                     .expect("estimate total fee on the zero-basefee chain");
                 let l2 = gas * tip;

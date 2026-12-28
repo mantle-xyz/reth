@@ -6,7 +6,6 @@
 //! response is structurally complete and internally consistent.
 
 use crate::helpers::{mantle_payload_attributes, mantle_test_chain_spec};
-use jsonrpsee::core::client::ClientT;
 use mantle_reth_cli::node::MantleNode;
 use reth_chainspec::EthChainSpec;
 use reth_db::test_utils::create_test_rw_db_with_path;
@@ -29,7 +28,7 @@ const TO: &str = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
 /// kept alive as a local for the duration of `body` instead of being returned.
 async fn with_rpc_client<F, Fut>(body: F)
 where
-    F: FnOnce(jsonrpsee::http_client::HttpClient) -> Fut,
+    F: FnOnce(mantle_reth_integration_tests::RpcClient) -> Fut,
     Fut: Future<Output = ()>,
 {
     reth_tracing::init_test_tracing();
@@ -91,7 +90,7 @@ fn hex_u128(v: &Value, key: &str) -> u128 {
 /// against. With London active at genesis and no `baseFeePerGas` in the genesis JSON,
 /// the genesis block (the latest, since these tests don't mine) carries the non-zero
 /// `INITIAL_BASE_FEE`, which makes the `* 2` factor observable.
-async fn latest_base_fee(client: &jsonrpsee::http_client::HttpClient) -> u128 {
+async fn latest_base_fee(client: &mantle_reth_integration_tests::RpcClient) -> u128 {
     let block: Value = client
         .request(
             "eth_getBlockByNumber",

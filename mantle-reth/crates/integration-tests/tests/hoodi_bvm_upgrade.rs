@@ -11,8 +11,8 @@ use alloy_genesis::{Genesis, GenesisAccount};
 use alloy_network::eip2718::Encodable2718;
 use alloy_op_hardforks::{MANTLE_BLOCK_TIME, MANTLE_HOODI_CHAIN_ID};
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256, address, hex, keccak256};
-use jsonrpsee::{core::client::ClientT, http_client::HttpClient, rpc_params};
 use mantle_reth_cli::node::MantleNode;
+use mantle_reth_integration_tests::RpcClient;
 use op_alloy_consensus::{TxDeposit, encode_jovian_extra_data};
 use reth_chainspec::BaseFeeParams;
 use reth_e2e_test_utils::NodeHelperType;
@@ -85,20 +85,15 @@ async fn build_and_import(
     payload
 }
 
-async fn code_hash(client: &HttpClient, addr: Address, block: u64) -> B256 {
-    let code: Bytes = client
-        .request("eth_getCode", rpc_params![addr, format!("0x{block:x}")])
-        .await
-        .expect("eth_getCode");
+async fn code_hash(client: &RpcClient, addr: Address, block: u64) -> B256 {
+    let code: Bytes =
+        client.request("eth_getCode", (addr, format!("0x{block:x}"))).await.expect("eth_getCode");
     keccak256(code)
 }
 
-async fn call_string(client: &HttpClient, to: Address, selector: [u8; 4]) -> String {
+async fn call_string(client: &RpcClient, to: Address, selector: [u8; 4]) -> String {
     let out: Bytes = client
-        .request(
-            "eth_call",
-            rpc_params![json!({"to": to, "data": Bytes::from(selector.to_vec())}), "latest"],
-        )
+        .request("eth_call", (json!({"to": to, "data": Bytes::from(selector.to_vec())}), "latest"))
         .await
         .expect("eth_call");
     // ABI string: offset (32) | length (32) | data
@@ -162,10 +157,7 @@ async fn hoodi_bvm_upgrade_writes_code_at_activation() {
                         assert_eq!(code_hash(client, BVM_MNT, 3).await, BVM_MNT_CODEHASH);
 
                         let supply: B256 = client
-                            .request(
-                                "eth_getStorageAt",
-                                rpc_params![BVM_ETH, SUPPLY_SLOT, "latest"],
-                            )
+                            .request("eth_getStorageAt", (BVM_ETH, SUPPLY_SLOT, "latest"))
                             .await
                             .expect("BVM_ETH storage");
                         assert_eq!(supply, B256::from(U256::from(SUPPLY)), "storage preserved");
@@ -179,7 +171,7 @@ async fn hoodi_bvm_upgrade_writes_code_at_activation() {
                         assert_eq!(call_string(client, BVM_MNT, hex!("95d89b41")).await, "MNT");
 
                         let head: Value = client
-                            .request("eth_getBlockByNumber", rpc_params!["latest", false])
+                            .request("eth_getBlockByNumber", ("latest", false))
                             .await
                             .expect("head");
                         assert_eq!(head["hash"], json!(post.block().hash()));

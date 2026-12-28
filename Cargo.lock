@@ -1832,6 +1832,7 @@ checksum = "1bc2832c24239b0141d5674bb9174f9d68a8b5b3f2753311927c172ca46f7e9c"
 dependencies = [
  "funty",
  "radium",
+ "serde",
  "tap",
  "wyz",
 ]
@@ -2345,7 +2346,7 @@ dependencies = [
  "digest 0.11.3",
  "hmac 0.13.0",
  "k256 0.14.0",
- "primeorder",
+ "primeorder 0.14.0",
  "serde",
  "sha2 0.11.0",
  "subtle",
@@ -3372,7 +3373,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3474,7 +3475,7 @@ dependencies = [
  "evm2-macros",
  "k256 0.14.0",
  "once_cell",
- "p256",
+ "p256 0.14.0",
  "phf",
  "ripemd",
  "ruint",
@@ -3884,8 +3885,8 @@ dependencies = [
  "libc",
  "log",
  "rustversion",
- "windows-link 0.2.1",
- "windows-result 0.4.1",
+ "windows-link 0.1.3",
+ "windows-result 0.3.4",
 ]
 
 [[package]]
@@ -4348,7 +4349,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.62.2",
+ "windows-core 0.61.2",
 ]
 
 [[package]]
@@ -5002,7 +5003,7 @@ dependencies = [
  "cpubits",
  "ecdsa 0.17.1",
  "elliptic-curve 0.14.3",
- "primeorder",
+ "primeorder 0.14.0",
  "serdect 0.4.3",
  "sha2 0.11.0",
  "signature 3.0.0",
@@ -5518,6 +5519,84 @@ dependencies = [
 ]
 
 [[package]]
+name = "mantle-reth-integration-tests"
+version = "0.1.0"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
+ "alloy-genesis",
+ "alloy-json-rpc",
+ "alloy-network",
+ "alloy-op-hardforks",
+ "alloy-primitives",
+ "alloy-provider",
+ "alloy-pubsub",
+ "alloy-rlp",
+ "alloy-rpc-client",
+ "alloy-rpc-types-engine",
+ "alloy-rpc-types-eth",
+ "alloy-signer",
+ "alloy-signer-local",
+ "alloy-transport",
+ "alloy-transport-ws",
+ "arc-swap",
+ "evm2",
+ "eyre",
+ "futures",
+ "futures-util",
+ "jsonrpsee",
+ "mantle-reth-block-size",
+ "mantle-reth-chainspec",
+ "mantle-reth-cli",
+ "mantle-reth-eth-api",
+ "mantle-reth-flashblocks",
+ "mantle-reth-flashblocks-types",
+ "mantle-reth-preconf",
+ "mantle-reth-rpc-ext",
+ "mantle-reth-ws-proxy",
+ "op-alloy-consensus",
+ "op-alloy-rpc-types",
+ "op-alloy-rpc-types-engine",
+ "op-evm2",
+ "op-revm",
+ "reth-basic-payload-builder",
+ "reth-chainspec",
+ "reth-consensus",
+ "reth-db",
+ "reth-e2e-test-utils",
+ "reth-node-api",
+ "reth-node-builder",
+ "reth-node-core",
+ "reth-node-metrics",
+ "reth-optimism-chainspec",
+ "reth-optimism-consensus",
+ "reth-optimism-evm",
+ "reth-optimism-node",
+ "reth-optimism-payload-builder",
+ "reth-optimism-primitives",
+ "reth-optimism-rpc",
+ "reth-optimism-trie",
+ "reth-payload-primitives",
+ "reth-primitives-traits",
+ "reth-provider",
+ "reth-rpc",
+ "reth-rpc-api",
+ "reth-rpc-eth-types",
+ "reth-tasks",
+ "reth-tracing",
+ "reth-transaction-pool",
+ "revm",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite 0.28.0",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
 name = "mantle-reth-preconf"
 version = "0.1.0"
 dependencies = [
@@ -5941,6 +6020,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nonmax"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "610a5acd306ec67f907abe5567859a3c693fb9886eb1f012ab8f2a47bef3db51"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "notify"
 version = "8.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5982,7 +6070,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6313,6 +6401,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "op-revm"
+version = "20.0.0"
+source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#3ad4347ab6cd5ed66e5bb03e31eee88b7f321a6b"
+dependencies = [
+ "alloy-sol-types",
+ "auto_impl",
+ "revm",
+ "serde",
+]
+
+[[package]]
 name = "op-version"
 version = "0.1.0"
 
@@ -6432,6 +6531,18 @@ checksum = "87951d615e539b79093477ecd12fd25e8870d41a7f842dfb76bbda747f971117"
 
 [[package]]
 name = "p256"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9863ad85fa8f4460f9c48cb909d38a0d689dba1f6f6988a5e3e0d31071bcd4b"
+dependencies = [
+ "ecdsa 0.16.9",
+ "elliptic-curve 0.13.8",
+ "primeorder 0.13.6",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "p256"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2c9239b2dbc807adbbe147e8cf72ea7450c3a0aabe62cb8e75ff4ec22e1f72a"
@@ -6439,7 +6550,7 @@ dependencies = [
  "ecdsa 0.17.1",
  "elliptic-curve 0.14.3",
  "primefield",
- "primeorder",
+ "primeorder 0.14.0",
  "serdect 0.4.3",
  "sha2 0.11.0",
 ]
@@ -6796,6 +6907,15 @@ dependencies = [
 
 [[package]]
 name = "primeorder"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "353e1ca18966c16d9deb1c69278edbc5f194139612772bd9537af60ac231e1e6"
+dependencies = [
+ "elliptic-curve 0.13.8",
+]
+
+[[package]]
+name = "primeorder"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c9f42978c78a00e3d68f69fc03e57a234debae69da4020a4fb588fcdcd07b06"
@@ -7073,7 +7193,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.60.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -10901,6 +11021,188 @@ dependencies = [
 ]
 
 [[package]]
+name = "revm"
+version = "43.0.3"
+source = "git+https://github.com/mantle-xyz/revm?tag=v120-mantle.1#a61f9352147e7e6878a563f5da280712585f9171"
+dependencies = [
+ "revm-bytecode",
+ "revm-context",
+ "revm-context-interface",
+ "revm-database",
+ "revm-database-interface",
+ "revm-handler",
+ "revm-inspector",
+ "revm-interpreter",
+ "revm-precompile",
+ "revm-primitives",
+ "revm-state",
+]
+
+[[package]]
+name = "revm-bytecode"
+version = "43.0.0"
+source = "git+https://github.com/mantle-xyz/revm?tag=v120-mantle.1#a61f9352147e7e6878a563f5da280712585f9171"
+dependencies = [
+ "bitvec",
+ "phf",
+ "revm-primitives",
+ "serde",
+]
+
+[[package]]
+name = "revm-context"
+version = "43.0.3"
+source = "git+https://github.com/mantle-xyz/revm?tag=v120-mantle.1#a61f9352147e7e6878a563f5da280712585f9171"
+dependencies = [
+ "bitvec",
+ "cfg-if",
+ "derive-where",
+ "revm-bytecode",
+ "revm-context-interface",
+ "revm-database-interface",
+ "revm-primitives",
+ "revm-state",
+ "serde",
+]
+
+[[package]]
+name = "revm-context-interface"
+version = "43.0.2"
+source = "git+https://github.com/mantle-xyz/revm?tag=v120-mantle.1#a61f9352147e7e6878a563f5da280712585f9171"
+dependencies = [
+ "alloy-eip2930",
+ "alloy-eip7702",
+ "auto_impl",
+ "either",
+ "revm-database-interface",
+ "revm-primitives",
+ "revm-state",
+ "serde",
+]
+
+[[package]]
+name = "revm-database"
+version = "43.0.1"
+source = "git+https://github.com/mantle-xyz/revm?tag=v120-mantle.1#a61f9352147e7e6878a563f5da280712585f9171"
+dependencies = [
+ "alloy-eips",
+ "derive_more",
+ "either",
+ "revm-bytecode",
+ "revm-database-interface",
+ "revm-primitives",
+ "revm-state",
+ "serde",
+]
+
+[[package]]
+name = "revm-database-interface"
+version = "43.0.1"
+source = "git+https://github.com/mantle-xyz/revm?tag=v120-mantle.1#a61f9352147e7e6878a563f5da280712585f9171"
+dependencies = [
+ "auto_impl",
+ "either",
+ "revm-primitives",
+ "revm-state",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "revm-handler"
+version = "43.0.3"
+source = "git+https://github.com/mantle-xyz/revm?tag=v120-mantle.1#a61f9352147e7e6878a563f5da280712585f9171"
+dependencies = [
+ "auto_impl",
+ "derive-where",
+ "revm-bytecode",
+ "revm-context",
+ "revm-context-interface",
+ "revm-database-interface",
+ "revm-interpreter",
+ "revm-precompile",
+ "revm-primitives",
+ "revm-state",
+ "serde",
+]
+
+[[package]]
+name = "revm-inspector"
+version = "43.0.3"
+source = "git+https://github.com/mantle-xyz/revm?tag=v120-mantle.1#a61f9352147e7e6878a563f5da280712585f9171"
+dependencies = [
+ "auto_impl",
+ "either",
+ "revm-context",
+ "revm-database-interface",
+ "revm-handler",
+ "revm-interpreter",
+ "revm-primitives",
+ "revm-state",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "revm-interpreter"
+version = "43.0.2"
+source = "git+https://github.com/mantle-xyz/revm?tag=v120-mantle.1#a61f9352147e7e6878a563f5da280712585f9171"
+dependencies = [
+ "revm-bytecode",
+ "revm-context-interface",
+ "revm-primitives",
+ "revm-state",
+ "serde",
+]
+
+[[package]]
+name = "revm-precompile"
+version = "43.0.3"
+source = "git+https://github.com/mantle-xyz/revm?tag=v120-mantle.1#a61f9352147e7e6878a563f5da280712585f9171"
+dependencies = [
+ "ark-bls12-381",
+ "ark-bn254",
+ "ark-ec",
+ "ark-ff 0.6.0",
+ "ark-serialize 0.6.0",
+ "arrayref",
+ "aurora-engine-modexp",
+ "c-kzg",
+ "cfg-if",
+ "k256 0.13.4",
+ "p256 0.13.2",
+ "revm-context-interface",
+ "revm-primitives",
+ "ripemd",
+ "secp256k1 0.31.1",
+ "sha2 0.11.0",
+]
+
+[[package]]
+name = "revm-primitives"
+version = "43.0.0"
+source = "git+https://github.com/mantle-xyz/revm?tag=v120-mantle.1#a61f9352147e7e6878a563f5da280712585f9171"
+dependencies = [
+ "alloy-primitives",
+ "once_cell",
+ "serde",
+]
+
+[[package]]
+name = "revm-state"
+version = "43.0.1"
+source = "git+https://github.com/mantle-xyz/revm?tag=v120-mantle.1#a61f9352147e7e6878a563f5da280712585f9171"
+dependencies = [
+ "alloy-eip7928",
+ "bitflags",
+ "nonmax",
+ "revm-bytecode",
+ "revm-primitives",
+ "serde",
+ "triomphe",
+]
+
+[[package]]
 name = "rfc6979"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11133,7 +11435,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -11190,7 +11492,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -11522,6 +11824,8 @@ version = "1.0.154"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
 dependencies = [
+ "foldhash 0.2.0",
+ "indexmap 2.14.0",
  "itoa",
  "memchr",
  "serde",
@@ -12211,7 +12515,7 @@ dependencies = [
  "getrandom 0.4.2",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -13426,7 +13730,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -14166,61 +14470,6 @@ version = "0.32.0"
 source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#3ad4347ab6cd5ed66e5bb03e31eee88b7f321a6b"
 
 [[patch.unused]]
-name = "op-revm"
-version = "20.0.0"
-source = "git+https://github.com/mantle-xyz/mantle-v2?branch=dev%2Feip-8141#3ad4347ab6cd5ed66e5bb03e31eee88b7f321a6b"
-
-[[patch.unused]]
-name = "revm"
-version = "43.0.3"
-source = "git+https://github.com/mantle-xyz/revm?tag=v120-mantle.1#a61f9352147e7e6878a563f5da280712585f9171"
-
-[[patch.unused]]
-name = "revm-bytecode"
-version = "43.0.0"
-source = "git+https://github.com/mantle-xyz/revm?tag=v120-mantle.1#a61f9352147e7e6878a563f5da280712585f9171"
-
-[[patch.unused]]
-name = "revm-context"
-version = "43.0.3"
-source = "git+https://github.com/mantle-xyz/revm?tag=v120-mantle.1#a61f9352147e7e6878a563f5da280712585f9171"
-
-[[patch.unused]]
-name = "revm-context-interface"
-version = "43.0.2"
-source = "git+https://github.com/mantle-xyz/revm?tag=v120-mantle.1#a61f9352147e7e6878a563f5da280712585f9171"
-
-[[patch.unused]]
-name = "revm-database"
-version = "43.0.1"
-source = "git+https://github.com/mantle-xyz/revm?tag=v120-mantle.1#a61f9352147e7e6878a563f5da280712585f9171"
-
-[[patch.unused]]
-name = "revm-database-interface"
-version = "43.0.1"
-source = "git+https://github.com/mantle-xyz/revm?tag=v120-mantle.1#a61f9352147e7e6878a563f5da280712585f9171"
-
-[[patch.unused]]
-name = "revm-inspector"
-version = "43.0.3"
-source = "git+https://github.com/mantle-xyz/revm?tag=v120-mantle.1#a61f9352147e7e6878a563f5da280712585f9171"
-
-[[patch.unused]]
 name = "revm-inspectors"
 version = "0.44.3"
 source = "git+https://github.com/mantle-xyz/revm-inspectors?tag=v0.44.3-mantle.1#28b837a1b7e1f1908212aceed2c95381498de98f"
-
-[[patch.unused]]
-name = "revm-interpreter"
-version = "43.0.2"
-source = "git+https://github.com/mantle-xyz/revm?tag=v120-mantle.1#a61f9352147e7e6878a563f5da280712585f9171"
-
-[[patch.unused]]
-name = "revm-primitives"
-version = "43.0.0"
-source = "git+https://github.com/mantle-xyz/revm?tag=v120-mantle.1#a61f9352147e7e6878a563f5da280712585f9171"
-
-[[patch.unused]]
-name = "revm-state"
-version = "43.0.1"
-source = "git+https://github.com/mantle-xyz/revm?tag=v120-mantle.1#a61f9352147e7e6878a563f5da280712585f9171"

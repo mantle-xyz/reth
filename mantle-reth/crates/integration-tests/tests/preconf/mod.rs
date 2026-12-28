@@ -2,7 +2,7 @@
 //!
 //! Each submodule targets a specific SLA facet (happy path, timeout,
 //! gas budgets, ...). All submodules share `helpers` — chain-spec,
-//! payload attributes, `PreconfCfgBuilder`, plus a jsonrpsee
+//! payload attributes, `PreconfCfgBuilder`, plus a JSON-RPC
 //! free function for `eth_sendRawTransactionWithPreconf` (which
 //! reth's `RpcTestContext::inject_tx` does not cover).
 //!
