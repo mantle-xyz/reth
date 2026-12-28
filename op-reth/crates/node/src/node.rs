@@ -59,7 +59,7 @@ use reth_optimism_rpc::{
         ext::OpEthExtApi,
         proofs::{EthApiExt, EthApiOverrideServer},
     },
-    historical::{HistoricalRpc, HistoricalRpcClient},
+    historical::{HistoricalRpc, HistoricalRpcClient, HistoricalRpcLimits},
     miner::{MinerApiExtServer, OpMinerExtApi},
     witness::{DebugExecutionWitnessApiServer, OpDebugPostExecApiServer, OpDebugWitnessApi},
 };
@@ -75,7 +75,9 @@ use reth_provider::{
 use reth_rpc_api::{
     DebugApiServer, EthConfigApiServer, L2EthApiExtServer, eth::helpers::config::EthConfigHandler,
 };
-use reth_rpc_builder::{TransportRpcModules, auth::AuthRpcModule};
+use reth_rpc_builder::{
+    TransportRpcModules, auth::AuthRpcModule, config::RethRpcServerConfig as _,
+};
 use reth_rpc_server_types::RethRpcModule;
 use reth_tracing::tracing::{debug, info, warn};
 use reth_transaction_pool::{
@@ -782,7 +784,18 @@ where
             (Some(historical_rpc), Some(bedrock_block)) => {
                 info!(target: "reth::cli", %bedrock_block, ?historical_rpc, "Using historical RPC endpoint pre bedrock");
                 let provider = ctx.node.provider().clone();
-                let client = HistoricalRpcClient::new(&historical_rpc)?;
+                // [MANTLE] Forwarding runs ahead of the handlers that enforce these limits for
+                // local answers.
+                let limits = HistoricalRpcLimits {
+                    max_response_bytes: ctx.config.rpc.rpc_max_response_size_bytes() as usize,
+                    max_logs_per_response: ctx
+                        .config
+                        .rpc
+                        .rpc_max_logs_per_response
+                        .0
+                        .map(|max_logs| max_logs as usize),
+                };
+                let client = HistoricalRpcClient::with_limits(&historical_rpc, limits)?;
                 Some(HistoricalRpc::new(provider, client, bedrock_block))
             }
             _ => None,

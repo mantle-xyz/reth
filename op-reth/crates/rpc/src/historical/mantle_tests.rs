@@ -3,17 +3,29 @@
 //! state routes also run over HTTP and WS in `mantle-reth-integration-tests`'s
 //! `historical_rpc.rs`; the newer ones are covered only here.
 
-use super::{HistoricalRpcClient, HistoricalRpcInner, decode_block_number};
+use super::{
+    HistoricalRpc, HistoricalRpcClient, HistoricalRpcClientInner, HistoricalRpcInner,
+    HistoricalRpcLimits, MAX_CONCURRENT_HISTORICAL_REQUESTS, decode_block_number,
+};
 use alloy_consensus::{Block, BlockBody, Header, SignableTransaction, TxLegacy};
 use alloy_primitives::{Address, B256, Bytes, Signature};
 use alloy_rlp::Encodable;
 use alloy_rpc_client::RpcClient;
 use alloy_transport::mock::Asserter;
-use jsonrpsee_core::server::MethodResponse;
-use jsonrpsee_types::{Id, Request};
+use jsonrpsee::{ResponseStream, RpcModule, server::Server};
+use jsonrpsee_core::{middleware::RpcServiceBuilder, server::MethodResponse};
+use jsonrpsee_types::{Id, Request, error::*};
 use reth_optimism_primitives::{OpPrimitives, OpTransactionSigned};
 use reth_provider::test_utils::MockEthProvider;
 use serde_json::{Value, json, value::RawValue};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{sync::Semaphore, time::timeout};
 
 /// The first block served locally.
 const CUTOFF: u64 = 87_370_343;
@@ -29,6 +41,10 @@ fn tx(nonce: u64) -> OpTransactionSigned {
 /// A node whose head is the cutoff block. It holds the block before the cutoff too, as a database
 /// with partial history does.
 fn historical(asserter: Asserter) -> Historical {
+    historical_with(HistoricalRpcClient::with_client(RpcClient::mocked(asserter)))
+}
+
+fn historical_with(client: HistoricalRpcClient) -> Historical {
     let provider = MockEthProvider::<OpPrimitives>::new();
     for number in [CUTOFF - 1, CUTOFF] {
         let block = Block {
@@ -37,7 +53,6 @@ fn historical(asserter: Asserter) -> Historical {
         };
         provider.add_block(block.header.hash_slow(), block);
     }
-    let client = HistoricalRpcClient::with_client(RpcClient::mocked(asserter));
     HistoricalRpcInner::new(provider, client, CUTOFF)
 }
 
@@ -384,4 +399,222 @@ async fn results_pass_through_verbatim() {
     let request = request("eth_feeHistory", &json!(["0x1", OLD, [50]]));
     let response = historical(asserter).maybe_forward_request(&request).await.unwrap();
     assert_eq!(raw_result(&response), written);
+}
+
+/// The code and message of an error response.
+fn error(response: &MethodResponse) -> (i32, String) {
+    let response: Value = serde_json::from_str(&response.to_json()).unwrap();
+    let error = &response["error"];
+    (error["code"].as_i64().unwrap() as i32, error["message"].as_str().unwrap().to_string())
+}
+
+/// Starts a JSON-RPC server with `module` and returns its URL. It runs until the test ends.
+async fn serve<Context: Send + Sync + 'static>(module: RpcModule<Context>) -> String {
+    let server = Server::builder().build("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    tokio::spawn(server.start(module).stopped());
+    url
+}
+
+/// A forwarded query over several blocks with more logs than `--rpc.max-logs-per-response` fails
+/// with the error of a local one. A single block, a block hash and an answer within the limit pass.
+#[tokio::test]
+async fn forwarded_logs_follow_the_log_limit() {
+    let logs = |blocks: &[&str]| -> Value {
+        blocks.iter().map(|block| json!({ "blockNumber": block })).collect()
+    };
+    let three_blocks = logs(&["0x1", "0x2", "0x3"]);
+    for (method, params, answer, limit, retry) in [
+        ("eth_getLogs", json!([{ "fromBlock": "0x1", "toBlock": "0x5" }]), &three_blocks, 2, "1-2"),
+        // The limit is crossed in the first block, so the range to retry is that block.
+        (
+            "eth_getLogs",
+            json!([{ "fromBlock": "0x3", "toBlock": "0x5" }]),
+            &logs(&["0x3", "0x3", "0x3"]),
+            2,
+            "3-3",
+        ),
+        // The range of a filter is only known to the endpoint: it is taken from the logs.
+        ("eth_getFilterLogs", json!(["0x1"]), &three_blocks, 2, "1-2"),
+        ("eth_getFilterLogs", json!(["0x1"]), &logs(&["0x3", "0x3", "0x3"]), 2, ""),
+        ("eth_getLogs", json!([{ "fromBlock": "0x1", "toBlock": "0x1" }]), &three_blocks, 2, ""),
+        ("eth_getLogs", json!([{ "blockHash": B256::ZERO }]), &three_blocks, 2, ""),
+        ("eth_getLogs", json!([{ "fromBlock": "0x1", "toBlock": "0x5" }]), &three_blocks, 3, ""),
+        // Zero is no limit on the command line.
+        ("eth_getLogs", json!([{ "fromBlock": "0x1", "toBlock": "0x5" }]), &three_blocks, 0, ""),
+    ] {
+        let asserter = Asserter::new();
+        asserter.push_success(answer);
+        let limits = HistoricalRpcLimits {
+            max_logs_per_response: Some(limit).filter(|limit| *limit > 0),
+            ..Default::default()
+        };
+        let historical = historical_with(HistoricalRpcClient {
+            inner: Arc::new(HistoricalRpcClientInner {
+                historical_endpoint: String::new(),
+                client: RpcClient::mocked(asserter),
+                limits,
+            }),
+        });
+        let response = historical.forward_to_historical(&request(method, &params)).await.unwrap();
+        if retry.is_empty() {
+            assert_eq!(raw_result(&response), answer.to_string(), "{method} {params} {limit}");
+        } else {
+            let message =
+                format!("query exceeds max results {limit}, retry with the range {retry}");
+            assert_eq!(error(&response), (INVALID_PARAMS_CODE, message), "{method} {params}");
+        }
+    }
+}
+
+/// An answer larger than `--rpc.max-response-size` is given up while it is read and reported as a
+/// local answer of that size.
+#[tokio::test]
+async fn an_answer_over_the_size_limit_is_rejected() {
+    let mut module = RpcModule::new(());
+    module.register_method("eth_getBlockByNumber", |_, _| "a".repeat(4096)).unwrap();
+    let url = serve(module).await;
+    let request = request("eth_getBlockByNumber", &json!([OLD, false]));
+    for (max_response_bytes, fits) in [(1024, false), (8192, true)] {
+        let limits = HistoricalRpcLimits { max_response_bytes, ..Default::default() };
+        let historical = historical_with(HistoricalRpcClient::with_limits(&url, limits).unwrap());
+        let response = historical.maybe_forward_request(&request).await.unwrap();
+        if fits {
+            assert_eq!(raw_result(&response), json!("a".repeat(4096)).to_string());
+        } else {
+            let too_big = (OVERSIZED_RESPONSE_CODE, OVERSIZED_RESPONSE_MSG.to_string());
+            assert_eq!(error(&response), too_big);
+        }
+    }
+}
+
+/// An endpoint that accepts the connection and never answers fails the request.
+#[tokio::test]
+async fn a_silent_endpoint_times_out() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut connections = Vec::new();
+        while let Ok((connection, _)) = listener.accept().await {
+            connections.push(connection);
+        }
+    });
+    let client = HistoricalRpcClient::with_request_timeout(
+        &url,
+        HistoricalRpcLimits::default(),
+        Duration::from_millis(200),
+    );
+    let historical = historical_with(client.unwrap());
+    let request = request("eth_getBlockByNumber", &json!([OLD, false]));
+    let response = timeout(Duration::from_secs(5), historical.maybe_forward_request(&request));
+    let response = response.await.expect("the request times out by itself").unwrap();
+    assert_eq!(response.as_error_code(), Some(INTERNAL_ERROR_CODE));
+}
+
+/// With every forwarding slot taken by log queries, a wallet polling for the receipt of the
+/// transaction it just sent is still answered. Other requests wait for a slot.
+#[tokio::test]
+async fn transaction_polls_do_not_wait_for_a_slot() {
+    struct Queries {
+        started: AtomicUsize,
+        finish: Semaphore,
+    }
+    let queries = Arc::new(Queries { started: AtomicUsize::new(0), finish: Semaphore::new(0) });
+    let mut module = RpcModule::new(queries.clone());
+    module
+        .register_async_method("eth_getLogs", |_, queries| async move {
+            queries.started.fetch_add(1, Ordering::SeqCst);
+            let _ = queries.finish.acquire().await;
+            json!([])
+        })
+        .unwrap();
+    for method in ["eth_getTransactionReceipt", "eth_getTransactionByHash", "eth_getBlockByNumber"]
+    {
+        module.register_method(method, |_, _| Value::Null).unwrap();
+    }
+    let client = HistoricalRpcClient::new(&serve(module).await).unwrap();
+    let historical = Arc::new(historical_with(client));
+
+    let forward = |method: &'static str, params: Value| {
+        let historical = historical.clone();
+        async move { historical.maybe_forward_request(&request(method, &params)).await }
+    };
+    let logs = json!([{ "fromBlock": OLD, "toBlock": OLD }]);
+    let log_queries: Vec<_> = (0..MAX_CONCURRENT_HISTORICAL_REQUESTS)
+        .map(|_| tokio::spawn(forward("eth_getLogs", logs.clone())))
+        .collect();
+    let all_started = async {
+        while queries.started.load(Ordering::SeqCst) < MAX_CONCURRENT_HISTORICAL_REQUESTS {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(Duration::from_secs(5), all_started).await.expect("every slot is taken");
+
+    let mut block = tokio::spawn(forward("eth_getBlockByNumber", json!([OLD, false])));
+    assert!(timeout(Duration::from_millis(300), &mut block).await.is_err(), "it has to wait");
+    for (method, hash) in [("eth_getTransactionReceipt", 1), ("eth_getTransactionByHash", 2)] {
+        let answer = forward(method, json!([B256::with_last_byte(hash)]));
+        let answer = timeout(Duration::from_secs(5), answer).await.expect("it does not wait");
+        assert!(answer.is_none(), "{method}: missing there, so looked up locally");
+    }
+
+    queries.finish.add_permits(MAX_CONCURRENT_HISTORICAL_REQUESTS);
+    for query in log_queries {
+        assert!(query.await.unwrap().unwrap().is_success());
+    }
+    assert!(block.await.unwrap().unwrap().is_success());
+}
+
+/// A batch with a forwarded call is bounded as a whole, like a local one, and a local answer that
+/// jsonrpsee streams is in it whole.
+#[tokio::test]
+async fn batches_with_a_forwarded_call_are_joined_as_local_ones() {
+    const MIB: usize = 1024 * 1024;
+    let mut history = RpcModule::new(());
+    history.register_method("eth_getBlockByNumber", |_, _| "a".repeat(MIB)).unwrap();
+    let limits = HistoricalRpcLimits { max_response_bytes: 4 * MIB, ..Default::default() };
+    let client = HistoricalRpcClient::with_limits(&serve(history).await, limits).unwrap();
+
+    // The local node, with a block trace of 2 MiB: over 1 MiB the server streams it.
+    let mut local = RpcModule::new(());
+    local
+        .register_streaming_method("debug_traceBlockByNumber", |_, _| async {
+            Ok(ResponseStream::new(|sink| async move {
+                for part in ["\"", &"b".repeat(MIB), &"b".repeat(MIB), "\""] {
+                    let _ = sink.send(part.to_string().into());
+                }
+                Ok::<_, jsonrpsee_types::ErrorObjectOwned>(())
+            }))
+        })
+        .unwrap();
+    let forwarding = HistoricalRpc { inner: Arc::new(historical_with(client)) };
+    let server = Server::builder()
+        .set_rpc_middleware(RpcServiceBuilder::new().layer(forwarding))
+        .build("127.0.0.1:0")
+        .await
+        .unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    tokio::spawn(server.start(local).stopped());
+
+    let call = |method: &str, params: Value| json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+    let forwarded = call("eth_getBlockByNumber", json!([OLD, false]));
+    let streamed = call("debug_traceBlockByNumber", json!([LOCAL]));
+    let send = |batch: Value| {
+        let request = reqwest::Client::new()
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(batch.to_string());
+        async move {
+            let answer = request.send().await.unwrap().text().await.unwrap();
+            serde_json::from_str::<Value>(&answer).expect("the batch answer is JSON")
+        }
+    };
+
+    let answers = send(json!([forwarded, streamed])).await;
+    assert_eq!(answers[0]["result"], json!("a".repeat(MIB)));
+    assert_eq!(answers[1]["result"], json!("b".repeat(2 * MIB)));
+
+    // Each answer fits by itself.
+    let answer = send(json!([forwarded, forwarded, forwarded, forwarded])).await;
+    assert_eq!(answer["error"]["code"], json!(TOO_BIG_BATCH_RESPONSE_CODE));
 }
