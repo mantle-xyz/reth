@@ -118,10 +118,17 @@ check:
 fmt:
   cargo +nightly fmt --all
 
-# Run clippy lints (stable, matching upstream)
+# Run clippy lints (stable, matching upstream). `reth-provider` is linted on its own:
+# its `account-ext` feature adds a field to `Account` that the pinned `reth-evm` only
+# fills in when its own `account-ext` is on, and nothing in this workspace enables that.
 clippy:
   cargo clippy \
-    --workspace \
+    --workspace --exclude reth-provider \
+    --lib --examples --tests --benches \
+    --all-features \
+    -- -D warnings
+  cargo clippy \
+    -p reth-provider \
     --lib --examples --tests --benches \
     --all-features \
     -- -D warnings
