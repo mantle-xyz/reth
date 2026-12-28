@@ -166,6 +166,7 @@ test-ci:
   cargo test --workspace --lib --bins -- --skip deny_args_set_through_env
   cargo test --workspace --lib --bins deny_args_set_through_env
   cargo test -p mantle-reth-cli --test '*'
+  cargo test -p mantle-reth-preconf --test '*'
   cargo nextest run -p mantle-reth-integration-tests --tests
   cargo test --doc --workspace
 

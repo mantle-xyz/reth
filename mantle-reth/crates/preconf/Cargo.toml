@@ -176,6 +176,9 @@ proptest.workspace = true
 # e2e harness — in-process EVM tests for build_payload
 # (`tests/fork_builder.rs`).
 reth-provider = { workspace = true, features = ["test-utils"] }
+# A node with the preconf payload service (`tests/derived_build.rs`).
+reth-node-builder = { workspace = true, features = ["test-utils"] }
+reth-optimism-node = { workspace = true, features = ["test-utils"] }
 # `testing_pool()` + `MockTransaction` — the slice-boundary pool maintenance
 # tests assert on real sub-pool transitions, which a stub cannot reproduce.
 reth-transaction-pool = { workspace = true, features = ["test-utils"] }

@@ -33,7 +33,7 @@ pub mod payload_service;
 pub use payload_service::OpPayloadServiceBuilder;
 
 mod derived_payload_service;
-pub use derived_payload_service::DerivedPayloadServiceBuilder;
+pub use derived_payload_service::{DerivedPayloadServiceBuilder, DerivedRequestListener};
 
 pub mod rpc;
 pub use rpc::OpEngineApiBuilder;
