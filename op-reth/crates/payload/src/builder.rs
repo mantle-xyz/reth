@@ -475,9 +475,8 @@ impl<Txs> OpBuilder<'_, Txs> {
 
         OpPayloadBuilderMetrics::default().record_sdm_refund_gas(sdm_refund_gas);
 
-        // [MANTLE] The exact EIP-7934 check; the budget above is only an estimate.
-        // EVM2-TODO: this check and the post-exec `record_post_exec` above have no test until
-        // A5 restores `mantle-reth/crates/integration-tests/tests/payload_block_size.rs`.
+        // [MANTLE] The exact EIP-7934 check; the budget above is only an estimate. Tested in
+        // `mantle-reth/crates/integration-tests/tests/payload_block_size.rs`.
         info.block_size
             .validate_final_rlp_length(block.rlp_length())
             .map_err(PayloadBuilderError::other)?;
