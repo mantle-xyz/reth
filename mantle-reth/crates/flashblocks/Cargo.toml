@@ -13,11 +13,9 @@ workspace = true
 
 [dependencies]
 mantle-reth-flashblocks-types.workspace = true
-mantle-reth-eth-api.workspace = true
 
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
-alloy-evm.workspace = true
 alloy-network.workspace = true
 alloy-primitives.workspace = true
 alloy-rpc-types-engine.workspace = true
@@ -28,7 +26,8 @@ op-alloy-consensus = { workspace = true, features = ["std"] }
 op-alloy-network.workspace = true
 op-alloy-rpc-types.workspace = true
 op-alloy-rpc-types-engine.workspace = true
-op-revm.workspace = true
+evm2 = { workspace = true, features = ["std", "block"] }
+op-evm2 = { workspace = true, features = ["std"] }
 
 reth-chainspec.workspace = true
 reth-evm.workspace = true
@@ -47,8 +46,6 @@ reth-rpc-eth-types.workspace = true
 reth-storage-api.workspace = true
 reth-rpc-convert.workspace = true
 reth-rpc-eth-api.workspace = true
-revm.workspace = true
-revm-database.workspace = true
 
 arc-swap.workspace = true
 futures.workspace = true
@@ -72,4 +69,6 @@ alloy-op-hardforks.workspace = true
 # Only to prove `Metrics::init` actually pre-registers; see `metrics::tests`.
 metrics-exporter-prometheus = { workspace = true }
 mantle-reth-chainspec.workspace = true
+# `MantleInsufficientFunds`, for the pending estimate's expected messages.
+mantle-reth-eth-api.workspace = true
 rstest.workspace = true

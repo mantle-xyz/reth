@@ -6,40 +6,29 @@ use alloy_consensus::{
     Block, Header, TxReceipt,
     transaction::{Recovered, TransactionMeta},
 };
-use alloy_eips::{
-    Encodable2718,
-    eip2935::{HISTORY_SERVE_WINDOW, HISTORY_STORAGE_ADDRESS},
-    eip4788::BEACON_ROOTS_ADDRESS,
-};
-use alloy_evm::{
-    Database as AlloyDatabase,
-    block::{StateDB, SystemCaller},
-};
-use alloy_primitives::{Address, B256, Bytes, U256};
+use alloy_eips::Encodable2718;
+use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256};
 use alloy_rpc_types_eth::{TransactionTrait, state::StateOverride};
+use evm2::{
+    TxResultWithState,
+    block::{BlockState, BundleState},
+    evm::{AccountChanges, Cache, PendingState},
+};
 use op_alloy_consensus::OpTxEnvelope;
 use op_alloy_rpc_types::{OpTransactionReceipt, Transaction};
-use op_revm::{
-    L1BlockInfo, OpHaltReason, constants::L1_BLOCK_CONTRACT, estimate_tx_compressed_size,
+use op_evm2::{
+    L1BlockInfo, OpTxResult,
+    constants::{GAS_ORACLE_CONTRACT, L1_BLOCK_CONTRACT, TOKEN_RATIO_SLOT},
+    transaction::encoded_tx_da_footprint,
 };
-use reth_evm::{Evm, FromRecoveredTx};
+use reth_evm::Evm;
+use reth_optimism_evm::{OpRethEvmTypes, OpTxEnv};
 use reth_optimism_forks::OpHardforks;
 use reth_optimism_primitives::{OpPrimitives, OpReceipt};
 use reth_optimism_rpc::OpReceiptBuilder;
 use reth_rpc_convert::transaction::ConvertReceiptInput;
-use revm::{
-    Database, DatabaseCommit,
-    context::{
-        Block as _,
-        result::{ExecutionResult, ResultAndState},
-    },
-    state::{Account, EvmState},
-};
 
 use crate::{ExecutionError, PendingBlocks, StateProcessorError, UnifiedReceiptBuilder};
-
-/// Length of the EIP-4788 beacon roots ring buffer, hardcoded in the contract.
-const BEACON_ROOTS_HISTORY_BUFFER_LENGTH: u64 = 8191;
 
 /// Result of executing or fetching a cached pending transaction.
 #[derive(Debug, Clone)]
@@ -48,10 +37,10 @@ pub struct ExecutedPendingTransaction {
     pub rpc_transaction: Transaction,
     /// The receipt of the transaction.
     pub receipt: OpTransactionReceipt,
-    /// The updated EVM state.
-    pub state: EvmState,
+    /// The state changes of the transaction, as the EVM produced them (never rebuilt, D5).
+    pub state: PendingState,
     /// The execution result of the transaction.
-    pub result: ExecutionResult<OpHaltReason>,
+    pub result: OpTxResult,
     /// Per-transaction EVM execution time, if known.
     pub execution_time_us: Option<u128>,
 }
@@ -59,18 +48,22 @@ pub struct ExecutedPendingTransaction {
 #[derive(Debug)]
 struct CachedTransactionExecution {
     receipt: OpTransactionReceipt,
-    state: EvmState,
-    result: ExecutionResult<OpHaltReason>,
+    state: PendingState,
+    result: OpTxResult,
     execution_time_us: Option<u128>,
 }
 
 /// Executes or fetches cached values for transactions in a flashblock.
-#[derive(Debug)]
+///
+/// One op-evm2 EVM per slice, executing transaction by transaction: `evm` borrows the
+/// carried `CacheDB` of the slice state, and `block` is the carried `BlockState`, moved in
+/// and handed back by [`Self::finish`]. Every commit goes to both.
 pub struct PendingStateBuilder<E, ChainSpec> {
     cumulative_gas_used: u64,
     next_log_index: usize,
 
     evm: E,
+    block: BlockState,
     pending_block: Block<OpTxEnvelope, Header>,
     l1_block_info: L1BlockInfo,
     receipt_builder: UnifiedReceiptBuilder<ChainSpec>,
@@ -80,17 +73,22 @@ pub struct PendingStateBuilder<E, ChainSpec> {
     state_overrides: StateOverride,
 }
 
-impl<E, ChainSpec, DB> PendingStateBuilder<E, ChainSpec>
+impl<E, ChainSpec> std::fmt::Debug for PendingStateBuilder<E, ChainSpec> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingStateBuilder").finish_non_exhaustive()
+    }
+}
+
+impl<E, ChainSpec> PendingStateBuilder<E, ChainSpec>
 where
-    E: Evm<DB = DB, HaltReason = OpHaltReason>,
-    DB: Database + DatabaseCommit,
-    E::Tx: FromRecoveredTx<OpTxEnvelope>,
+    E: Evm<EvmTypes = OpRethEvmTypes, Transaction = OpTxEnv>,
     ChainSpec: OpHardforks + reth_chainspec::EthChainSpec + Clone,
 {
     /// Creates a new pending state builder.
     pub fn new(
         chain_spec: ChainSpec,
         evm: E,
+        block: BlockState,
         pending_block: Block<OpTxEnvelope, Header>,
         prev_pending_blocks: Option<Arc<PendingBlocks>>,
         l1_block_info: L1BlockInfo,
@@ -99,6 +97,7 @@ where
         Self {
             pending_block,
             evm,
+            block,
             cumulative_gas_used: 0,
             next_log_index: 0,
             prev_pending_blocks,
@@ -109,14 +108,10 @@ where
         }
     }
 
-    /// Consumes the builder and returns the database and state overrides.
-    pub fn into_db_and_state_overrides(self) -> (DB, StateOverride) {
-        (self.evm.into_db(), self.state_overrides)
-    }
-
-    /// Returns a mutable reference to the underlying database.
-    pub fn db_mut(&mut self) -> &mut DB {
-        self.evm.db_mut()
+    /// Consumes the builder: the EVM's accepted writes (to merge into the carried `CacheDB`),
+    /// the block state and the state overrides.
+    pub fn finish(mut self) -> (Cache, BlockState, StateOverride) {
+        (self.evm.take_state_cache(), self.block, self.state_overrides)
     }
 
     /// Seeds block-level offsets when appending transactions to an already-executed block.
@@ -176,60 +171,81 @@ where
         }
     }
 
-    /// Applies EIP-4788 and EIP-2935 pre-execution changes to the EVM.
+    /// Copies a block's pre-execution changes into the pending overrides, so pending calls
+    /// see what `eth_getCode` / `eth_getStorageAt` read from the bundle.
     ///
-    /// Must be called once per block, before executing any transactions, so cached
-    /// execution results match what the validator computes. Mantle disables OP
-    /// Canyon's create2-deployer force-deploy, so that step is absent here.
-    pub fn apply_pre_execution_changes(
+    /// `pre` is the bundle [`SliceState::apply_pre_execution_changes`] returned: everything
+    /// op-evm2's executor wrote before the first transaction, which on Mantle is the
+    /// EIP-2935 and EIP-4788 system calls plus, on Mantle Hoodi's `HoodiBvmUpgrade`
+    /// activation block, the two predeploys' code (no create2 deployer). Written
+    /// generically, so whatever the executor adds there later follows without a list of
+    /// slots to keep in step. Only changed values go in: a system call that rewrites a
+    /// slot's current value leaves no entry, and pending calls read that value from the
+    /// parent state.
+    ///
+    /// [`SliceState::apply_pre_execution_changes`]: crate::slice_state::SliceState::apply_pre_execution_changes
+    pub fn write_pre_execution_overrides(
         &mut self,
-        parent_hash: B256,
-        parent_beacon_block_root: Option<B256>,
-    ) -> Result<(), StateProcessorError>
-    where
-        DB: AlloyDatabase + StateDB,
-        ChainSpec: Clone,
-    {
-        let spec = self.receipt_builder.chain_spec();
-        let mut system_caller = SystemCaller::new(spec.clone());
-        system_caller
-            .apply_blockhashes_contract_call(parent_hash, &mut self.evm)
-            .map_err(|e| ExecutionError::EvmEnv(e.to_string()))?;
-        system_caller
-            .apply_beacon_root_contract_call(parent_beacon_block_root, &mut self.evm)
-            .map_err(|e| ExecutionError::EvmEnv(e.to_string()))?;
-
-        // `SystemCaller` commits straight to the database; read the slots back so the
-        // pending overrides carry them too.
-        let number: u64 = self.evm.block().number().saturating_to();
-        let timestamp: u64 = self.evm.block().timestamp().saturating_to();
-        let mut slots = Vec::new();
-        if number != 0 && spec.is_prague_active_at_timestamp(timestamp) {
-            let slot = (number - 1) % HISTORY_SERVE_WINDOW as u64;
-            slots.push((HISTORY_STORAGE_ADDRESS, U256::from(slot)));
-        }
-        if number != 0 && spec.is_cancun_active_at_timestamp(timestamp) {
-            let timestamp_slot = U256::from(timestamp % BEACON_ROOTS_HISTORY_BUFFER_LENGTH);
-            slots.push((BEACON_ROOTS_ADDRESS, timestamp_slot));
-            slots.push((
-                BEACON_ROOTS_ADDRESS,
-                timestamp_slot + U256::from(BEACON_ROOTS_HISTORY_BUFFER_LENGTH),
-            ));
-        }
-        for (address, slot) in slots {
-            let value = self
-                .evm
-                .db_mut()
-                .storage(address, slot)
-                .map_err(|e| ExecutionError::EvmEnv(e.to_string()))?;
+        pre: &BundleState,
+    ) -> Result<(), StateProcessorError> {
+        for (&address, account) in &pre.state {
+            let Some(info) = account.info.as_ref() else {
+                if account.original_info.is_some() {
+                    // Pre-execution never deletes an account: refuse rather than serve a
+                    // pending view the executor would not produce.
+                    return Err(ExecutionError::EvmEnv(format!(
+                        "pre-execution changes deleted account {address}"
+                    ))
+                    .into());
+                }
+                // Absent before and after: a system call brushed an empty address.
+                continue;
+            };
+            let entry = self.state_overrides.entry(address).or_default();
+            let original = account.original_info.as_ref();
+            if account.is_contract_changed() {
+                let code = if info.code_hash == KECCAK256_EMPTY {
+                    Bytes::new()
+                } else {
+                    // Refuse rather than serve a predeploy without its code.
+                    info.code
+                        .clone()
+                        .or_else(|| pre.bytecode(&info.code_hash))
+                        .map(|code| code.original_bytes())
+                        .ok_or_else(|| {
+                            ExecutionError::EvmEnv(format!(
+                                "pre-execution changes gave {address} code {} that the bundle does not hold",
+                                info.code_hash
+                            ))
+                        })?
+                };
+                entry.code = Some(code);
+            }
+            if original.map(|o| o.balance) != Some(info.balance) {
+                entry.balance = Some(info.balance);
+            }
+            if original.map(|o| o.nonce) != Some(info.nonce) {
+                entry.nonce = Some(info.nonce);
+            }
             write_storage_override(
                 &mut self.state_overrides,
                 address,
-                [(B256::from(slot), B256::from(value))],
+                account
+                    .storage
+                    .iter()
+                    .filter(|(_, slot)| slot.is_changed())
+                    .map(|(&key, slot)| (B256::from(key), B256::from(slot.present_value))),
             );
         }
-
         Ok(())
+    }
+
+    /// Commits a transaction's state changes to the EVM and the carried block state.
+    fn commit(&mut self, state: &PendingState) {
+        for changes in state.account_changes() {
+            self.block.commit_account_changes(changes, None);
+        }
+        self.evm.commit_state(state);
     }
 
     /// Builds transaction result from cached receipt and state data.
@@ -272,12 +288,8 @@ where
             .ok_or(ExecutionError::GasOverflow)?;
         self.next_log_index += receipt.inner.logs().len();
 
-        for address in state.keys() {
-            self.evm.db_mut().basic(*address).map_err(|err| {
-                StateProcessorError::Execution(ExecutionError::EvmEnv(err.to_string()))
-            })?;
-        }
-        self.evm.db_mut().commit(state.clone());
+        // The cached `PendingState` is the EVM's own (D5): commit it as is, no reload needed.
+        self.commit(&state);
 
         Ok(ExecutedPendingTransaction {
             rpc_transaction,
@@ -292,19 +304,13 @@ where
         &mut self,
         tx_env: &Recovered<OpTxEnvelope>,
     ) -> Result<u64, StateProcessorError> {
-        let encoded =
-            estimate_tx_compressed_size(tx_env.encoded_2718().as_ref()).saturating_div(1_000_000);
+        let db = self.evm.state_db_mut();
+        let da_footprint_gas_scalar = L1BlockInfo::fetch_da_footprint_gas_scalar(|slot| {
+            db.get_storage(&L1_BLOCK_CONTRACT, &slot)
+        })
+        .map_err(|err| StateProcessorError::Execution(ExecutionError::EvmEnv(err.to_string())))?;
 
-        // Preload the L1 block contract; fetching the scalar panics on a cold cache.
-        self.evm.db_mut().basic(L1_BLOCK_CONTRACT).map_err(|err| {
-            StateProcessorError::Execution(ExecutionError::EvmEnv(err.to_string()))
-        })?;
-
-        let da_footprint_gas_scalar = L1BlockInfo::fetch_da_footprint_gas_scalar(self.evm.db_mut())
-            .map_err(|err| StateProcessorError::Execution(ExecutionError::EvmEnv(err.to_string())))?
-            .into();
-
-        Ok(encoded.saturating_mul(da_footprint_gas_scalar))
+        Ok(encoded_tx_da_footprint(tx_env.encoded_2718().as_ref(), da_footprint_gas_scalar.into()))
     }
 
     /// Executes the transaction through the EVM and builds the result from scratch.
@@ -323,34 +329,33 @@ where
         if self.chain_spec.is_mantle() && !is_deposit {
             self.l1_block_info.token_ratio = self
                 .evm
-                .db_mut()
-                .storage(
-                    op_revm::constants::GAS_ORACLE_CONTRACT,
-                    op_revm::constants::TOKEN_RATIO_SLOT,
-                )
+                .state_db_mut()
+                .get_storage(&GAS_ORACLE_CONTRACT, &TOKEN_RATIO_SLOT)
                 .map_err(|err| ExecutionError::RpcReceiptBuild(err.to_string()))?;
         }
-        self.l1_block_info.clear_tx_l1_cost();
 
-        let da_footprint_used = if self
-            .chain_spec
-            .is_jovian_active_at_timestamp(self.evm.block().timestamp().saturating_to()) &&
-            !is_deposit
-        {
-            Some(self.jovian_da_footprint_estimation(&transaction)?)
-        } else {
-            None
-        };
+        let da_footprint_used =
+            if self.chain_spec.is_jovian_active_at_timestamp(self.pending_block.timestamp) &&
+                !is_deposit
+            {
+                Some(self.jovian_da_footprint_estimation(&transaction)?)
+            } else {
+                None
+            };
 
+        let evm_tx = Recovered::new_unchecked(
+            OpTxEnv::from(transaction.inner().clone()),
+            transaction.signer(),
+        );
         let start = Instant::now();
-        let transact_result = self.evm.transact(&transaction);
+        let transact_result = self.evm.transact(&evm_tx);
         let elapsed_us = start.elapsed().as_micros();
 
         match transact_result {
-            Ok(ResultAndState { state, result }) => {
+            Ok(TxResultWithState { result, pending_state: state, .. }) => {
                 let gas_used = result.tx_gas_used();
-                for (addr, acc) in &state {
-                    write_account_override(&mut self.state_overrides, *addr, acc);
+                for changes in state.account_changes() {
+                    write_account_override(&mut self.state_overrides, &changes);
                 }
 
                 self.cumulative_gas_used = self
@@ -359,12 +364,11 @@ where
                     .ok_or(ExecutionError::GasOverflow)?;
 
                 let receipt = self.receipt_builder.build(
-                    &mut self.evm,
                     &transaction,
                     &result,
                     self.cumulative_gas_used,
                     self.pending_block.timestamp,
-                )?;
+                );
 
                 let meta = TransactionMeta {
                     tx_hash,
@@ -433,7 +437,7 @@ where
                     deposit_nonce,
                     deposit_receipt_version,
                 };
-                self.evm.db_mut().commit(state.clone());
+                self.commit(&state);
 
                 Ok(ExecutedPendingTransaction {
                     rpc_transaction,
@@ -454,28 +458,39 @@ where
 }
 
 /// Folds one account's post-transaction state into the pending overrides.
-fn write_account_override(overrides: &mut StateOverride, address: Address, account: &Account) {
+fn write_account_override(overrides: &mut StateOverride, changes: &AccountChanges<'_>) {
+    // evm2 reports every account the transaction loaded. One it only read changes nothing:
+    // writing it would, for an account absent before and after, materialise an empty account in
+    // pending calls (an override with `state` always creates the account), which for example
+    // turns an EIP-7702 authority into an existing one and changes its refund.
+    if !changes.is_changed() {
+        return;
+    }
+    let address = changes.address;
     let entry = overrides.entry(address).or_default();
-    if account.is_selfdestructed() {
-        // revm zeroes only the balance here; nonce, code and storage are still
-        // the pre-destruction values and must not reach the overrides.
+    let Some(current) = changes.current else {
+        // Deleted by the transaction (EIP-6780 same-transaction destruction, or EIP-161).
         entry.balance = Some(U256::ZERO);
         entry.nonce = Some(0);
         entry.code = Some(Bytes::new());
         entry.state = Some(Default::default());
         entry.state_diff = None;
         return;
-    }
-    entry.balance = Some(account.info.balance);
-    entry.nonce = Some(account.info.nonce);
+    };
+    entry.balance = Some(current.balance);
+    entry.nonce = Some(current.nonce);
     // Only code this transaction changed goes in. Every pending call hashes and
     // analyses each override's code, so carrying merely-called contracts makes a
     // call's cost grow with the bytecode the overlay touched. Unchanged code is
     // read from the canonical parent, or kept from an earlier transaction's write.
-    if account.info.code_hash != account.original_info().code_hash {
+    let original_code_hash = changes.original.map_or(KECCAK256_EMPTY, |info| info.code_hash);
+    if current.code_hash != original_code_hash {
         // Overrides must carry the unpadded original, for the reason
         // `PendingBlocks::get_code` gives.
-        let code = account.info.code.clone().map(|code| code.original_bytes());
+        let code = changes
+            .code
+            .map(|(_, code)| code.original_bytes())
+            .or_else(|| current.code.as_ref().map(|code| code.original_bytes()));
         // After a destruction the explicit empty code must survive: dropping it
         // would let the replaced storage sit under the pre-destruction code.
         entry.code = match code {
@@ -484,13 +499,18 @@ fn write_account_override(overrides: &mut StateOverride, address: Address, accou
             code => code,
         };
     }
+    if changes.storage.wiped {
+        // The account's earlier storage is gone: replace it rather than patch it.
+        entry.state = Some(Default::default());
+        entry.state_diff = None;
+    }
     write_storage_override(
         overrides,
         address,
-        account
+        changes
             .storage
-            .iter()
-            .map(|(&key, slot)| (B256::from(key), B256::from(slot.present_value))),
+            .changed_slots()
+            .map(|(&key, slot)| (B256::from(key), B256::from(slot.current))),
     );
 }
 
@@ -501,8 +521,8 @@ fn write_storage_override(
     slots: impl IntoIterator<Item = (B256, B256)>,
 ) {
     let entry = overrides.entry(address).or_default();
-    // A storage replacement must stay the only storage field: alloy-evm rejects
-    // an account carrying both `state` and `state_diff`.
+    // A storage replacement must stay the only storage field: `apply_state_overrides`
+    // rejects an account carrying both `state` and `state_diff`.
     match entry.state.as_mut() {
         Some(state) => state.extend(slots),
         None => entry.state_diff.get_or_insert_with(Default::default).extend(slots),
@@ -519,23 +539,29 @@ mod tests {
     use alloy_op_hardforks::{MANTLE_MAINNET_ARSIA_TIMESTAMP, MANTLE_MAINNET_SKADI_TIMESTAMP};
     use alloy_primitives::{Address, Bytes, Signature, TxKind, U256, address, bytes, uint};
     use alloy_rpc_types_engine::PayloadId;
+    use evm2::{
+        block::BlockExecutor,
+        bytecode::Bytecode,
+        evm::{
+            AccountInfo, DynDatabase, EmptyDB, InMemoryDB, StorageOverlay, StorageSlot, Tracked,
+        },
+    };
     use mantle_reth_chainspec::MANTLE_MAINNET;
     use mantle_reth_flashblocks_types::{MantleFlashblockMetadata, MantleFlashblockPayload};
     use op_alloy_consensus::TxDeposit;
     use op_alloy_rpc_types_engine::{OpFlashblockPayloadBase, OpFlashblockPayloadDelta};
-    use reth_evm::ConfigureEvm;
+    use reth_evm::{ConfigureEvm, EvmFor};
     use reth_optimism_chainspec::OpChainSpec;
-    use reth_optimism_evm::OpEvmConfig;
-    use reth_revm::State;
-    use revm::{
-        database::{EmptyDB, InMemoryDB},
-        state::{Account, AccountInfo, Bytecode, EvmStorageSlot},
-    };
+    use reth_optimism_evm::{OpBlockExecutionCtx, OpEvmConfig, PostExecMode};
+    use reth_rpc_eth_types::cache::db::apply_state_overrides;
 
     use super::*;
+    use crate::slice_state::SliceState;
+
+    /// Length of the EIP-4788 beacon roots ring buffer, hardcoded in the contract.
+    const BEACON_ROOTS_HISTORY_BUFFER_LENGTH: u64 = 8191;
 
     const POST_SKADI_TIMESTAMP: u64 = MANTLE_MAINNET_SKADI_TIMESTAMP + 1;
-    const PRE_SKADI_TIMESTAMP: u64 = MANTLE_MAINNET_SKADI_TIMESTAMP - 1;
     const POST_ARSIA_TIMESTAMP: u64 = MANTLE_MAINNET_ARSIA_TIMESTAMP + 1;
 
     const L1_BLOCK_ADDRESS: Address =
@@ -549,7 +575,7 @@ mod tests {
     fn funded_sender_db(sender: Address) -> InMemoryDB {
         let mut db = InMemoryDB::default();
         db.insert_account_info(
-            sender,
+            &sender,
             AccountInfo {
                 balance: U256::from(1_000_000_000_000_000_000u128),
                 ..Default::default()
@@ -561,24 +587,47 @@ mod tests {
     fn seed_da_footprint_scalar(db: &mut InMemoryDB, scalar: u16) {
         let mut slot_value = [0u8; 32];
         slot_value[18..20].copy_from_slice(&scalar.to_be_bytes());
-        db.insert_account_info(L1_BLOCK_ADDRESS, AccountInfo::default());
+        db.insert_account_info(&L1_BLOCK_ADDRESS, AccountInfo::default());
         db.insert_account_storage(
-            L1_BLOCK_ADDRESS,
-            DA_FOOTPRINT_GAS_SCALAR_SLOT,
-            U256::from_be_bytes(slot_value),
-        )
-        .expect("failed to insert L1 block storage");
+            &L1_BLOCK_ADDRESS,
+            &DA_FOOTPRINT_GAS_SCALAR_SLOT,
+            &U256::from_be_bytes(slot_value),
+        );
     }
 
-    fn make_db_with_beacon_roots_contract() -> State<InMemoryDB> {
-        let mut db = State::builder().with_database(InMemoryDB::default()).build();
+    fn make_db_with_beacon_roots_contract() -> InMemoryDB {
+        let mut db = InMemoryDB::default();
         let code = Bytecode::new_raw(BEACON_ROOTS_CODE.clone());
         let code_hash = code.hash_slow();
-        db.insert_account(
-            BEACON_ROOTS_ADDRESS,
+        db.insert_account_info(
+            &BEACON_ROOTS_ADDRESS,
             AccountInfo { code: Some(code), code_hash, nonce: 1, ..Default::default() },
         );
         db
+    }
+
+    /// Runs a block's pre-execution changes on `slice` the way the processor does, and
+    /// returns what they wrote.
+    fn pre_execution(
+        slice: &mut SliceState<InMemoryDB>,
+        spec: Arc<OpChainSpec>,
+        header: &Header,
+        parent_hash: B256,
+        parent_beacon_block_root: Option<B256>,
+    ) -> crate::Result<BundleState> {
+        let evm_config = OpEvmConfig::optimism(spec);
+        let evm_env = evm_config.evm_env(header).expect("failed to create evm env");
+        slice.apply_pre_execution_changes(
+            &evm_config,
+            evm_env,
+            OpBlockExecutionCtx {
+                parent_hash,
+                no_user_tx_activation_block: false,
+                parent_beacon_block_root,
+                extra_data: Default::default(),
+                post_exec_mode: PostExecMode::Disabled,
+            },
+        )
     }
 
     fn test_header(timestamp: u64) -> Header {
@@ -640,7 +689,6 @@ mod tests {
     const FACTORY_INIT_CODE: Bytes = bytes!(
         "6f60076001556130ff6000526002601ef3600052601060106000f060006000600060006000855af1505000"
     );
-    const DESTROYED_RUNTIME: Bytes = bytes!("30ff");
 
     fn factory_child() -> Address {
         Address::ZERO.create(0).create(1)
@@ -669,17 +717,11 @@ mod tests {
         )
     }
 
-    fn builder_over<DB>(
+    fn builder_over(
         spec: Arc<OpChainSpec>,
-        db: DB,
+        db: &mut InMemoryDB,
         header: Header,
-    ) -> PendingStateBuilder<
-        impl Evm<HaltReason = OpHaltReason, DB = DB, Tx: FromRecoveredTx<OpTxEnvelope>>,
-        Arc<OpChainSpec>,
-    >
-    where
-        DB: Database + DatabaseCommit + AlloyDatabase + StateDB + std::fmt::Debug,
-    {
+    ) -> PendingStateBuilder<EvmFor<'_, OpEvmConfig>, Arc<OpChainSpec>> {
         let evm_config = OpEvmConfig::optimism(Arc::clone(&spec));
         let evm_env = evm_config.evm_env(&header).expect("failed to create evm env");
         let evm = evm_config.evm_with_env(db, evm_env);
@@ -687,11 +729,39 @@ mod tests {
         PendingStateBuilder::new(
             spec,
             evm,
+            BlockState::default(),
             pending_block,
             None,
             L1BlockInfo::default(),
             StateOverride::default(),
         )
+    }
+
+    /// The changes `state` reports for `address`.
+    fn changes_of(state: &PendingState, address: Address) -> AccountChanges<'_> {
+        state
+            .account_changes()
+            .find(|changes| changes.address == address)
+            .unwrap_or_else(|| panic!("{address} is not in the transaction's state"))
+    }
+
+    /// A storage overlay with `(slot, original, current)` entries.
+    fn storage_with<const N: usize>(slots: [(u64, u64, u64); N]) -> StorageOverlay {
+        StorageOverlay {
+            slots: slots
+                .into_iter()
+                .map(|(slot, original, current)| {
+                    (
+                        U256::from(slot),
+                        StorageSlot {
+                            value: Tracked::from_parts(U256::from(original), U256::from(current)),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        }
     }
 
     fn cached_pending_blocks(
@@ -742,23 +812,24 @@ mod tests {
 
     #[test]
     fn an_account_created_and_destroyed_in_one_transaction_is_cleared() {
-        let mut builder = builder_over(
-            chain_spec(),
-            funded_sender_db(Address::ZERO),
-            test_header(POST_SKADI_TIMESTAMP),
-        );
+        let mut db = funded_sender_db(Address::ZERO);
+        let mut builder = builder_over(chain_spec(), &mut db, test_header(POST_ARSIA_TIMESTAMP));
         let executed = builder.execute_transaction(0, create_factory_tx()).expect("execution");
         let child = factory_child();
 
         assert!(executed.result.is_success());
-        let account = &executed.state[&child];
-        assert!(account.is_selfdestructed());
-        assert!(account.is_created_locally());
-        assert_eq!(account.info.nonce, 1);
-        assert_eq!(account.info.code.as_ref().unwrap().original_bytes(), DESTROYED_RUNTIME);
-        assert_eq!(account.storage[&U256::from(1)].present_value, U256::from(7));
+        let account = changes_of(&executed.state, child);
+        assert!(account.selfdestructed);
+        assert!(account.created);
+        // revm kept the destroyed account's nonce, code and slot 1 (= 7) and only zeroed the
+        // balance, which is why the override must clear them explicitly. evm2 reports the
+        // account as gone: no account, no code, and its storage wiped, slot 1 included.
+        assert!(account.current.is_none());
+        assert!(account.code.is_none());
+        assert!(account.storage.wiped);
+        assert_eq!(account.storage.slots[&U256::from(1)].value.current, U256::ZERO);
 
-        let (_, overrides) = builder.into_db_and_state_overrides();
+        let (_, _, overrides) = builder.finish();
         let entry = &overrides[&child];
         assert_eq!(entry.balance, Some(U256::ZERO));
         assert_eq!(entry.nonce, Some(0));
@@ -769,8 +840,8 @@ mod tests {
 
     #[test]
     fn an_account_written_after_its_destruction_keeps_one_storage_field() {
-        let db = State::builder().with_database(funded_sender_db(Address::ZERO)).build();
-        let mut builder = builder_over(chain_spec(), db, test_header(POST_SKADI_TIMESTAMP));
+        let mut db = funded_sender_db(Address::ZERO);
+        let mut builder = builder_over(chain_spec(), &mut db, test_header(POST_ARSIA_TIMESTAMP));
         let child = factory_child();
         builder.execute_transaction(0, create_factory_tx()).expect("create");
         builder
@@ -780,7 +851,7 @@ mod tests {
             )
             .expect("transfer");
 
-        let (_, overrides) = builder.into_db_and_state_overrides();
+        let (_, _, overrides) = builder.finish();
         let entry = &overrides[&child];
         assert_eq!(entry.balance, Some(U256::from(1)));
         assert_eq!(entry.nonce, Some(0));
@@ -788,9 +859,8 @@ mod tests {
         assert_eq!(entry.state, Some(Default::default()));
         assert_eq!(entry.state_diff, None);
 
-        let mut db = State::builder().with_database(EmptyDB::default()).build();
-        alloy_evm::overrides::apply_state_overrides(overrides, &mut db)
-            .expect("overrides must be accepted by the evm");
+        let mut db = InMemoryDB::new(EmptyDB::default());
+        apply_state_overrides(overrides, &mut db).expect("overrides must be accepted by the evm");
     }
 
     #[test]
@@ -798,22 +868,33 @@ mod tests {
         let child = factory_child();
         let mut overrides = StateOverride::default();
 
-        let mut destroyed = Account::from(AccountInfo { nonce: 1, ..Default::default() });
-        destroyed.mark_touch();
-        destroyed.mark_created_locally();
-        destroyed.mark_selfdestructed_locally();
-        destroyed.storage.insert(
-            U256::from(1),
-            EvmStorageSlot::new_changed(U256::ZERO, U256::from(7), Default::default()),
-        );
-        write_account_override(&mut overrides, child, &destroyed);
+        // Created and destroyed in one transaction: evm2 reports the account as gone.
+        let destroyed_storage = storage_with([(1, 0, 7)]);
+        let destroyed = AccountChanges {
+            address: child,
+            original: None,
+            current: None,
+            created: true,
+            selfdestructed: true,
+            touched: true,
+            code: None,
+            storage: &destroyed_storage,
+        };
+        write_account_override(&mut overrides, &destroyed);
 
-        let mut live = Account::from(AccountInfo { nonce: 1, code: None, ..Default::default() });
-        live.storage.insert(
-            U256::from(2),
-            EvmStorageSlot::new_changed(U256::ZERO, U256::from(9), Default::default()),
-        );
-        write_account_override(&mut overrides, child, &live);
+        let live_info = AccountInfo { nonce: 1, code: None, ..Default::default() };
+        let live_storage = storage_with([(2, 0, 9)]);
+        let live = AccountChanges {
+            address: child,
+            original: None,
+            current: Some(&live_info),
+            created: false,
+            selfdestructed: false,
+            touched: true,
+            code: None,
+            storage: &live_storage,
+        };
+        write_account_override(&mut overrides, &live);
 
         let entry = &overrides[&child];
         let expected = [(B256::from(U256::from(2)), B256::from(U256::from(9)))];
@@ -831,7 +912,7 @@ mod tests {
         let mut db = funded_sender_db(Address::ZERO);
         let code = Bytecode::new_raw(bytes!("6000ff"));
         db.insert_account_info(
-            y,
+            &y,
             AccountInfo {
                 balance: U256::from(5),
                 nonce: 1,
@@ -840,17 +921,17 @@ mod tests {
                 ..Default::default()
             },
         );
-        db.insert_account_storage(y, U256::from(1), U256::from(7)).unwrap();
-        let mut builder = builder_over(chain_spec(), db, test_header(POST_SKADI_TIMESTAMP));
+        db.insert_account_storage(&y, &U256::from(1), &U256::from(7));
+        let mut builder = builder_over(chain_spec(), &mut db, test_header(POST_ARSIA_TIMESTAMP));
         let executed = builder
             .execute_transaction(
                 0,
                 legacy_tx(0, TxKind::Call(y), 100_000, U256::ZERO, Bytes::new()),
             )
             .expect("execution");
-        assert!(!executed.state[&y].is_selfdestructed());
+        assert!(changes_of(&executed.state, y).current.is_some());
 
-        let (_, overrides) = builder.into_db_and_state_overrides();
+        let (_, _, overrides) = builder.finish();
         let entry = &overrides[&y];
         assert_eq!(entry.balance, Some(U256::ZERO));
         assert_eq!(entry.nonce, Some(1));
@@ -869,10 +950,10 @@ mod tests {
         let mut db = funded_sender_db(Address::ZERO);
         let code = Bytecode::new_raw(DEPLOYED_RUNTIME);
         db.insert_account_info(
-            contract,
+            &contract,
             AccountInfo { code_hash: code.hash_slow(), code: Some(code), ..Default::default() },
         );
-        let mut builder = builder_over(chain_spec(), db, test_header(POST_SKADI_TIMESTAMP));
+        let mut builder = builder_over(chain_spec(), &mut db, test_header(POST_ARSIA_TIMESTAMP));
         builder
             .execute_transaction(
                 0,
@@ -880,7 +961,7 @@ mod tests {
             )
             .expect("call");
 
-        let (_, overrides) = builder.into_db_and_state_overrides();
+        let (_, _, overrides) = builder.finish();
         let entry = &overrides[&contract];
         assert_eq!(entry.balance, Some(U256::from(1)));
         assert_eq!(entry.code, None);
@@ -889,8 +970,8 @@ mod tests {
     /// A later call that leaves the code alone must not drop what the deployment wrote.
     #[test]
     fn a_contract_deployed_by_the_overlay_keeps_its_code_through_later_calls() {
-        let db = State::builder().with_database(funded_sender_db(Address::ZERO)).build();
-        let mut builder = builder_over(chain_spec(), db, test_header(POST_SKADI_TIMESTAMP));
+        let mut db = funded_sender_db(Address::ZERO);
+        let mut builder = builder_over(chain_spec(), &mut db, test_header(POST_ARSIA_TIMESTAMP));
         let deployed = Address::ZERO.create(0);
         let created = builder
             .execute_transaction(
@@ -906,14 +987,14 @@ mod tests {
             )
             .expect("call");
 
-        let (_, overrides) = builder.into_db_and_state_overrides();
+        let (_, _, overrides) = builder.finish();
         assert_eq!(overrides[&deployed].code, Some(DEPLOYED_RUNTIME));
 
-        let mut db = State::builder().with_database(EmptyDB::default()).build();
-        alloy_evm::overrides::apply_state_overrides(overrides, &mut db)
-            .expect("overrides must be accepted by the evm");
-        let info = db.basic(deployed).unwrap().expect("the deployment reaches the db");
-        assert_eq!(info.code.expect("code").original_bytes(), DEPLOYED_RUNTIME);
+        let mut db = InMemoryDB::new(EmptyDB::default());
+        apply_state_overrides(overrides, &mut db).expect("overrides must be accepted by the evm");
+        let info = db.get_account(&deployed).unwrap().expect("the deployment reaches the db");
+        let code = db.get_code_by_hash(&info.code_hash).expect("code");
+        assert_eq!(code.original_bytes(), DEPLOYED_RUNTIME);
     }
 
     /// EIP-7702 changes an account's code without creating it.
@@ -921,29 +1002,45 @@ mod tests {
     fn a_delegation_set_on_an_existing_account_carries_its_code() {
         let authority = address!("0x00000000000000000000000000000000000a0a0a");
         let delegate = address!("0x00000000000000000000000000000000000d0d0d");
-        let mut account =
-            Account::from(AccountInfo { balance: U256::from(1), nonce: 1, ..Default::default() });
+        let original = AccountInfo { balance: U256::from(1), nonce: 1, ..Default::default() };
         let delegation = Bytecode::new_eip7702(delegate);
-        account.info.code_hash = delegation.hash_slow();
-        account.info.code = Some(delegation.clone());
-        account.info.nonce = 2;
-        account.mark_touch();
+        let current = AccountInfo {
+            balance: U256::from(1),
+            nonce: 2,
+            code_hash: delegation.hash_slow(),
+            code: Some(delegation.clone()),
+            ..Default::default()
+        };
+        let storage = StorageOverlay::default();
+        let account = AccountChanges {
+            address: authority,
+            original: Some(&original),
+            current: Some(&current),
+            created: false,
+            selfdestructed: false,
+            touched: true,
+            code: Some((current.code_hash, &delegation)),
+            storage: &storage,
+        };
 
         let mut overrides = StateOverride::default();
-        write_account_override(&mut overrides, authority, &account);
+        write_account_override(&mut overrides, &account);
 
         assert_eq!(overrides[&authority].code, Some(delegation.original_bytes()));
     }
 
     #[test]
     fn beacon_root_system_call_reaches_the_overrides() {
-        let header = test_header(POST_SKADI_TIMESTAMP);
+        let header = test_header(POST_ARSIA_TIMESTAMP);
         let ts = header.timestamp;
-        let mut builder = builder_over(chain_spec(), make_db_with_beacon_roots_contract(), header);
+        let mut slice = SliceState::new(make_db_with_beacon_roots_contract());
         let root = B256::from([0xab; 32]);
-        builder.apply_pre_execution_changes(B256::ZERO, Some(root)).expect("system calls");
+        let pre = pre_execution(&mut slice, chain_spec(), &header, B256::ZERO, Some(root))
+            .expect("system calls");
+        let mut builder = builder_over(chain_spec(), &mut slice.db, header);
+        builder.write_pre_execution_overrides(&pre).expect("pre-execution overrides");
 
-        let (_, overrides) = builder.into_db_and_state_overrides();
+        let (_, _, overrides) = builder.finish();
         let entry = &overrides[&BEACON_ROOTS_ADDRESS];
         let slot = ts % BEACON_ROOTS_HISTORY_BUFFER_LENGTH;
         let diff = entry.state_diff.as_ref().expect("state_diff");
@@ -956,10 +1053,10 @@ mod tests {
 
     #[test]
     fn block_hash_system_call_reaches_the_overrides() {
-        let mut db = State::builder().with_database(InMemoryDB::default()).build();
+        let mut db = InMemoryDB::default();
         let code = Bytecode::new_raw(HISTORY_STORAGE_CODE.clone());
-        db.insert_account(
-            HISTORY_STORAGE_ADDRESS,
+        db.insert_account_info(
+            &HISTORY_STORAGE_ADDRESS,
             AccountInfo {
                 code_hash: code.hash_slow(),
                 code: Some(code),
@@ -967,15 +1064,22 @@ mod tests {
                 ..Default::default()
             },
         );
-        let mut header = test_header(POST_SKADI_TIMESTAMP);
+        let mut header = test_header(POST_ARSIA_TIMESTAMP);
         header.number = 10_000;
-        let mut builder = builder_over(chain_spec(), db, header);
+        let mut slice = SliceState::new(db);
         let parent_hash = B256::from([0xcd; 32]);
-        builder
-            .apply_pre_execution_changes(parent_hash, Some(B256::from([0xab; 32])))
-            .expect("system calls");
+        let pre = pre_execution(
+            &mut slice,
+            chain_spec(),
+            &header,
+            parent_hash,
+            Some(B256::from([0xab; 32])),
+        )
+        .expect("system calls");
+        let mut builder = builder_over(chain_spec(), &mut slice.db, header);
+        builder.write_pre_execution_overrides(&pre).expect("pre-execution overrides");
 
-        let (_, overrides) = builder.into_db_and_state_overrides();
+        let (_, _, overrides) = builder.finish();
         let entry = &overrides[&HISTORY_STORAGE_ADDRESS];
         let slot = B256::from(U256::from(9_999 % HISTORY_SERVE_WINDOW as u64));
         assert_eq!(entry.state_diff.as_ref().expect("state_diff")[&slot], parent_hash);
@@ -1003,31 +1107,35 @@ mod tests {
 
     #[test]
     fn apply_pre_execution_changes_stores_beacon_root_in_eip4788_contract() {
-        let header = test_header(POST_SKADI_TIMESTAMP);
-        let mut builder =
-            builder_over(chain_spec(), make_db_with_beacon_roots_contract(), header.clone());
+        let header = test_header(POST_ARSIA_TIMESTAMP);
+        let mut slice = SliceState::new(make_db_with_beacon_roots_contract());
 
         let parent_beacon_block_root = B256::from([0xab; 32]);
-        builder
-            .apply_pre_execution_changes(B256::ZERO, Some(parent_beacon_block_root))
-            .expect("apply_pre_execution_changes should succeed");
-
-        let (db, _) = builder.into_db_and_state_overrides();
+        let pre = pre_execution(
+            &mut slice,
+            chain_spec(),
+            &header,
+            B256::ZERO,
+            Some(parent_beacon_block_root),
+        )
+        .expect("apply_pre_execution_changes should succeed");
 
         // EIP-4788 slot = timestamp % BUFFER_LENGTH + BUFFER_LENGTH.
         let timestamp_idx = header.timestamp % BEACON_ROOTS_HISTORY_BUFFER_LENGTH;
         let root_slot = U256::from(timestamp_idx + BEACON_ROOTS_HISTORY_BUFFER_LENGTH);
-        let beacon_account = db
-            .cache
-            .accounts
-            .get(&BEACON_ROOTS_ADDRESS)
-            .expect("beacon roots contract should be in cache after commit");
-        let storage = &beacon_account
-            .account
-            .as_ref()
-            .expect("beacon roots account should be populated")
-            .storage;
-        let stored_root = *storage.get(&root_slot).expect("beacon root slot should be written");
+        let beacon_account = pre
+            .account(&BEACON_ROOTS_ADDRESS)
+            .expect("beacon roots contract should be in the block state after pre-execution");
+        let stored_root = beacon_account
+            .storage
+            .get(&root_slot)
+            .expect("beacon root slot should be written")
+            .present_value;
+        assert_eq!(
+            slice.db.get_storage(&BEACON_ROOTS_ADDRESS, &root_slot).unwrap(),
+            stored_root,
+            "the carried cache sees the write too"
+        );
 
         assert_eq!(
             stored_root,
@@ -1036,33 +1144,38 @@ mod tests {
         );
     }
 
+    /// Pre-execution now runs on op-evm2's executor, which refuses Mantle blocks before
+    /// Arsia, and Arsia includes Cancun: Mantle has no block without EIP-4788. The rule this
+    /// pins, no EIP-4788 write before Cancun, is checked on an OP chain where Canyon is
+    /// active and Ecotone (Cancun) is not.
     #[test]
     fn apply_pre_execution_changes_pre_ecotone_with_no_beacon_root_is_noop() {
-        let mut builder = builder_over(
-            chain_spec(),
-            make_db_with_beacon_roots_contract(),
-            test_header(PRE_SKADI_TIMESTAMP),
+        let spec = Arc::new(
+            reth_optimism_chainspec::OpChainSpecBuilder::default()
+                .chain(reth_chainspec::Chain::from_id(10))
+                .genesis(MANTLE_MAINNET.genesis().clone())
+                .canyon_activated()
+                .build(),
         );
+        let header = test_header(1_000);
+        let mut slice = SliceState::new(make_db_with_beacon_roots_contract());
 
-        builder
-            .apply_pre_execution_changes(B256::ZERO, None)
+        let pre = pre_execution(&mut slice, spec, &header, B256::ZERO, None)
             .expect("should succeed pre-Ecotone with no beacon root");
 
-        let (db, _) = builder.into_db_and_state_overrides();
-
-        let beacon_account = db.cache.accounts.get(&BEACON_ROOTS_ADDRESS);
-        let has_storage_writes =
-            beacon_account.and_then(|a| a.account.as_ref()).is_some_and(|a| !a.storage.is_empty());
+        let has_storage_writes = pre
+            .account(&BEACON_ROOTS_ADDRESS)
+            .is_some_and(|account| account.storage.values().any(|slot| slot.is_changed()));
         assert!(!has_storage_writes, "EIP-4788 contract should not be called pre-Ecotone");
     }
 
     #[test]
     fn cached_execute_transaction_preserves_timing_from_prev_pending_blocks() {
         let spec = chain_spec();
-        let header = test_header(POST_SKADI_TIMESTAMP);
+        let header = test_header(POST_ARSIA_TIMESTAMP);
 
-        let mut first_builder =
-            builder_over(Arc::clone(&spec), funded_sender_db(Address::ZERO), header.clone());
+        let mut first_db = funded_sender_db(Address::ZERO);
+        let mut first_builder = builder_over(Arc::clone(&spec), &mut first_db, header.clone());
         let tx = create_legacy_tx();
         let tx_hash = tx.tx_hash();
         let first_result =
@@ -1072,10 +1185,12 @@ mod tests {
 
         let evm_config = OpEvmConfig::optimism(Arc::clone(&spec));
         let evm_env = evm_config.evm_env(&header).expect("failed to create evm env");
-        let evm = evm_config.evm_with_env(InMemoryDB::default(), evm_env);
+        let mut second_db = InMemoryDB::default();
+        let evm = evm_config.evm_with_env(&mut second_db, evm_env);
         let mut second_builder = PendingStateBuilder::new(
             spec,
             evm,
+            BlockState::default(),
             Block { header, body: BlockBody::<OpTxEnvelope>::default() },
             Some(prev),
             L1BlockInfo::default(),
@@ -1094,7 +1209,7 @@ mod tests {
         let mut db = funded_sender_db(Address::ZERO);
         seed_da_footprint_scalar(&mut db, 100);
 
-        let mut builder = builder_over(chain_spec(), db, test_header(POST_ARSIA_TIMESTAMP));
+        let mut builder = builder_over(chain_spec(), &mut db, test_header(POST_ARSIA_TIMESTAMP));
         let result = builder
             .execute_transaction(0, create_legacy_tx())
             .expect("transaction execution failed");
@@ -1107,13 +1222,13 @@ mod tests {
         );
     }
 
+    /// On Mantle, Jovian activates with Arsia, so a pre-Jovian block is a pre-Arsia one, which
+    /// op-evm2's executor refuses at pre-execution (`MantlePreArsiaBlock`): production never
+    /// reaches this path. The bare EVM still runs it under the OP spec, which is what this pins.
     #[test]
     fn flashblock_tx_has_no_blob_gas_used_when_jovian_inactive() {
-        let mut builder = builder_over(
-            chain_spec(),
-            funded_sender_db(Address::ZERO),
-            test_header(POST_SKADI_TIMESTAMP),
-        );
+        let mut db = funded_sender_db(Address::ZERO);
+        let mut builder = builder_over(chain_spec(), &mut db, test_header(POST_SKADI_TIMESTAMP));
         let result = builder
             .execute_transaction(0, create_legacy_tx())
             .expect("transaction execution failed");
@@ -1130,7 +1245,7 @@ mod tests {
         let mut db = funded_sender_db(deposit_sender);
         seed_da_footprint_scalar(&mut db, 100);
 
-        let mut builder = builder_over(chain_spec(), db, test_header(POST_ARSIA_TIMESTAMP));
+        let mut builder = builder_over(chain_spec(), &mut db, test_header(POST_ARSIA_TIMESTAMP));
         let result = builder
             .execute_transaction(0, create_deposit_tx(deposit_sender))
             .expect("deposit execution failed");
@@ -1145,22 +1260,20 @@ mod tests {
     fn cached_execute_commits_state_so_subsequent_fresh_txs_see_updated_nonce() {
         let spec = chain_spec();
         let sender = Address::ZERO;
-        let header = test_header(POST_SKADI_TIMESTAMP);
+        let header = test_header(POST_ARSIA_TIMESTAMP);
 
-        let db = State::builder().with_database(funded_sender_db(sender)).build();
-        let mut first_builder = builder_over(Arc::clone(&spec), db, header.clone());
+        let mut first_db = funded_sender_db(sender);
+        let mut first_builder = builder_over(Arc::clone(&spec), &mut first_db, header.clone());
 
         let tx_a = create_legacy_tx();
         let tx_a_hash = tx_a.tx_hash();
         let first_result =
             first_builder.execute_transaction(0, tx_a).expect("first execution failed");
 
-        let (first_db, _) = first_builder.into_db_and_state_overrides();
+        let (first_cache, _, _) = first_builder.finish();
+        first_db.cache.merge(first_cache);
         let nonce_after_tx_a = first_db
-            .cache
-            .accounts
-            .get(&sender)
-            .and_then(|a| a.account_info())
+            .account_info(&sender)
             .map(|info| info.nonce)
             .expect("sender should be in cache after tx A");
         assert_eq!(nonce_after_tx_a, 1, "fresh execution should increment the nonce to 1");
@@ -1169,13 +1282,12 @@ mod tests {
 
         let evm_config = OpEvmConfig::optimism(Arc::clone(&spec));
         let evm_env = evm_config.evm_env(&header).expect("failed to create evm env");
-        let evm = evm_config.evm_with_env(
-            State::builder().with_database(funded_sender_db(sender)).build(),
-            evm_env,
-        );
+        let mut second_db = funded_sender_db(sender);
+        let evm = evm_config.evm_with_env(&mut second_db, evm_env);
         let mut second_builder = PendingStateBuilder::new(
             spec,
             evm,
+            BlockState::default(),
             Block { header, body: BlockBody::<OpTxEnvelope>::default() },
             Some(prev),
             L1BlockInfo::default(),
@@ -1184,12 +1296,10 @@ mod tests {
 
         second_builder.execute_transaction(0, create_legacy_tx()).expect("cached execution failed");
 
-        let (second_db, _) = second_builder.into_db_and_state_overrides();
+        let (second_cache, _, _) = second_builder.finish();
+        second_db.cache.merge(second_cache);
         let nonce_after_cached = second_db
-            .cache
-            .accounts
-            .get(&sender)
-            .and_then(|a| a.account_info())
+            .account_info(&sender)
             .map(|info| info.nonce)
             .expect("sender should be in cache after cached replay");
 
@@ -1197,5 +1307,356 @@ mod tests {
             nonce_after_cached, 1,
             "cached replay must commit state so later fresh txs see the advanced nonce"
         );
+    }
+
+    // ---- R5: the per-transaction route against op-evm2's block executor ----
+
+    fn builder_with_l1(
+        spec: Arc<OpChainSpec>,
+        db: &mut InMemoryDB,
+        header: Header,
+        l1_block_info: L1BlockInfo,
+    ) -> PendingStateBuilder<EvmFor<'_, OpEvmConfig>, Arc<OpChainSpec>> {
+        let evm_config = OpEvmConfig::optimism(Arc::clone(&spec));
+        let evm_env = evm_config.evm_env(&header).expect("failed to create evm env");
+        let evm = evm_config.evm_with_env(db, evm_env);
+        PendingStateBuilder::new(
+            spec,
+            evm,
+            BlockState::default(),
+            Block { header, body: BlockBody::<OpTxEnvelope>::default() },
+            None,
+            l1_block_info,
+            StateOverride::default(),
+        )
+    }
+
+    /// An oracle whose code sets the token ratio to `ratio`.
+    fn db_with_token_ratio_setter(ratio: u8, initial: u64, sender_nonce: u64) -> InMemoryDB {
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            &Address::ZERO,
+            AccountInfo {
+                balance: U256::from(1_000_000_000_000_000_000u128),
+                nonce: sender_nonce,
+                ..Default::default()
+            },
+        );
+        // PUSH1 ratio PUSH1 0 SSTORE STOP
+        let code = Bytecode::new_raw(Bytes::from(vec![0x60, ratio, 0x60, 0x00, 0x55, 0x00]));
+        db.insert_account_info(
+            &GAS_ORACLE_CONTRACT,
+            AccountInfo { code_hash: code.hash_slow(), code: Some(code), ..Default::default() },
+        );
+        db.insert_account_storage(&GAS_ORACLE_CONTRACT, &TOKEN_RATIO_SLOT, &U256::from(initial));
+        db
+    }
+
+    fn l1_attributes() -> L1BlockInfo {
+        L1BlockInfo {
+            l1_base_fee: U256::from(30_000_000_000u64),
+            l1_base_fee_scalar: U256::from(5_000u64),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn token_ratio_is_read_before_each_transaction() {
+        let (r1, r2) = (2u8, 4u8);
+        let transfer = || {
+            legacy_tx(
+                1,
+                TxKind::Call(Address::repeat_byte(0x0e)),
+                21_000,
+                U256::from(1),
+                Bytes::new(),
+            )
+        };
+        let header = test_header(POST_ARSIA_TIMESTAMP);
+
+        let mut db = db_with_token_ratio_setter(r2, r1.into(), 0);
+        let mut builder = builder_with_l1(chain_spec(), &mut db, header.clone(), l1_attributes());
+        let update = builder
+            .execute_transaction(
+                0,
+                legacy_tx(0, TxKind::Call(GAS_ORACLE_CONTRACT), 100_000, U256::ZERO, Bytes::new()),
+            )
+            .expect("oracle update");
+        let after = builder.execute_transaction(1, transfer()).expect("transfer");
+        // The update is charged at the old ratio, the next transaction at the new one.
+        assert_eq!(update.receipt.l1_block_info.token_ratio, Some(r1.into()));
+        assert_eq!(after.receipt.l1_block_info.token_ratio, Some(r2.into()));
+
+        // The same transfer while the ratio is still r1 pays a smaller L1 fee.
+        let mut db = db_with_token_ratio_setter(r2, r1.into(), 1);
+        let mut builder = builder_with_l1(chain_spec(), &mut db, header, l1_attributes());
+        let at_r1 = builder.execute_transaction(0, transfer()).expect("transfer at r1");
+        assert_eq!(at_r1.receipt.l1_block_info.token_ratio, Some(r1.into()));
+        let fee = |receipt: &OpTransactionReceipt| receipt.l1_block_info.l1_fee.expect("l1 fee");
+        assert!(fee(&at_r1.receipt) > 0);
+        assert!(fee(&after.receipt) > fee(&at_r1.receipt), "the L1 fee follows the new ratio");
+    }
+
+    #[test]
+    fn da_footprint_matches_the_executor() {
+        let header = test_header(POST_ARSIA_TIMESTAMP);
+        let seeded = || {
+            let mut db = funded_sender_db(Address::ZERO);
+            seed_da_footprint_scalar(&mut db, 100);
+            db
+        };
+
+        let mut db = seeded();
+        let mut builder = builder_over(chain_spec(), &mut db, header.clone());
+        let receipt =
+            builder.execute_transaction(0, create_legacy_tx()).expect("execution").receipt;
+
+        let mut db = seeded();
+        let mut executor = crate::test_utils::executor(&mut db, header);
+        executor.apply_pre_execution_changes().expect("pre-execution");
+        let outcome =
+            executor.execute_transaction_without_commit(&create_legacy_tx()).expect("execution");
+
+        assert!(outcome.da_footprint() > 0);
+        assert_eq!(receipt.inner.blob_gas_used, Some(outcome.da_footprint()));
+    }
+
+    /// Mantle Hoodi chain spec contracts, at their EIP-2935 / EIP-4788 addresses.
+    fn db_with_system_contracts() -> InMemoryDB {
+        let mut db = make_db_with_beacon_roots_contract();
+        let code = Bytecode::new_raw(HISTORY_STORAGE_CODE.clone());
+        db.insert_account_info(
+            &HISTORY_STORAGE_ADDRESS,
+            AccountInfo {
+                code_hash: code.hash_slow(),
+                code: Some(code),
+                nonce: 1,
+                ..Default::default()
+            },
+        );
+        db
+    }
+
+    fn executor_pre_execution(
+        spec: Arc<OpChainSpec>,
+        db: InMemoryDB,
+        header: &Header,
+        ctx: OpBlockExecutionCtx,
+    ) -> BundleState {
+        let mut db = db;
+        let mut executor = crate::test_utils::executor_on(spec, &mut db, header.clone(), ctx);
+        executor.apply_pre_execution_changes().expect("pre-execution");
+        executor.block_state().clone().into_bundle()
+    }
+
+    fn block_ctx(parent_hash: B256, root: B256) -> OpBlockExecutionCtx {
+        OpBlockExecutionCtx {
+            parent_hash,
+            no_user_tx_activation_block: false,
+            parent_beacon_block_root: Some(root),
+            extra_data: Default::default(),
+            post_exec_mode: PostExecMode::Disabled,
+        }
+    }
+
+    #[test]
+    fn pre_execution_matches_the_executor_on_an_ordinary_block() {
+        let mut header = test_header(POST_ARSIA_TIMESTAMP);
+        header.number = 10_000;
+        let (parent_hash, root) = (B256::repeat_byte(0xcd), B256::repeat_byte(0xab));
+
+        let mut slice = SliceState::new(db_with_system_contracts());
+        let pre = pre_execution(&mut slice, chain_spec(), &header, parent_hash, Some(root))
+            .expect("pre-execution");
+        let reference = executor_pre_execution(
+            chain_spec(),
+            db_with_system_contracts(),
+            &header,
+            block_ctx(parent_hash, root),
+        );
+        assert_eq!(
+            crate::test_utils::normalized(pre.clone()),
+            crate::test_utils::normalized(reference)
+        );
+
+        let mut builder = builder_over(chain_spec(), &mut slice.db, header.clone());
+        builder.write_pre_execution_overrides(&pre).expect("pre-execution overrides");
+        let (_, _, overrides) = builder.finish();
+        assert_eq!(
+            overrides.keys().copied().collect::<std::collections::BTreeSet<_>>(),
+            [HISTORY_STORAGE_ADDRESS, BEACON_ROOTS_ADDRESS].into_iter().collect(),
+            "only the two system contracts"
+        );
+        for entry in overrides.values() {
+            assert_eq!(
+                (entry.balance, entry.nonce, &entry.code, &entry.state),
+                (None, None, &None, &None)
+            );
+        }
+        let history = overrides[&HISTORY_STORAGE_ADDRESS].state_diff.clone().unwrap();
+        let history_slot = B256::from(U256::from(9_999 % HISTORY_SERVE_WINDOW as u64));
+        assert_eq!(history, [(history_slot, parent_hash)].into_iter().collect());
+        let beacon = overrides[&BEACON_ROOTS_ADDRESS].state_diff.clone().unwrap();
+        let ts = header.timestamp % BEACON_ROOTS_HISTORY_BUFFER_LENGTH;
+        assert_eq!(
+            beacon,
+            [
+                (B256::from(U256::from(ts)), B256::from(U256::from(header.timestamp))),
+                (B256::from(U256::from(ts + BEACON_ROOTS_HISTORY_BUFFER_LENGTH)), root),
+            ]
+            .into_iter()
+            .collect(),
+            "the EIP-4788 slot holds the base slice's parent beacon block root"
+        );
+        // Mantle never deploys OP Canyon's create2 deployer.
+        let create2_deployer = address!("0x13b0D85CcB8bf860b6b79AF3029fCA081AE9beF2");
+        assert!(pre.account(&create2_deployer).is_none());
+    }
+
+    #[test]
+    fn the_hoodi_activation_block_writes_both_predeploys() {
+        let spec = Arc::clone(&mantle_reth_chainspec::MANTLE_HOODI);
+        let activation = alloy_op_hardforks::MANTLE_HOODI_BVM_UPGRADE_TIMESTAMP
+            .expect("Mantle Hoodi schedules HoodiBvmUpgrade");
+        assert_eq!(activation, 1_794_380_400);
+        let mut header = test_header(activation);
+        header.number = 1_000;
+        let (parent_hash, root) = (B256::repeat_byte(0x01), B256::repeat_byte(0x02));
+
+        let mut slice = SliceState::new(InMemoryDB::default());
+        let pre = pre_execution(&mut slice, Arc::clone(&spec), &header, parent_hash, Some(root))
+            .expect("pre-execution on Hoodi's activation block");
+        let reference = executor_pre_execution(
+            Arc::clone(&spec),
+            InMemoryDB::default(),
+            &header,
+            block_ctx(parent_hash, root),
+        );
+        assert_eq!(
+            crate::test_utils::normalized(pre.clone()),
+            crate::test_utils::normalized(reference.clone())
+        );
+
+        let changed: Vec<(Address, Bytes)> = reference
+            .state
+            .iter()
+            .filter(|(_, account)| account.is_contract_changed())
+            .map(|(address, account)| {
+                let info = account.info.as_ref().expect("a predeploy");
+                let code =
+                    info.code.clone().or_else(|| reference.bytecode(&info.code_hash)).unwrap();
+                (*address, code.original_bytes())
+            })
+            .collect();
+        assert_eq!(changed.len(), 2, "BVM_ETH and LegacyERC20MNT");
+        assert!(changed.iter().any(|(address, _)| *address == op_evm2::constants::BVM_ETH));
+
+        let mut builder = builder_over(Arc::clone(&spec), &mut slice.db, header);
+        builder.write_pre_execution_overrides(&pre).expect("pre-execution overrides");
+        let (_, _, overrides) = builder.finish();
+        let pending = crate::test_utils::pending_with(pre);
+        for (address, code) in changed {
+            assert!(!code.is_empty());
+            assert_eq!(pending.get_code(address), Some(code.clone()), "pending eth_getCode");
+            assert_eq!(overrides[&address].code, Some(code), "pending eth_call");
+        }
+    }
+
+    #[test]
+    fn deposit_receipt_matches_the_executor() {
+        let sender = address!("0x1234567890123456789012345678901234567890");
+        let header = test_header(POST_ARSIA_TIMESTAMP);
+        let with_nonce = || {
+            let mut db = InMemoryDB::default();
+            db.insert_account_info(
+                &sender,
+                AccountInfo { balance: U256::from(10u64.pow(18)), nonce: 5, ..Default::default() },
+            );
+            db
+        };
+
+        let mut db = with_nonce();
+        let mut builder = builder_over(chain_spec(), &mut db, header.clone());
+        let receipt = builder
+            .execute_transaction(0, create_deposit_tx(sender))
+            .expect("deposit")
+            .receipt
+            .inner
+            .inner
+            .receipt
+            .clone();
+
+        let mut db = with_nonce();
+        let mut executor = crate::test_utils::executor(&mut db, header);
+        executor.apply_pre_execution_changes().expect("pre-execution");
+        let outcome = executor
+            .execute_transaction_without_commit(&create_deposit_tx(sender))
+            .expect("deposit");
+        executor.commit_transaction(outcome).expect("commit");
+        let reference = executor.receipts().last().expect("a receipt").clone();
+
+        let (OpReceipt::Deposit(ours), OpReceipt::Deposit(theirs)) = (&receipt, &reference) else {
+            panic!("deposit receipts expected: {receipt:?} / {reference:?}");
+        };
+        assert_eq!(ours.deposit_nonce, Some(5));
+        assert_eq!(ours.deposit_nonce, theirs.deposit_nonce);
+        assert_eq!(ours.deposit_receipt_version, theirs.deposit_receipt_version);
+        assert_eq!(ours.inner.status, theirs.inner.status);
+        assert_eq!(
+            ours.inner.logs.iter().map(|log| &log.inner).collect::<Vec<_>>(),
+            theirs.inner.logs.iter().collect::<Vec<_>>()
+        );
+    }
+
+    /// An account a transaction only reads, absent before and after, leaves no override entry.
+    #[test]
+    fn an_account_only_read_leaves_no_override() {
+        let absent = Address::repeat_byte(0xab);
+        let reader = Address::repeat_byte(0xc0);
+        let mut db = funded_sender_db(Address::ZERO);
+        // PUSH20 absent BALANCE POP STOP
+        let mut code = vec![0x73];
+        code.extend_from_slice(absent.as_slice());
+        code.extend([0x31, 0x50, 0x00]);
+        let code = Bytecode::new_raw(code.into());
+        db.insert_account_info(
+            &reader,
+            AccountInfo { code_hash: code.hash_slow(), code: Some(code), ..Default::default() },
+        );
+        let mut builder = builder_over(chain_spec(), &mut db, test_header(POST_ARSIA_TIMESTAMP));
+        let executed = builder
+            .execute_transaction(
+                0,
+                legacy_tx(0, TxKind::Call(reader), 100_000, U256::ZERO, Bytes::new()),
+            )
+            .expect("call");
+        let read = changes_of(&executed.state, absent);
+        assert!(read.current.is_none() && !read.is_changed(), "loaded, absent, unchanged");
+
+        let (_, _, overrides) = builder.finish();
+        assert!(!overrides.contains_key(&absent), "{:?}", overrides.get(&absent));
+        assert!(!overrides.contains_key(&reader), "called, not changed");
+        assert!(overrides.contains_key(&Address::ZERO), "the sender changed");
+    }
+
+    /// Pre-execution that changes an account's code to bytecode the bundle does not hold is
+    /// refused instead of written as empty code.
+    #[test]
+    fn pre_execution_code_missing_from_the_bundle_is_refused() {
+        use evm2::block::bundle_state::{AccountStatus, BundleAccount};
+
+        let address = Address::repeat_byte(0x5a);
+        let mut pre = BundleState::default();
+        // As `BlockState` stores it: no code in the account, only its hash.
+        let info =
+            AccountInfo { code_hash: B256::repeat_byte(0x11), code: None, ..Default::default() };
+        pre.state.insert(
+            address,
+            BundleAccount::new(None, Some(info), Default::default(), AccountStatus::InMemoryChange),
+        );
+        let mut db = InMemoryDB::default();
+        let mut builder = builder_over(chain_spec(), &mut db, test_header(POST_ARSIA_TIMESTAMP));
+        let err = builder.write_pre_execution_overrides(&pre).expect_err("missing bytecode");
+        assert!(err.to_string().contains("does not hold"), "{err}");
     }
 }

@@ -19,9 +19,7 @@ use mantle_reth_preconf::{
     PreconfServiceBuilder, PreconfTxSet, admission::capacity_from_pool_config, bootstrap_whitelist,
     run_whitelist_watcher,
 };
-use mantle_reth_rpc_ext::{
-    MantleDebugTrace, MantleDebugTraceApiServer, MantleEthApiExtServer, MantleRpcExt,
-};
+use mantle_reth_rpc_ext::{MantleEthApiExtServer, MantleRpcExt};
 use op_alloy_consensus::OpTxEnvelope;
 use reth_evm::ConfigureEvm;
 use reth_node_api::{FullNodeComponents, PrimitivesTy, TxTy};
@@ -745,16 +743,6 @@ where
     // Override existing methods only on transports that enable the eth namespace.
     ctx.modules.add_or_replace_if_module_configured(RethRpcModule::Eth, mantle_ext.into_rpc())?;
 
-    // A transaction whose trace fails gets `{"error": …}` instead of failing the whole
-    // `debug_traceBlock*` call, as on op-geth. Only on transports that enable the debug
-    // namespace: `replace_configured` would add these methods to every transport.
-    let debug_trace = MantleDebugTrace::new(
-        ctx.registry.debug_api(),
-        ctx.registry.eth_api().clone(),
-        ctx.config().rpc.rpc_max_tracing_requests,
-    );
-    ctx.modules
-        .add_or_replace_if_module_configured(RethRpcModule::Debug, debug_trace.into_rpc())?;
     info!(target: "reth::cli", "Mantle RPC extensions registered");
 
     Ok(())

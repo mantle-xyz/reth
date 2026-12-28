@@ -10,15 +10,14 @@ use alloy_rpc_types_engine::PayloadId;
 use alloy_rpc_types_eth::{
     BlockTransactions, Filter, Header as RpcHeader, Log, Withdrawal, state::StateOverride,
 };
+use evm2::{block::BundleState, evm::PendingState as EvmState};
 use imbl::{HashMap, Vector};
 use mantle_reth_flashblocks_types::MantleFlashblockPayload;
 use op_alloy_network::Optimism;
 use op_alloy_rpc_types::{OpTransactionReceipt, Transaction};
 use op_alloy_rpc_types_engine::OpFlashblockPayloadBase;
-use op_revm::{L1BlockInfo as PendingL1BlockInfo, OpHaltReason};
-use reth_revm::db::BundleState;
+use op_evm2::{L1BlockInfo as PendingL1BlockInfo, OpTxResult};
 use reth_rpc_eth_api::RpcBlock;
-use revm::{context_interface::result::ExecutionResult, state::EvmState};
 
 use crate::{BuildError, StateProcessorError, TransactionWithLogs};
 
@@ -43,7 +42,7 @@ pub struct PendingBlocksBuilder {
     transaction_state: HashMap<B256, EvmState>,
     transaction_senders: HashMap<B256, Address>,
     state_overrides: Option<StateOverride>,
-    transaction_results: HashMap<B256, ExecutionResult<OpHaltReason>>,
+    transaction_results: HashMap<B256, OpTxResult>,
     execution_times: HashMap<B256, u128>,
 
     bundle_state: Option<Arc<BundleState>>,
@@ -228,11 +227,7 @@ impl PendingBlocksBuilder {
 
     /// Stores the execution result for a transaction.
     #[inline]
-    pub fn with_transaction_result(
-        &mut self,
-        hash: B256,
-        result: ExecutionResult<OpHaltReason>,
-    ) -> &Self {
+    pub fn with_transaction_result(&mut self, hash: B256, result: OpTxResult) -> &Self {
         self.transaction_results.insert(hash, result);
         self
     }
@@ -367,7 +362,7 @@ pub struct PendingBlocks {
     transaction_state: HashMap<B256, EvmState>,
     transaction_senders: HashMap<B256, Address>,
     state_overrides: Option<StateOverride>,
-    transaction_results: HashMap<B256, ExecutionResult<OpHaltReason>>,
+    transaction_results: HashMap<B256, OpTxResult>,
     execution_times: HashMap<B256, u128>,
 
     bundle_state: Arc<BundleState>,
@@ -610,7 +605,7 @@ impl PendingBlocks {
     }
 
     /// Returns the execution result for a transaction.
-    pub fn get_transaction_result(&self, tx_hash: &B256) -> Option<&ExecutionResult<OpHaltReason>> {
+    pub fn get_transaction_result(&self, tx_hash: &B256) -> Option<&OpTxResult> {
         self.transaction_results.get(tx_hash)
     }
 
@@ -829,15 +824,18 @@ mod tests {
     use alloy_consensus::{Eip658Value, Receipt, ReceiptWithBloom, Signed};
     use alloy_primitives::{Bloom, Bytes, Log as PrimitiveLog, LogData, Signature, TxKind};
     use alloy_rpc_types_eth::TransactionReceipt;
+    use evm2::{
+        block::bundle_state::{AccountStatus, BundleAccount, BundleBuilder},
+        bytecode::Bytecode,
+        evm::AccountInfo,
+    };
     use mantle_reth_flashblocks_types::MantleFlashblockMetadata;
     use op_alloy_consensus::{OpReceipt, OpTxEnvelope};
     use op_alloy_rpc_types::L1BlockInfo;
     use op_alloy_rpc_types_engine::{OpFlashblockPayloadBase, OpFlashblockPayloadDelta};
-    use revm::state::{AccountInfo, Bytecode};
-    use revm_database::states::{AccountStatus, BundleAccount, BundleBuilder};
 
-    // `HashMap` in this module is `imbl`'s; revm's bundle types want alloy's.
-    use alloy_primitives::map::HashMap as RevmMap;
+    // `HashMap` in this module is `imbl`'s; evm2's bundle types want alloy's.
+    use alloy_primitives::map::U256Map as RevmMap;
 
     use super::*;
 
@@ -1529,7 +1527,7 @@ mod tests {
         let address = Address::with_last_byte(0x11);
         let bundle = bundle_with_account(
             address,
-            Some(AccountInfo::from_bytecode(test_bytecode())),
+            Some(AccountInfo::default().with_nonce(1).with_code(test_bytecode())),
             AccountStatus::InMemoryChange,
         );
 

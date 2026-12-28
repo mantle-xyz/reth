@@ -8,6 +8,7 @@ pub mod transaction;
 
 mod block;
 mod call;
+pub use call::mantle_estimate;
 mod memory_overlay;
 mod pending_block;
 pub use pending_block::OpPendingEnvBuilder;

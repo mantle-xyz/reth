@@ -88,10 +88,9 @@ macro_rules! install_proofs_history {
                     ctx.node().task_executor().clone(),
                     ctx.node().evm_config().clone(),
                 );
-                // After the Mantle hook: the sidecar's getProof (window-aware) must win over the
-                // Mantle stock-path getProof, so these calls run last. The debug overrides only go
-                // where the debug namespace is enabled: `replace_configured` would add them to
-                // every transport.
+                // After the Mantle hook: the sidecar's overrides go on last, so that they win over
+                // methods of the same name. The debug overrides only go where the debug namespace
+                // is enabled: `replace_configured` would add them to every transport.
                 ctx.modules.replace_configured(api_ext.into_rpc())?;
                 ctx.modules.add_or_replace_if_module_configured(
                     reth_rpc_builder::RethRpcModule::Debug,

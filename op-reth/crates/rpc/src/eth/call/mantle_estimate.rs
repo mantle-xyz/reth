@@ -6,7 +6,6 @@
 //! charges for, and from Arsia also counts the L1 data fee and the operator fee. These checks run
 //! before and after upstream's estimate, which needs no copy.
 
-use crate::OpEthApiError;
 use alloy_consensus::{BlockHeader, SignableTransaction, TxEip1559};
 use alloy_eips::{BlockId, eip2718::Encodable2718};
 use alloy_primitives::{Address, Signature, TxKind, U256};
@@ -26,21 +25,23 @@ use reth_storage_api::{BlockReaderIdExt, StateProvider, errors::ProviderResult};
 
 /// The highest price per gas that `request` agrees to pay, or `None` if it names none. Without one,
 /// op-geth estimates without looking at the balance.
-pub(super) fn fee_cap(request: &TransactionRequest) -> Option<u128> {
+pub fn fee_cap(request: &TransactionRequest) -> Option<u128> {
     request.max_fee_per_gas.or(request.gas_price).filter(|fee_cap| *fee_cap != 0)
 }
 
 /// What the caller's balance has to cover, read from the state that the estimate runs on.
 #[derive(Debug)]
-pub(super) struct Funds {
-    pub(super) caller: Address,
-    pub(super) balance: U256,
+pub struct Funds {
+    /// The caller, `from` or the zero address.
+    pub caller: Address,
+    /// The caller's balance, as the request overrides it or as the state holds it.
+    pub balance: U256,
     /// The gas limit of the block. `None` if there is no such block, as for `pending` between
     /// blocks.
-    pub(super) block_gas_limit: Option<u64>,
+    pub block_gas_limit: Option<u64>,
     /// The L1 fee parameters with the token ratio, and the block's timestamp. `None` before Arsia,
     /// and for a block without an L1 info transaction, such as genesis.
-    pub(super) l1_fees: Option<(L1BlockInfo, u64)>,
+    pub l1_fees: Option<(L1BlockInfo, u64)>,
 }
 
 impl Funds {
@@ -77,7 +78,7 @@ impl Funds {
 
     /// The most gas that the caller can buy at `fee_cap`, after `value`. Fails if it cannot pay
     /// `value`, or not even the gas of the cheapest transaction.
-    pub(super) fn gas_allowance(
+    pub fn gas_allowance(
         &self,
         request: &TransactionRequest,
         fee_cap: u128,
@@ -107,7 +108,7 @@ impl Funds {
 
     /// Checks that the balance covers the estimated `gas_limit` at `fee_cap`, the value, the L1
     /// data fee and the operator fee, as op-geth's `mantleArsiaCheckFunds`.
-    pub(super) fn check_estimate(
+    pub fn check_estimate(
         &self,
         request: &TransactionRequest,
         fee_cap: u128,
@@ -134,7 +135,7 @@ impl Funds {
 /// A `gas` that no transaction can run with is ignored, as in op-geth. `allowance` only replaces it
 /// if it is lower than the gas the search would start from, `gas` or `gas_cap`: with an explicit
 /// `gas`, upstream runs a call that reverts a second time.
-pub(super) fn limit_gas(request: &mut TransactionRequest, allowance: Option<u64>, gas_cap: u64) {
+pub fn limit_gas(request: &mut TransactionRequest, allowance: Option<u64>, gas_cap: u64) {
     request.gas = request.gas.filter(|gas| *gas >= MIN_TRANSACTION_GAS);
     // Zero means no cap.
     let gas_cap = if gas_cap == 0 { u64::MAX } else { gas_cap };
@@ -147,7 +148,7 @@ pub(super) fn limit_gas(request: &mut TransactionRequest, allowance: Option<u64>
 
 /// Reports a call that runs out of gas at the highest gas of the search as op-geth does, `gas
 /// required exceeds allowance`. Upstream reports `out of gas`, with another error code.
-pub(super) fn out_of_gas_as_op_geth(err: OpEthApiError) -> OpEthApiError {
+pub fn out_of_gas_as_op_geth<E: AsEthApiError + From<EthApiError>>(err: E) -> E {
     match err.as_err() {
         Some(EthApiError::InvalidTransaction(
             RpcInvalidTransactionError::BasicOutOfGas(gas_limit) |
