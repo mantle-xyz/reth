@@ -43,7 +43,7 @@ use reth_evm::{
     },
 };
 use reth_execution_types::{BlockExecutionOutput, BlockExecutionResult, ChangedAccount};
-use reth_optimism_evm::{ConfigurePostExecEvm, OpNextBlockEnvAttributes};
+use reth_optimism_evm::{ConfigurePostExecEvm, OpNextBlockEnvAttributes, PostExecMode};
 use reth_optimism_forks::OpHardforks;
 use reth_optimism_node::OpBuiltPayload;
 use reth_optimism_payload_builder::{
@@ -623,6 +623,53 @@ fn preconf_admission(
     Admission::Admit
 }
 
+/// The block gas the preconf admission gate counts as already used: the
+/// pre-refund total (`cumulative_evm_gas_used`), not the canonical one.
+///
+/// The block executor checks each transaction's gas limit against the gas the
+/// EVM actually burned (`TransactionGasLimitMoreThanAvailableBlockGas`), and
+/// the pool arm's `is_tx_over_limits` reads the same counter. Gating preconf
+/// transactions on the post-refund total would let one through that the
+/// executor then fails as fatal. With no post-execution refund (Mantle today)
+/// the two totals are equal.
+fn block_gas_used_for_admission<T>(info: &ExecutionInfo<T>) -> u64 {
+    info.cumulative_evm_gas_used
+}
+
+/// The block-capacity verdict for one preconf transaction, read from the
+/// block's running totals in `info`: [`preconf_admission`] (DA and gas, the gas
+/// counted by [`block_gas_used_for_admission`]), the RLP budget, then
+/// [`with_uncompressed_cap`].
+fn block_capacity_admission<T>(
+    info: &ExecutionInfo<T>,
+    tx_da: u64,
+    tx_gas: u64,
+    tx_rlp_length: usize,
+    tx_uncompressed: u64,
+    limits: BuildConstraints,
+    source: PreconfSource,
+) -> Admission {
+    let da_used = info.cumulative_da_bytes_used;
+    let gas_used = block_gas_used_for_admission(info);
+    let admission = combined_preconf_admission(
+        preconf_admission(tx_da, tx_gas, da_used, gas_used, limits, source),
+        // Constant `true` for the SDM refund flag, for the same reason the
+        // matching `record_transaction` in `apply_preconf_with_da` uses one: a
+        // preconf transaction is an `alloy_consensus::TxEnvelope`, which has no
+        // deposit and no post-exec variant.
+        info.block_size.admission(tx_rlp_length, true),
+        tx_rlp_length,
+        source,
+    );
+    with_uncompressed_cap(
+        admission,
+        tx_uncompressed,
+        info.cumulative_uncompressed_bytes,
+        limits.max_uncompressed_block_size,
+        source,
+    )
+}
+
 /// Compose the existing DA/gas verdict with the shared RLP budget before dispatch.
 fn combined_preconf_admission(
     da_gas_admission: Admission,
@@ -687,6 +734,17 @@ fn with_uncompressed_cap(
     admission
 }
 
+/// The transaction has executed but its receipt's L1 fee fields cannot be
+/// computed: abort the build rather than end the commitment, since the failure
+/// says nothing about the transaction. The commitment stays `Waiting` for the
+/// next build.
+fn receipt_l1_fields_failed<E>(error: E) -> ApplyError
+where
+    E: core::error::Error + Send + Sync + 'static,
+{
+    ApplyError::Fatal(PayloadBuilderError::other(error))
+}
+
 /// Apply a preconf tx and fold its gas, DA footprint, uncompressed size **and
 /// priority fee** into `info` so the pool best-tx arm (which reads
 /// `info.cumulative_evm_gas_used` / `info.cumulative_da_bytes_used` /
@@ -737,7 +795,7 @@ where
     receipt.l1_fields =
         reth_optimism_rpc::eth::OpReceiptFieldsBuilder::new(limits.timestamp, height)
             .l1_block_info(l1_ctx.chain_spec, recovered.inner(), &mut l1_ctx.l1_block_info)
-            .map_err(|e| ApplyError::Fatal(PayloadBuilderError::other(e)))?
+            .map_err(receipt_l1_fields_failed)?
             // `opGasRefund` is left unset here. The pre-refund figure is now in
             // hand (`evm_gas_used` above), so this is a deliberate omission and
             // not a missing input — populating the field belongs with the rest
@@ -1056,25 +1114,15 @@ where
         }
     }
 
-    // (3) Block-capacity admission. Reads are `u64` copies → the immutable
-    // borrow of `*info` ends before the `&mut info` closure below.
-    let da_used = info.cumulative_da_bytes_used;
-    let gas_used = info.cumulative_gas_used;
-    let admission = combined_preconf_admission(
-        preconf_admission(tx_da, tx_gas, da_used, gas_used, limits, source),
-        // Constant `true` for the SDM refund flag, for the same reason the
-        // matching `record_transaction` in `apply_preconf_with_da` uses one:
-        // `entry.tx` is an `alloy_consensus::TxEnvelope`, which has no deposit
-        // and no post-exec variant.
-        info.block_size.admission(tx_rlp_length, true),
+    // (3) Block-capacity admission. It returns an owned verdict, so the
+    // immutable borrow of `*info` ends before the `&mut info` closure below.
+    let admission = block_capacity_admission(
+        info,
+        tx_da,
+        tx_gas,
         tx_rlp_length,
-        source,
-    );
-    let admission = with_uncompressed_cap(
-        admission,
         tx_uncompressed,
-        info.cumulative_uncompressed_bytes,
-        limits.max_uncompressed_block_size,
+        limits,
         source,
     );
     admission.record_rejection_metrics();
@@ -1413,11 +1461,15 @@ where
     let Some(ticket) = pacer.reserve(tx.gas_limit(), tx_da_size) else {
         // Too big for what is left of this slice's allowance. Skipped rather
         // than treated as the end of the arm: stopping here would hold back
-        // every smaller transaction behind it for the rest of the tick, and a
-        // transaction declaring more gas than one slice's whole allowance would
-        // hold them back for the rest of the block. The iterator is rebuilt at
-        // the next boundary, so the skip lasts one slice and this transaction
-        // gets another chance against a larger allowance.
+        // every smaller transaction behind it for the rest of the tick. The
+        // iterator is rebuilt at the next boundary, so this transaction gets
+        // another chance against a larger allowance. One declaring more than a
+        // whole slice's share is not skipped for that alone: the pacer lets it
+        // borrow ahead of later slices, since otherwise every cheaper
+        // transaction would spend the allowance first and could keep it out of
+        // a block that had room for it. Once this slice has skipped anything,
+        // nothing after it may borrow, so a lower-tip transaction cannot jump
+        // the one skipped here.
         //
         // The one rejection slicing introduces, and the one to watch: a rate
         // that climbs means the per-slice allowance is holding transactions
@@ -1426,6 +1478,13 @@ where
         best_txs.mark_invalid(tx.signer(), tx.nonce());
         return Ok(BestTxStep::Continue);
     };
+    if ticket.borrowed() {
+        // Admitted past this slice's allowance. Watch it alongside the
+        // declared gas of what lands: a rate that climbs with declarations
+        // just above one slice's share means senders are inflating gas limits
+        // to jump the slice.
+        metrics::counter!("flashblocks.slice_borrow_total").increment(1);
+    }
 
     let recovered = tx.clone();
     let mut evm_gas_used = 0u64;
@@ -2025,7 +2084,8 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
     ///
     ///    On every path, a [`PreconfSource::Replay`] entry runs only while this build's parent is
     ///    on the canonical chain; otherwise the build abandons itself (`ReplayParentCheck`).
-    /// 5. **Stage 4** — SDM post-exec refund tx (only when `ctx.sdm_production_enabled()`).
+    /// 5. **Stage 4** — SDM post-exec refund tx (only when `post_exec_mode` is `Produce`; the mode
+    ///    is read once, at Stage 1, and shared with the block-size budget).
     /// 6. **Stage 5** — `builder.finish` → seal + wrap into `OpBuiltPayload`.
     ///
     /// Both preconf-tx and best-tx apply into the same in-flight state,
@@ -2101,7 +2161,15 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
         let state_provider_for_db = self.client.state_by_block_hash(parent_hash)?;
         let state_db = StateProviderDatabase::new(state_provider_for_db.into_evm_state_provider());
         // ── Stage 1: pre-execution changes ─────────────────────────────
-        let mut builder = ctx.block_builder(state_db)?;
+        // Snapshot the post-exec mode once for the whole build. The operator opt-in behind
+        // `sdm_production_enabled` can change at runtime (admin RPC); reading it again for the
+        // size budget or for the Stage 4 append could disagree with the mode the EVM was built
+        // in, leaving a block whose refunded state has no matching post-exec transaction (or
+        // the other way round). `Verify` (a derivation build re-executing the post-exec
+        // transaction the attributes carry) and `Disabled` both mean "do not produce".
+        let post_exec_mode = ctx.post_exec_mode()?;
+        let produce_post_exec = matches!(post_exec_mode, PostExecMode::Produce);
+        let mut builder = ctx.block_builder_with_mode(state_db, post_exec_mode)?;
         builder.apply_pre_execution_changes().map_err(|err| {
             warn!(
                 target: "mantle::preconf::payload_builder",
@@ -2166,7 +2234,7 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
                 ctx.chain_spec.is_mantle(),
                 ctx.chain_spec.is_osaka_active_at_timestamp(ctx.attributes().timestamp()),
                 ctx.parent().number().saturating_add(1),
-                ctx.sdm_production_enabled(),
+                produce_post_exec,
             ),
         )?;
 
@@ -2721,7 +2789,7 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
         // `take_post_exec_entries` collects entries from ALL prior applies
         // uniformly (sequencer / pool / preconf) — preconf-tx contributions
         // are automatically included, no special handling needed.
-        if ctx.sdm_production_enabled() {
+        if produce_post_exec {
             let block_number = builder.evm_env().block_env().number.saturating_to();
             let entries = builder.executor_mut().take_post_exec_entries();
             try_include_post_exec_tx::<OpTransactionSigned, _>(block_number, entries, |tx| {
@@ -3792,6 +3860,349 @@ mod tests {
 
         state.last_sent = None;
         assert_eq!(state.sealed_link(hash), None);
+    }
+
+    /// The pool arm tells a nonce that is already used from other refusals by
+    /// `is_nonce_too_low` (it does not mark such a transaction invalid in the
+    /// pool). The executor's invalid-transaction error has to answer it: only
+    /// for a nonce below the sender's.
+    #[test]
+    fn a_nonce_already_used_is_told_apart_from_other_refusals() {
+        use evm2::{block::ethereum::execution::map_transaction_error, registry::HandlerError};
+        let is_nonce_too_low = |expected, got| match map_transaction_error(
+            HandlerError::InvalidNonce { expected, got },
+            B256::ZERO,
+        ) {
+            BlockExecutionError::Validation(BlockValidationError::InvalidTx { error, .. }) => {
+                error.is_nonce_too_low()
+            }
+            other => panic!("not an invalid transaction: {other:?}"),
+        };
+        assert!(is_nonce_too_low(2, 1));
+        assert!(!is_nonce_too_low(2, 3));
+    }
+
+    /// A transaction that burned 100,000 gas and was refunded 50,000 after
+    /// execution, in a block whose limit is 150,000. There is no
+    /// post-execution refund on Mantle, so the refund is set up in the
+    /// counters rather than by a transaction.
+    fn refunded_block() -> (ExecutionInfo<OpTransactionSigned>, BuildConstraints) {
+        let mut info = ExecutionInfo::<OpTransactionSigned>::default();
+        info.accumulate_gas(50_000, 100_000);
+        let limits = BuildConstraints { block_gas_limit: 150_000, ..da_limits(None, None, None) };
+        (info, limits)
+    }
+
+    /// The preconf admission gate counts the gas the block has burned before
+    /// refunds, as the block executor does. Counting the refunded total
+    /// (50,000 + 60,000 ≤ 150,000) would let the transaction through and the
+    /// executor would then fail the build. Goes through
+    /// `block_capacity_admission`, the function `admit_and_dispatch` calls, so
+    /// it fails if that reads the wrong counter.
+    #[test]
+    fn the_admission_gate_counts_gas_before_the_refund() {
+        let (info, limits) = refunded_block();
+        assert_eq!(block_gas_used_for_admission(&info), 100_000);
+        let admission =
+            |source| block_capacity_admission(&info, 0, 60_000, 100, 100, limits, source);
+        match admission(PreconfSource::Rpc) {
+            Admission::Reject(PreconfError::BuilderRejected(reason)) => {
+                assert_eq!(
+                    reason,
+                    "block gas headroom exhausted: used 100000, need 60000, block limit 150000"
+                );
+            }
+            other => panic!("expected a rejection, got {other:?}"),
+        }
+        assert!(matches!(admission(PreconfSource::Replay), Admission::Defer));
+        // The same transaction fits once the block has burned 50,000 less.
+        let mut fits = ExecutionInfo::<OpTransactionSigned>::default();
+        fits.accumulate_gas(50_000, 50_000);
+        assert!(matches!(
+            block_capacity_admission(&fits, 0, 60_000, 100, 100, limits, PreconfSource::Rpc),
+            Admission::Admit
+        ));
+    }
+
+    /// The pool arm's gate, upstream's `is_tx_over_limits`, counts the same
+    /// way. Pinned here because the preconf gate is meant to agree with it.
+    #[test]
+    fn the_pool_gate_counts_gas_before_the_refund() {
+        let (info, limits) = refunded_block();
+        assert!(info.is_tx_over_limits(
+            0,
+            limits.block_gas_limit,
+            None,
+            None,
+            60_000,
+            None,
+            0,
+            None
+        ));
+        assert!(!info.is_tx_over_limits(
+            0,
+            limits.block_gas_limit,
+            None,
+            None,
+            50_000,
+            None,
+            0,
+            None
+        ));
+    }
+
+    /// A preconf apply against the real op-evm2 block executor on Mantle
+    /// mainnet after Arsia.
+    mod on_mantle {
+        use super::*;
+        use alloy_consensus::{Header, SignableTransaction, TxEip1559, TxEip4844};
+        use alloy_eips::eip1559::BaseFeeParams;
+        use alloy_primitives::{B64, TxKind};
+        use alloy_signer::SignerSync;
+        use alloy_signer_local::PrivateKeySigner;
+        use mantle_reth_chainspec::MANTLE_MAINNET;
+        use op_alloy_consensus::encode_jovian_extra_data;
+        use reth_basic_payload_builder::PayloadConfig;
+        use reth_optimism_chainspec::OpChainSpec;
+        use reth_optimism_evm::OpEvmConfig;
+        use reth_optimism_payload_builder::OpPayloadBuilderAttributes;
+        use reth_primitives_traits::SealedHeader;
+        use reth_provider::{
+            ProviderResult,
+            test_utils::{ExtendedAccount, MockEthProvider},
+        };
+        use reth_storage_api::EvmStateProvider;
+
+        const TIMESTAMP: u64 = 1_779_097_608;
+        const BASE_FEE: u64 = 20_000_000;
+        const GAS_LIMIT: u64 = 60_000_000;
+
+        fn ctx() -> OpPayloadBuilderCtx<OpEvmConfig> {
+            let parent = SealedHeader::seal_slow(Header {
+                number: 95_483_647,
+                timestamp: TIMESTAMP - 2,
+                gas_limit: GAS_LIMIT,
+                base_fee_per_gas: Some(BASE_FEE),
+                excess_blob_gas: Some(0),
+                blob_gas_used: Some(0),
+                parent_beacon_block_root: Some(B256::ZERO),
+                extra_data: encode_jovian_extra_data(
+                    B64::ZERO,
+                    BaseFeeParams::optimism(),
+                    BASE_FEE,
+                )
+                .expect("valid parameters"),
+                ..Default::default()
+            });
+            let attributes = OpPayloadBuilderAttributes {
+                timestamp: TIMESTAMP,
+                gas_limit: Some(GAS_LIMIT),
+                eip_1559_params: Some(B64::ZERO),
+                min_base_fee: Some(BASE_FEE),
+                parent_beacon_block_root: Some(B256::ZERO),
+                ..Default::default()
+            };
+            OpPayloadBuilderCtx {
+                evm_config: OpEvmConfig::optimism(MANTLE_MAINNET.clone()),
+                builder_config: OpBuilderConfig::default(),
+                chain_spec: MANTLE_MAINNET.clone(),
+                config: PayloadConfig {
+                    parent_header: Arc::new(parent),
+                    parent_block_info: None,
+                    payload_id: attributes.id,
+                    attributes,
+                },
+                cancel: Default::default(),
+                best_payload: None,
+            }
+        }
+
+        fn alice() -> PrivateKeySigner {
+            PrivateKeySigner::from_bytes(&B256::repeat_byte(1)).expect("a valid key")
+        }
+
+        fn state() -> MockEthProvider<OpPrimitives, OpChainSpec> {
+            let state = MockEthProvider::<OpPrimitives>::new()
+                .with_chain_spec(MANTLE_MAINNET.as_ref().clone());
+            state.add_account(
+                alice().address(),
+                ExtendedAccount::new(0, U256::from(10u128.pow(21))),
+            );
+            state
+        }
+
+        fn transfer() -> TxEip1559 {
+            TxEip1559 {
+                chain_id: MANTLE_MAINNET.chain.id(),
+                gas_limit: 21_000,
+                max_fee_per_gas: u128::from(BASE_FEE) * 10,
+                max_priority_fee_per_gas: 1_000,
+                to: TxKind::Call(Address::repeat_byte(0x22)),
+                value: U256::from(1),
+                ..Default::default()
+            }
+        }
+
+        fn signed(tx: TxEip1559) -> TxEnvelope {
+            let signature = alice().sign_hash_sync(&tx.signature_hash()).expect("signs");
+            tx.into_signed(signature).into()
+        }
+
+        fn limits() -> BuildConstraints {
+            BuildConstraints {
+                block_gas_limit: GAS_LIMIT,
+                block_da_limit: None,
+                tx_da_limit: None,
+                da_footprint_gas_scalar: None,
+                base_fee: BASE_FEE,
+                predicted_height: 95_483_648,
+                timestamp: TIMESTAMP,
+                max_uncompressed_block_size: None,
+            }
+        }
+
+        /// `apply_preconf_with_da` on `tx`, against a block builder over `db`.
+        fn apply<DB: reth_evm::Database>(
+            db: DB,
+            tx: TxEnvelope,
+        ) -> (Result<PreconfReceipt, ApplyError>, ExecutionInfo<OpTransactionSigned>, usize)
+        {
+            let ctx = ctx();
+            let mut builder = ctx.block_builder(db).expect("block builder can be created");
+            let mut info = ExecutionInfo::<OpTransactionSigned>::default();
+            let mut l1_ctx =
+                L1FeeCtx { chain_spec: MANTLE_MAINNET.as_ref(), l1_block_info: Default::default() };
+            let hash = *tx.tx_hash();
+            let rlp_length = tx.length();
+            let result = apply_preconf_with_da(
+                &mut builder,
+                &mut info,
+                &PreconfTxSet::new(8),
+                limits(),
+                &mut l1_ctx,
+                Arc::new(tx),
+                rlp_length,
+                hash,
+                limits().predicted_height,
+            );
+            let receipts = builder.executor().receipts().len();
+            (result, info, receipts)
+        }
+
+        /// Both gas counters move by what the transaction used: the canonical
+        /// one the receipts are built from, and the pre-refund one the block
+        /// gas limit is enforced against. Without a post-execution refund they
+        /// are equal.
+        #[test]
+        fn apply_folds_both_gas_figures() {
+            let state = state();
+            let db = StateProviderDatabase::new((&state).into_evm_state_provider());
+            let (result, info, receipts) = apply(db, signed(transfer()));
+            let receipt = result.expect("the transfer applies");
+            assert_eq!(receipt.gas_used, 21_000);
+            assert_eq!(receipts, 1);
+            assert_eq!(info.cumulative_gas_used, 21_000);
+            assert_eq!(info.cumulative_evm_gas_used, 21_000);
+        }
+
+        /// A queued envelope that cannot become a block transaction, or whose
+        /// signer cannot be recovered, can never land: it ends its commitment,
+        /// and the executor never sees it.
+        #[test]
+        fn an_envelope_that_cannot_be_converted_is_rejected() {
+            let blob: TxEnvelope = TxEip4844 {
+                chain_id: MANTLE_MAINNET.chain.id(),
+                gas_limit: 21_000,
+                max_fee_per_gas: u128::from(BASE_FEE) * 10,
+                ..Default::default()
+            }
+            .into_signed(alloy_primitives::Signature::test_signature())
+            .into();
+            let unsigned: TxEnvelope = transfer()
+                .into_signed(alloy_primitives::Signature::new(U256::ZERO, U256::ZERO, false))
+                .into();
+            for (tx, reason) in [
+                (blob, "TxEnvelope → OpTransactionSigned conversion failed"),
+                (unsigned, "ec-recover failed for preconf tx"),
+            ] {
+                let state = state();
+                let db = StateProviderDatabase::new((&state).into_evm_state_provider());
+                let (result, info, receipts) = apply(db, tx);
+                match result {
+                    Err(ApplyError::Rejected(BuilderRejected::Other(message))) => {
+                        assert_eq!(message, reason);
+                    }
+                    other => panic!("expected a rejection, got {other:?}"),
+                }
+                assert_eq!(receipts, 0);
+                assert_eq!(info.cumulative_gas_used, 0);
+            }
+        }
+
+        /// The state of [`state`], except that reading the gas oracle's storage
+        /// fails as a node's database can.
+        struct UnreadableGasOracle<P>(P);
+
+        impl<P: EvmStateProvider> EvmStateProvider for UnreadableGasOracle<P> {
+            fn basic_account(
+                &self,
+                address: &Address,
+            ) -> ProviderResult<Option<reth_primitives_traits::Account>> {
+                self.0.basic_account(address)
+            }
+
+            fn block_hash(&self, number: u64) -> ProviderResult<Option<B256>> {
+                self.0.block_hash(number)
+            }
+
+            fn bytecode_by_hash(
+                &self,
+                code_hash: &B256,
+            ) -> ProviderResult<Option<reth_primitives_traits::Bytecode>> {
+                self.0.bytecode_by_hash(code_hash)
+            }
+
+            fn storage(&self, account: Address, key: B256) -> ProviderResult<Option<U256>> {
+                if account == GAS_ORACLE_CONTRACT {
+                    return Err(reth_provider::ProviderError::StateAtBlockPruned(0));
+                }
+                self.0.storage(account, key)
+            }
+        }
+
+        /// The token ratio is read before every preconf transaction. A failed
+        /// read says nothing about the transaction, so it aborts the build and
+        /// the commitment waits for the next one; nothing is executed.
+        #[test]
+        fn a_token_ratio_read_failure_is_fatal() {
+            let state = state();
+            let db =
+                StateProviderDatabase::new(UnreadableGasOracle((&state).into_evm_state_provider()));
+            let (result, info, receipts) = apply(db, signed(transfer()));
+            match result {
+                Err(ApplyError::Fatal(error)) => {
+                    assert!(error.to_string().contains("reading token ratio"), "{error}");
+                }
+                other => panic!("expected a fatal error, got {other:?}"),
+            }
+            assert_eq!(receipts, 0);
+            assert_eq!(info.cumulative_gas_used, 0);
+        }
+
+        /// The L1 fee fields of a receipt cannot fail to compute with op-evm2's
+        /// `L1BlockInfo`, so the mapping of such a failure is tested on its own:
+        /// it aborts the build rather than ending the commitment.
+        #[test]
+        fn a_receipt_l1_field_failure_is_fatal() {
+            use reth_optimism_rpc::error::OpEthApiError;
+            for error in [OpEthApiError::L1BlockFeeError, OpEthApiError::L1BlockGasError] {
+                let shown = error.to_string();
+                match receipt_l1_fields_failed(error) {
+                    ApplyError::Fatal(fatal) => assert!(fatal.to_string().contains(&shown)),
+                    ApplyError::Rejected(rejected) => panic!("rejected: {rejected:?}"),
+                }
+            }
+        }
     }
 
     /// The miner fee a pool transaction contributes to `total_fees` comes from
