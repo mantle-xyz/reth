@@ -3,6 +3,7 @@
 use crate::helpers::{mantle_payload_attributes, with_configured_mantle_node_rpc_opts};
 use alloy_genesis::Genesis;
 use alloy_json_rpc::RpcError;
+use alloy_rlp::Encodable;
 use jsonrpsee::{
     server::{RpcModule, Server, ServerHandle},
     types::ErrorObjectOwned,
@@ -23,6 +24,7 @@ const HISTORY_FILTER: &str = "0xf11e7";
 const OLD_BLOCK: &str = "0x5352a66"; // C - 1
 const LOCAL_BLOCK: &str = "0x5352a67"; // C = 87,370,343
 const NEXT_BLOCK: &str = "0x5352a68"; // C + 1
+const ADDRESS: &str = "0x4200000000000000000000000000000000000015";
 type Requests = Arc<Mutex<Vec<Vec<Value>>>>;
 
 /// Starts a history endpoint that records the params of every call it answers.
@@ -232,6 +234,128 @@ async fn historical_rpc_cutoff_http_and_ws() {
     .await;
     history.stop().unwrap();
     history.stopped().await;
+}
+
+/// Requests are forwarded only from a transport that serves their method: HTTP enables `eth` and
+/// `debug`, WS only the namespaces of each case.
+#[tokio::test]
+async fn historical_rpc_follows_the_transport_s_namespaces() {
+    let hash = alloy_primitives::B256::ZERO;
+    let mut old_block = Vec::new();
+    alloy_consensus::Block::<alloy_consensus::TxEnvelope>::new(
+        alloy_consensus::Header { number: 1, ..Default::default() },
+        Default::default(),
+    )
+    .encode(&mut old_block);
+    let old_block = alloy_primitives::Bytes::from(old_block);
+    let calls = [
+        ("eth_getBlockByNumber", json!([OLD_BLOCK, false])),
+        ("eth_getBlockByHash", json!([hash, false])),
+        ("eth_getBlockReceipts", json!([OLD_BLOCK])),
+        ("eth_getHeaderByNumber", json!([OLD_BLOCK])),
+        ("eth_getHeaderByHash", json!([hash])),
+        ("eth_getBlockTransactionCountByNumber", json!([OLD_BLOCK])),
+        ("eth_getBlockTransactionCountByHash", json!([hash])),
+        ("eth_getUncleCountByBlockNumber", json!([OLD_BLOCK])),
+        ("eth_getUncleCountByBlockHash", json!([hash])),
+        ("eth_getUncleByBlockNumberAndIndex", json!([OLD_BLOCK, "0x0"])),
+        ("eth_getUncleByBlockHashAndIndex", json!([hash, "0x0"])),
+        ("eth_getTransactionByBlockNumberAndIndex", json!([OLD_BLOCK, "0x0"])),
+        ("eth_getTransactionByBlockHashAndIndex", json!([hash, "0x0"])),
+        ("eth_getRawTransactionByBlockNumberAndIndex", json!([OLD_BLOCK, "0x0"])),
+        ("eth_getRawTransactionByBlockHashAndIndex", json!([hash, "0x0"])),
+        ("eth_getTransactionByHash", json!([hash])),
+        ("eth_getTransactionReceipt", json!([hash])),
+        ("eth_getRawTransactionByHash", json!([hash])),
+        ("eth_getBalance", json!([ADDRESS, OLD_BLOCK])),
+        ("eth_getCode", json!([ADDRESS, OLD_BLOCK])),
+        ("eth_getTransactionCount", json!([ADDRESS, OLD_BLOCK])),
+        ("eth_call", json!([{}, OLD_BLOCK])),
+        ("eth_estimateGas", json!([{}, OLD_BLOCK])),
+        ("eth_createAccessList", json!([{}, OLD_BLOCK])),
+        ("eth_simulateV1", json!([{ "blockStateCalls": [] }, OLD_BLOCK])),
+        ("eth_getStorageAt", json!([ADDRESS, "0x0", OLD_BLOCK])),
+        ("eth_getProof", json!([ADDRESS, [], OLD_BLOCK])),
+        ("eth_getStorageValues", json!([{}, OLD_BLOCK])),
+        ("eth_estimateTotalFee", json!([{}, OLD_BLOCK])),
+        ("eth_feeHistory", json!(["0x1", OLD_BLOCK, []])),
+        ("eth_getLogs", json!([{ "fromBlock": OLD_BLOCK, "toBlock": OLD_BLOCK }])),
+        ("eth_newFilter", json!([{ "fromBlock": OLD_BLOCK }])),
+        ("debug_traceTransaction", json!([hash])),
+        ("debug_getRawTransaction", json!([hash])),
+        ("debug_traceBlockByNumber", json!([OLD_BLOCK])),
+        ("debug_traceBlockByHash", json!([hash])),
+        ("debug_traceBlock", json!([old_block])),
+        ("debug_traceCall", json!([{}, OLD_BLOCK])),
+        ("debug_getRawHeader", json!([OLD_BLOCK])),
+        ("debug_getRawBlock", json!([OLD_BLOCK])),
+        ("debug_getRawReceipts", json!([OLD_BLOCK])),
+        ("debug_storageRangeAt", json!([hash, 0, ADDRESS, "0x", 1])),
+        ("debug_intermediateRoots", json!([hash])),
+        ("debug_getModifiedAccountsByHash", json!([hash])),
+        ("debug_getModifiedAccountsByNumber", json!([1])),
+        ("debug_printBlock", json!([1])),
+        ("debug_dumpBlock", json!([OLD_BLOCK])),
+        ("debug_accountRange", json!([OLD_BLOCK, "0x", 1, true, true, true])),
+        ("debug_executionWitness", json!([OLD_BLOCK])),
+    ];
+    // One of the two namespaces, and neither.
+    for ws_api in ["eth", "web3"] {
+        let requests = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let server = Server::builder().build("127.0.0.1:0").await.unwrap();
+        let history_url = format!("http://{}", server.local_addr().unwrap());
+        let mut module = RpcModule::new(requests.clone());
+        for (method, _) in &calls {
+            let method = *method;
+            module
+                .register_method(method, move |_, requests| {
+                    requests.lock().unwrap().push(method);
+                    HISTORY_FILTER
+                })
+                .unwrap();
+        }
+        let history = server.start(module);
+        let calls = calls.clone();
+        let mut rpc = rpc_with_debug().with_ws_api(ws_api.parse().unwrap());
+        // Port 0 for both counts as one shared port, which cannot serve different namespaces.
+        rpc.ws_port =
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let node =
+            MantleNode::new(RollupArgs { historical_rpc: Some(history_url), ..Default::default() });
+        with_configured_mantle_node_rpc_opts(
+            node,
+            mainnet_from_cutoff(),
+            mantle_payload_attributes,
+            TreeConfig::default(),
+            None,
+            rpc,
+            move |node, http| async move {
+                let ws = node.inner.rpc_server_handle().ws_client().await.unwrap();
+                for (method, params) in calls {
+                    let on_ws = method.split('_').next() == Some(ws_api);
+                    for (client, transport, served) in [(&http, "http", true), (&ws, "ws", on_ws)] {
+                        requests.lock().unwrap().clear();
+                        let result = client.request::<_, Value>(method, params.clone()).await;
+                        let recorded = std::mem::take(&mut *requests.lock().unwrap());
+                        if served {
+                            assert_eq!(result.unwrap(), HISTORY_FILTER, "{transport} {method}");
+                            assert_eq!(recorded, [method], "{transport}");
+                        } else {
+                            let error = result.unwrap_err();
+                            assert!(
+                                matches!(&error, RpcError::ErrorResp(error) if error.code == -32601),
+                                "{transport} {method}: {error:?}"
+                            );
+                            assert!(recorded.is_empty(), "{transport} {method}");
+                        }
+                    }
+                }
+            },
+        )
+        .await;
+        history.stop().unwrap();
+        history.stopped().await;
+    }
 }
 
 /// An explicit cutoff replaces the Mantle mainnet default.

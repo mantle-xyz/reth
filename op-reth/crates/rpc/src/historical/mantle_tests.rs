@@ -112,6 +112,63 @@ fn routes_by_the_earliest_block_of_the_request() {
     }
 }
 
+/// A method the transport does not serve is not forwarded, alone or in a batch. The check does not
+/// execute the methods it does serve.
+#[tokio::test]
+async fn forwards_only_methods_the_transport_serves() {
+    let executed = Arc::new(AtomicUsize::new(0));
+    let mut local = RpcModule::new(executed.clone());
+    local
+        .register_method("eth_getBlockByNumber", |params, executed| {
+            params.parse::<Vec<Value>>()?;
+            executed.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, ErrorObjectOwned>("local")
+        })
+        .unwrap();
+    // One answer per forwarded call; a call forwarded by mistake would take one.
+    let asserter = Asserter::new();
+    asserter.push_success(&"history");
+    asserter.push_success(&"history");
+    let forwarding = HistoricalRpc { inner: Arc::new(historical(asserter.clone())) };
+    let server = Server::builder()
+        .set_rpc_middleware(RpcServiceBuilder::new().layer(forwarding))
+        .build("127.0.0.1:0")
+        .await
+        .unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let _handle = server.start(local);
+
+    let call = |id: u64, method: &str, params: Value| json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+    let send = |body: Value| {
+        let request = reqwest::Client::new()
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.to_string());
+        async move {
+            let answer = request.send().await.unwrap().text().await.unwrap();
+            serde_json::from_str::<Value>(&answer).unwrap()
+        }
+    };
+    let served = call(1, "eth_getBlockByNumber", json!([OLD, false]));
+    let not_served = call(2, "debug_getRawBlock", json!([OLD]));
+    let unknown_hash = call(3, "debug_traceTransaction", json!([B256::ZERO]));
+
+    for request in [&not_served, &unknown_hash] {
+        let answer = send(request.clone()).await;
+        assert_eq!(answer["error"]["code"], json!(METHOD_NOT_FOUND_CODE), "{request}");
+        assert_eq!(answer["id"], request["id"]);
+    }
+    assert_eq!(send(served.clone()).await["result"], json!("history"));
+
+    let answers = send(json!([not_served, served, unknown_hash])).await;
+    assert_eq!(answers[0]["error"]["code"], json!(METHOD_NOT_FOUND_CODE));
+    assert_eq!(answers[1]["result"], json!("history"));
+    assert_eq!(answers[2]["error"]["code"], json!(METHOD_NOT_FOUND_CODE));
+
+    assert!(asserter.read_q().is_empty());
+    assert_eq!(executed.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn routes_transactions_by_their_block() {
     let historical = historical(Asserter::new());
@@ -577,6 +634,8 @@ async fn batches_with_a_forwarded_call_are_joined_as_local_ones() {
 
     // The local node, with a block trace of 2 MiB: over 1 MiB the server streams it.
     let mut local = RpcModule::new(());
+    // Only methods served here are forwarded.
+    local.register_method("eth_getBlockByNumber", |_, _| "local").unwrap();
     local
         .register_streaming_method("debug_traceBlockByNumber", |_, _| async {
             Ok(ResponseStream::new(|sink| async move {
