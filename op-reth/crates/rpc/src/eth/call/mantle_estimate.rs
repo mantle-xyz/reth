@@ -36,8 +36,7 @@ pub struct Funds {
     pub caller: Address,
     /// The caller's balance, as the request overrides it or as the state holds it.
     pub balance: U256,
-    /// The gas limit of the block. `None` if there is no such block, as for `pending` between
-    /// blocks.
+    /// The gas limit of the block. `None` if there is no such block.
     pub block_gas_limit: Option<u64>,
     /// The L1 fee parameters with the token ratio, and the block's timestamp. `None` before Arsia,
     /// and for a block without an L1 info transaction, such as genesis.
