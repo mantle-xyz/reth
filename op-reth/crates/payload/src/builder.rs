@@ -1127,9 +1127,25 @@ where
             // Compute the miner fee on the pool tx so downstream pool wrappers can
             // override `effective_tip_per_gas` (e.g. to convert non-native fee
             // denominations into a native-wei tip) before the consensus tx is exposed.
-            let miner_fee = tx
-                .effective_tip_per_gas(base_fee)
-                .expect("selected pool transaction must have a valid effective miner tip at the block base fee");
+            //
+            // `None` means the fee cap is below the block base fee. The pool should not hand
+            // such a transaction out, but one inconsistent pool entry must not end the build:
+            // skip it and its descendants, as for any other transaction we refuse.
+            let Some(miner_fee) = tx.effective_tip_per_gas(base_fee) else {
+                metrics::counter!("optimism_payload_builder.underpriced_pool_tx_skipped_total")
+                    .increment(1);
+                warn!(
+                    target: "payload_builder",
+                    tx_hash = ?tx.hash(),
+                    sender = ?tx.sender(),
+                    nonce = tx.nonce(),
+                    max_fee_per_gas = tx.max_fee_per_gas(),
+                    base_fee,
+                    "pool transaction fee cap is below the block base fee; skipping it and its descendants"
+                );
+                best_txs.mark_invalid(tx.sender(), tx.nonce());
+                continue;
+            };
             let tx = tx.into_consensus();
             let tx_uncompressed_size = tx.encode_2718_len() as u64;
 
