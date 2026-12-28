@@ -16,10 +16,12 @@ use reth_node_api::{BeaconForkChoiceUpdateError, PayloadBuilderError, PayloadKin
 use reth_node_builder::{Node, NodeBuilder, NodeConfig};
 use reth_optimism_node::utils::optimism_payload_attributes;
 use reth_tasks::Runtime;
+use std::time::Duration;
 
 /// Attributes that cannot be built are refused by `engine_forkchoiceUpdated` itself, and valid ones
-/// are built with every transaction they name.
-async fn check(mantle: MantleNode) -> eyre::Result<()> {
+/// are built with every transaction they name. With `preconf`, the request ends the preconf build
+/// in progress, even if it is refused.
+async fn check(mantle: MantleNode, preconf: bool) -> eyre::Result<()> {
     // Every Mantle fork up to Arsia is active at Hoodi's genesis.
     let chain_spec = MANTLE_HOODI.clone();
     let genesis = ForkchoiceState::same_hash(chain_spec.genesis_hash());
@@ -66,6 +68,12 @@ async fn check(mantle: MantleNode) -> eyre::Result<()> {
             .node;
     let engine = &node.add_ons_handle.beacon_engine_handle;
 
+    let mut sequencer = attributes(1);
+    sequencer.0.no_tx_pool = Some(false);
+    sequencer.0.transactions = Some(vec![deposit.clone()]);
+    let open = engine.fork_choice_updated(genesis, Some(sequencer)).await?.payload_id;
+    let open = open.expect("valid attributes start a payload job");
+
     // The engine API turns this error, and no other failed payload job, into `-38003`.
     let refused = engine.fork_choice_updated(genesis, Some(attributes(5))).await;
     assert!(
@@ -75,6 +83,17 @@ async fn check(mantle: MantleNode) -> eyre::Result<()> {
         ),
         "{refused:?}"
     );
+    if preconf {
+        // Well under the three slots after which the stall watchdog would end the build by itself.
+        let ended = async {
+            while node.payload_builder_handle.payload_timestamp(open).await.is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(2), ended)
+            .await
+            .expect("the derived request ends the preconf build");
+    }
 
     let updated = engine.fork_choice_updated(genesis, Some(attributes(1))).await?;
     let id = updated.payload_id.expect("valid attributes start a payload job");
@@ -88,7 +107,7 @@ async fn check(mantle: MantleNode) -> eyre::Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn derived_attributes_are_built_at_fcu() -> eyre::Result<()> {
-    check(MantleNode::default()).await
+    check(MantleNode::default(), false).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -100,6 +119,6 @@ async fn derived_attributes_are_built_at_fcu_with_preconf() -> eyre::Result<()> 
         journal_path: Some(dir.path().join("preconf.jsonl")),
         ..Default::default()
     };
-    check(MantleNode::default().with_preconf(PreconfServiceBuilder::from_config(config).await?))
-        .await
+    let preconf = PreconfServiceBuilder::from_config(config).await?;
+    check(MantleNode::default().with_preconf(preconf), true).await
 }
