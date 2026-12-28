@@ -161,6 +161,18 @@ where
         let historical = self.historical.clone();
 
         Box::pin(async move {
+            // [MANTLE] Forwarding runs ahead of the method lookup, so first check that this
+            // transport serves the method. Every forwarded method has a required parameter:
+            // without parameters it fails to parse and does not execute.
+            if historical.should_forward_request(&req) {
+                let mut probe = req.clone();
+                probe.params = None;
+                let response = inner_service.call(probe).await;
+                if response.as_error_code() == Some(jsonrpsee_types::error::METHOD_NOT_FOUND_CODE) {
+                    return response;
+                }
+            }
+
             // Check if request should be forwarded to historical endpoint
             if let Some(response) = historical.maybe_forward_request(&req).await {
                 return response;
