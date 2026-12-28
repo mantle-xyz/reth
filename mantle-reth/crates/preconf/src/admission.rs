@@ -33,7 +33,8 @@
 //!
 //! The validator chain is shared with the pool rather than duplicated: both
 //! paths must give one answer to "is this transaction valid", and the chain's
-//! own head-tracking is driven once, by pool maintenance, for both.
+//! own head-tracking is driven once, by pool maintenance, for both. The job
+//! queue in front of it is not shared (`admission_validation_executor`, cli crate).
 
 use std::sync::Arc;
 
@@ -319,19 +320,25 @@ where
         // transaction and reports what it read; reading it again through a
         // provider would be two answers to one question, with a canonical head
         // landing in between deciding which.
-        let (chain_nonce, bytecode_hash) =
-            match self.validator.validate_transaction(TransactionOrigin::External, pool_tx).await {
-                TransactionValidationOutcome::Valid { state_nonce, bytecode_hash, .. } => {
-                    (state_nonce, bytecode_hash)
-                }
-                TransactionValidationOutcome::Invalid(_, err) => {
-                    debug!(target: "mantle::preconf::admission", ?hash, %err, "validator refused");
-                    return Err(refusal(&err));
-                }
-                TransactionValidationOutcome::Error(_, err) => {
-                    return Err(PreconfError::Internal(err.to_string()));
-                }
-            };
+        // Queue wait plus validation: the part of the preconf budget the
+        // validator call takes. Fractional ms, as it is normally under one.
+        let validate_started = std::time::Instant::now();
+        let outcome =
+            self.validator.validate_transaction(TransactionOrigin::External, pool_tx).await;
+        metrics::histogram!("preconf.admit.validate_duration_ms")
+            .record(validate_started.elapsed().as_secs_f64() * 1000.0);
+        let (chain_nonce, bytecode_hash) = match outcome {
+            TransactionValidationOutcome::Valid { state_nonce, bytecode_hash, .. } => {
+                (state_nonce, bytecode_hash)
+            }
+            TransactionValidationOutcome::Invalid(_, err) => {
+                debug!(target: "mantle::preconf::admission", ?hash, %err, "validator refused");
+                return Err(refusal(&err));
+            }
+            TransactionValidationOutcome::Error(_, err) => {
+                return Err(PreconfError::Internal(err.to_string()));
+            }
+        };
 
         self.fifo
             .admit(
