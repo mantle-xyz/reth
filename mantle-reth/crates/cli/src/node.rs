@@ -44,7 +44,7 @@ use reth_provider::CanonStateSubscriptions;
 use reth_rpc_builder::RethRpcModule;
 use reth_transaction_pool::{
     CoinbaseTipOrdering, EthPoolTransaction, Pool, TransactionValidationTaskExecutor,
-    blobstore::DiskFileBlobStore,
+    blobstore::DiskFileBlobStore, validate::ValidationTask,
 };
 use tracing::info;
 
@@ -219,15 +219,11 @@ where
 
         let final_pool_config = self.pool_config_overrides.apply(ctx.pool_config());
 
-        // Admission validates through the *same* chain the pool does, so the
-        // two cannot disagree about what is valid — and so the chain's
-        // head-tracking is driven once, by pool maintenance, for both. The
-        // clone shares the instance rather than making a second one.
-        //
         // Taken here because this is where the chain exists; the RPC handler
-        // is assembled in a later phase, and the service builder is what
-        // carries the result across.
-        let admission_validator = validator.clone();
+        // is assembled in a later phase. Only built when preconf is wired.
+        let admission_validator = preconf_svc
+            .as_ref()
+            .map(|_| admission_validation_executor(&validator, ctx.task_executor()));
 
         let inner_pool = TxPoolBuilder::new(ctx)
             .with_validator(validator)
@@ -275,7 +271,8 @@ where
         // Restore decodes the journal straight into the fifo; it does not go
         // through the pool or its validator. A journal that cannot be read
         // aborts the launch (see `PreconfServiceBuilder::start`).
-        if let Some(svc) = preconf_svc.as_ref() {
+        if let (Some(svc), Some(admission_validator)) = (preconf_svc.as_ref(), admission_validator)
+        {
             svc.set_admission(Arc::new(PreconfAdmission::new(
                 admission_validator,
                 preconf_fifo.clone(),
@@ -317,6 +314,25 @@ where
         info!(target: "reth::cli", "Mantle transaction pool initialized");
 
         Ok(transaction_pool)
+    }
+}
+
+/// The pool's validator (same `Arc`, so validity and head tracking are shared)
+/// behind a job queue of its own, so public transactions cannot delay a
+/// preconfirmation past its deadline.
+///
+/// Call after every `map` on the pool executor: `map` panics once the `Arc` is shared.
+fn admission_validation_executor<V>(
+    pool: &TransactionValidationTaskExecutor<V>,
+    tasks: &reth_tasks::TaskExecutor,
+) -> TransactionValidationTaskExecutor<V> {
+    let (sender, task) = ValidationTask::new();
+    tasks.spawn_critical_blocking_task("mantle-preconf-admission-validation", async move {
+        task.run().await;
+    });
+    TransactionValidationTaskExecutor {
+        validator: pool.validator.clone(),
+        to_validation_task: Arc::new(tokio::sync::Mutex::new(sender)),
     }
 }
 
@@ -808,5 +824,23 @@ mod tests {
         let stored = node.preconf.as_ref().expect("attached");
         // svc1's handles dropped; stored points at svc2's.
         assert!(Arc::ptr_eq(stored.fifo(), &fifo2));
+    }
+
+    /// Admission shares the pool's validator but not its job queue.
+    #[tokio::test]
+    async fn admission_executor_shares_validator_but_not_queue() {
+        let tasks = reth_tasks::Runtime::test();
+        let (pool, _pool_task) = TransactionValidationTaskExecutor::new(());
+
+        let admission = admission_validation_executor(&pool, &tasks);
+
+        assert!(
+            Arc::ptr_eq(&admission.validator, &pool.validator),
+            "admission must validate with the pool's validator instance"
+        );
+        assert!(
+            !Arc::ptr_eq(&admission.to_validation_task, &pool.to_validation_task),
+            "admission must not queue behind the pool's validation jobs"
+        );
     }
 }
