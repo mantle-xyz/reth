@@ -1408,9 +1408,21 @@ where
     let tx_da_size = tx.estimated_da_size();
     let tx_hash = *tx.hash();
     // Pool wrappers may override the tip, so read it before unwrapping.
-    let miner_fee = tx.effective_tip_per_gas(constraints.base_fee).expect(
-        "selected pool transaction must have a valid effective miner tip at the block base fee",
-    );
+    //
+    // `None` means that the fee cap is below the block's base fee. The pool
+    // should not hand out such a transaction. If it does, it is skipped with its
+    // descendants, as any other transaction that cannot be included.
+    let Some(miner_fee) = tx.effective_tip_per_gas(constraints.base_fee) else {
+        metrics::counter!("preconf.build.pool_tx_below_base_fee_total").increment(1);
+        warn!(
+            target: "mantle::preconf::payload_builder",
+            candidate = ?tx_hash, sender = ?tx.sender(), nonce = tx.nonce(),
+            max_fee_per_gas = tx.max_fee_per_gas(), base_fee = constraints.base_fee,
+            "pool transaction's fee cap is below the block's base fee; skipping it and its descendants"
+        );
+        best_txs.mark_invalid(tx.sender(), tx.nonce());
+        return Ok(BestTxStep::Continue);
+    };
     let tx = tx.into_consensus();
     let tx_uncompressed_size = tx.encode_2718_len() as u64;
 
@@ -4103,6 +4115,53 @@ mod tests {
             assert_eq!(receipts, 1);
             assert_eq!(info.cumulative_gas_used, 21_000);
             assert_eq!(info.cumulative_evm_gas_used, 21_000);
+        }
+
+        /// A pool transaction whose fee cap is below the block's base fee is
+        /// skipped, and the build goes on to the next one.
+        #[tokio::test]
+        async fn a_pool_transaction_below_the_base_fee_is_skipped() {
+            use reth_optimism_txpool::OpPooledTransaction;
+            use reth_payload_util::PayloadTransactionsFixed;
+
+            let pooled = |tx: TxEip1559, signer| {
+                let tx = OpTransactionSigned::from(
+                    tx.into_signed(alloy_primitives::Signature::test_signature()),
+                );
+                let length = tx.encode_2718_len();
+                OpPooledTransaction::new(Recovered::new_unchecked(tx, signer), length)
+            };
+            let underpriced = TxEip1559 {
+                max_fee_per_gas: u128::from(BASE_FEE) - 1,
+                max_priority_fee_per_gas: 0,
+                ..transfer()
+            };
+            let mut best_txs = PayloadTransactionsFixed::new(vec![
+                pooled(underpriced, Address::repeat_byte(0x33)),
+                pooled(transfer(), alice().address()),
+            ]);
+
+            let (ctx, state) = (ctx(), state());
+            let db = StateProviderDatabase::new((&state).into_evm_state_provider());
+            let mut builder = ctx.block_builder(db).expect("block builder can be created");
+            let mut info = ExecutionInfo::<OpTransactionSigned>::default();
+            let mut pacer = AdmissionPacer::sweeping(GAS_LIMIT, GAS_LIMIT);
+            for gas_used in [0, 21_000] {
+                let step = apply_one_best_tx(
+                    &mut best_txs,
+                    &mut builder,
+                    &mut info,
+                    &PreconfTxSet::new(8),
+                    None,
+                    &limits(),
+                    &mut pacer,
+                )
+                .await
+                .expect("the build goes on");
+                assert!(matches!(step, BestTxStep::Continue));
+                assert_eq!(info.cumulative_gas_used, gas_used);
+            }
+            assert_eq!(builder.executor().receipts().len(), 1);
         }
 
         /// A queued envelope that cannot become a block transaction, or whose
