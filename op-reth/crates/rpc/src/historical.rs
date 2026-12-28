@@ -169,10 +169,7 @@ where
         })
     }
 
-    fn batch<'a>(
-        &self,
-        mut req: Batch<'a>,
-    ) -> impl Future<Output = MethodResponse> + Send + 'a {
+    fn batch<'a>(&self, mut req: Batch<'a>) -> impl Future<Output = MethodResponse> + Send + 'a {
         let this = self.clone();
         let historical = self.historical.clone();
 
@@ -517,7 +514,7 @@ where
             self.historical_filters.lock().insert(id, ());
         }
 
-        let payload = jsonrpsee_types::ResponsePayload::success(raw).into();
+        let payload = jsonrpsee_types::ResponsePayload::success(raw);
         Some(MethodResponse::response(req.id.clone(), payload, usize::MAX))
     }
 
@@ -531,7 +528,7 @@ where
     async fn stitch_block_receipts(&self, req: &Request<'_>) -> MethodResponse {
         match self.fetch_stitched_block_receipts(req).await {
             Ok(raw) => {
-                let payload = jsonrpsee_types::ResponsePayload::success(raw).into();
+                let payload = jsonrpsee_types::ResponsePayload::success(raw);
                 MethodResponse::response(req.id.clone(), payload, usize::MAX)
             }
             Err(err) => {

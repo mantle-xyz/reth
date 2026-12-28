@@ -2,10 +2,8 @@
 
 use super::fixture::{POST_EXEC_INDEX, SettledBlock};
 use crate::lagoon::default_trace_gas;
-use alloy_primitives::U256;
-use alloy_rpc_types_eth::TransactionRequest;
-use alloy_rpc_types_trace::geth::GethTrace;
-use reth_rpc_api::clients::DebugApiClient;
+use alloy_primitives::{B256, U256};
+use alloy_rpc_types_trace::geth::{GethDebugTracingCallOptions, GethTrace};
 
 /// Every tracer gives the post-exec transaction an empty trace at its receipt gas.
 #[tokio::test]
@@ -47,12 +45,13 @@ async fn intermediate_roots_follow_each_boundary() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
     let fixture = SettledBlock::sequence().await?;
 
-    let roots = DebugApiClient::<TransactionRequest>::debug_intermediate_roots(
-        fixture.client(),
-        fixture.block_hash(),
-        None,
-    )
-    .await?;
+    let roots: Vec<B256> = fixture
+        .client()
+        .request(
+            "debug_intermediateRoots",
+            (fixture.block_hash(), None::<GethDebugTracingCallOptions>),
+        )
+        .await?;
 
     assert_eq!(roots.len(), POST_EXEC_INDEX + 1, "debug_intermediateRoots root count");
     let last_regular = POST_EXEC_INDEX - 1;

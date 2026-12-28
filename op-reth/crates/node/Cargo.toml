@@ -96,12 +96,18 @@ reth-storage-overlay.workspace = true
 reth-trie-db.workspace = true
 
 alloy-eips.workspace = true
+alloy-json-rpc.workspace = true
 alloy-network.workspace = true
 alloy-op-hardforks.workspace = true
 alloy-rlp.workspace = true
 alloy-rpc-types-trace.workspace = true
 alloy-rpc-types-admin.workspace = true
 alloy-signer-local.workspace = true
+# reth v2.12's RPC server handles return alloy's `RpcClient`; `reth-rpc-api` no longer generates
+# typed jsonrpsee clients. `pubsub` serves the `debug_subscribe` test over WebSocket.
+alloy-pubsub.workspace = true
+alloy-rpc-client = { workspace = true, features = ["pubsub", "ws"] }
+alloy-transport.workspace = true
 futures.workspace = true
 jsonrpsee.workspace = true
 metrics-util = { workspace = true, features = ["debugging"] }

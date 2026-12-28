@@ -3,13 +3,12 @@
 
 use super::fixture::{POST_EXEC_INDEX, REFUNDED_DEPLOYMENT_INDEX, SettledBlock};
 use crate::lagoon::{TRANSFER_GAS, prestate_tracer};
+use alloy_eips::BlockId;
 use alloy_primitives::{Address, Bytes, U256};
 use alloy_rpc_types_eth::{EthCallResponse, TransactionRequest};
 use alloy_rpc_types_trace::geth::{
     GethDebugTracingCallOptions, GethTrace, PreStateConfig, PreStateFrame,
 };
-use jsonrpsee::{core::client::ClientT, rpc_params};
-use reth_rpc_api::clients::DebugApiClient;
 use serde_json::json;
 
 /// `debug_traceCall` at an index runs on the settled prefix but earns no refund itself.
@@ -18,17 +17,21 @@ async fn debug_trace_call_runs_on_settled_prefix_without_refund() -> eyre::Resul
     reth_tracing::init_test_tracing();
     let fixture = SettledBlock::sequence().await?;
 
-    let prefix_call = DebugApiClient::<TransactionRequest>::debug_trace_call(
-        fixture.client(),
-        TransactionRequest::default().from(fixture.sender).to(Address::repeat_byte(0x55)),
-        Some(fixture.block_hash().into()),
-        Some(GethDebugTracingCallOptions {
-            tracing_options: prestate_tracer(PreStateConfig::default()),
-            tx_index: Some(1),
-            ..Default::default()
-        }),
-    )
-    .await?;
+    let prefix_call: GethTrace = fixture
+        .client()
+        .request(
+            "debug_traceCall",
+            (
+                TransactionRequest::default().from(fixture.sender).to(Address::repeat_byte(0x55)),
+                Some(BlockId::from(fixture.block_hash())),
+                Some(GethDebugTracingCallOptions {
+                    tracing_options: prestate_tracer(PreStateConfig::default()),
+                    tx_index: Some(1),
+                    ..Default::default()
+                }),
+            ),
+        )
+        .await?;
     let GethTrace::PreStateTracer(PreStateFrame::Default(prestate)) = prefix_call else {
         panic!("unexpected debug_traceCall prestate: {prefix_call:?}");
     };
@@ -38,21 +41,25 @@ async fn debug_trace_call_runs_on_settled_prefix_without_refund() -> eyre::Resul
         "debug_traceCall prestate after the first deployment",
     );
 
-    let synthetic_transfer = DebugApiClient::<TransactionRequest>::debug_trace_call(
-        fixture.client(),
-        TransactionRequest::default()
-            .from(fixture.sender)
-            .to(Address::repeat_byte(0x55))
-            .value(U256::from(1)),
-        Some(fixture.block_hash().into()),
-        // At the refunded slot, a refund entry leaking into the synthetic call would show as gas
-        // below the intrinsic cost.
-        Some(GethDebugTracingCallOptions {
-            tx_index: Some(REFUNDED_DEPLOYMENT_INDEX as u64),
-            ..Default::default()
-        }),
-    )
-    .await?;
+    let synthetic_transfer: GethTrace = fixture
+        .client()
+        .request(
+            "debug_traceCall",
+            (
+                TransactionRequest::default()
+                    .from(fixture.sender)
+                    .to(Address::repeat_byte(0x55))
+                    .value(U256::from(1)),
+                Some(BlockId::from(fixture.block_hash())),
+                // At the refunded slot, a refund entry leaking into the synthetic call would show
+                // as gas below the intrinsic cost.
+                Some(GethDebugTracingCallOptions {
+                    tx_index: Some(REFUNDED_DEPLOYMENT_INDEX as u64),
+                    ..Default::default()
+                }),
+            ),
+        )
+        .await?;
     let GethTrace::Default(synthetic_frame) = synthetic_transfer else {
         panic!("unexpected debug_traceCall trace: {synthetic_transfer:?}");
     };
@@ -84,7 +91,7 @@ async fn call_many_reads_settled_balances() -> eyre::Result<()> {
 
     let output: Vec<Vec<EthCallResponse>> = fixture
         .client()
-        .request("eth_callMany", rpc_params![bundles.clone(), context.clone(), overrides.clone()])
+        .request("eth_callMany", (bundles.clone(), context.clone(), overrides.clone()))
         .await?;
     let response = &output[0][0];
     assert!(response.error.is_none(), "eth_callMany failed: {:?}", response.error);
@@ -96,10 +103,7 @@ async fn call_many_reads_settled_balances() -> eyre::Result<()> {
 
     let traces: Vec<Vec<GethTrace>> = fixture
         .client()
-        .request(
-            "debug_traceCallMany",
-            rpc_params![bundles, context, json!({"stateOverrides": overrides})],
-        )
+        .request("debug_traceCallMany", (bundles, context, json!({"stateOverrides": overrides})))
         .await?;
     let GethTrace::Default(frame) = &traces[0][0] else {
         panic!("unexpected debug_traceCallMany trace: {:?}", traces[0][0]);

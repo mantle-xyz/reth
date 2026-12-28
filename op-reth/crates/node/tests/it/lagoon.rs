@@ -1,6 +1,7 @@
 //! Lagoon-at-genesis fixtures and SDM node helpers shared by the integration tests.
 
 use alloy_genesis::Genesis;
+use alloy_json_rpc::ErrorPayload;
 use alloy_network::eip2718::Encodable2718;
 use alloy_primitives::{B64, Bytes, TxKind};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
@@ -11,7 +12,6 @@ use alloy_rpc_types_trace::{
         GethDebugTracingOptions, GethTrace, PreStateConfig,
     },
 };
-use jsonrpsee::http_client::HttpClient;
 use op_alloy_consensus::encode_jovian_extra_data;
 use reth_chainspec::BaseFeeParams;
 use reth_e2e_test_utils::{
@@ -25,6 +25,12 @@ use reth_optimism_payload_builder::OpPayloadAttrs;
 use reth_rpc_server_types::RpcModuleSelection;
 use reth_tasks::Runtime;
 use std::sync::Arc;
+
+/// reth v2.12's RPC server handles return alloy's client; `reth-rpc-api` no longer generates
+/// typed jsonrpsee clients, so tests call methods by name with tuple parameters.
+pub(crate) use alloy_rpc_client::RpcClient;
+/// `RpcError<TransportErrorKind>`: what every [`RpcClient`] call returns on failure.
+pub(crate) use alloy_transport::TransportError;
 
 /// Gas used by a plain transfer before the SDM refund.
 pub(crate) const TRANSFER_GAS: u64 = 21_000;
@@ -105,7 +111,7 @@ pub(crate) fn sdm_rollup_args() -> RollupArgs {
 }
 
 /// The HTTP client of a node launched with [`rpc_node_config`].
-pub(crate) fn http_client(node: &NodeHelperType<OpNode>) -> HttpClient {
+pub(crate) fn http_client(node: &NodeHelperType<OpNode>) -> RpcClient {
     node.inner.add_ons_handle.rpc_server_handles().rpc.http_client().expect("HTTP RPC on")
 }
 
@@ -145,4 +151,15 @@ pub(crate) fn default_trace_gas(trace: &TraceResult<GethTrace, String>) -> u64 {
         TraceResult::Success { result: GethTrace::Default(frame), .. } => frame.gas,
         other => panic!("unexpected trace shape: {other:?}"),
     }
+}
+
+/// The JSON-RPC error response carried by `error`.
+///
+/// Panics with the original error when `error` is not an error response (a transport,
+/// serialization or null-response failure), so a test that expects the server to reject a request
+/// fails loudly when the request never reached it.
+pub(crate) fn rpc_error(error: &TransportError) -> &ErrorPayload {
+    error
+        .as_error_resp()
+        .unwrap_or_else(|| panic!("expected a JSON-RPC error response, got {error}"))
 }

@@ -2,16 +2,14 @@
 
 use super::fixture::{POST_EXEC_INDEX, SettledBlock};
 use crate::lagoon::{DEPLOY_GAS, default_trace_gas};
+use alloy_primitives::B256;
+use alloy_pubsub::{Subscription, SubscriptionItem};
 use alloy_rpc_types_eth::BlockNumberOrTag;
 use alloy_rpc_types_trace::{
     common::TraceResult,
     geth::{ChainBlockTraceResult, GethDebugTracingOptions},
 };
 use eyre::WrapErr;
-use jsonrpsee::{
-    core::client::{Subscription, SubscriptionClientT},
-    rpc_params,
-};
 use serde_json::json;
 use std::time::Duration;
 
@@ -70,23 +68,35 @@ async fn trace_chain_over_block(
     options: GethDebugTracingOptions,
 ) -> eyre::Result<ChainBlockTraceResult> {
     let ws = fixture.ws_client().await;
-    let mut subscription: Subscription<ChainBlockTraceResult> = ws
-        .subscribe(
-            "debug_subscribe",
-            rpc_params![
-                "traceChain",
-                BlockNumberOrTag::Number(fixture.block_number() - 1),
-                BlockNumberOrTag::Number(fixture.block_number()),
-                options
-            ],
-            "debug_unsubscribe",
-        )
-        .await?;
+    let mut subscribe = ws.request(
+        "debug_subscribe",
+        (
+            "traceChain",
+            BlockNumberOrTag::Number(fixture.block_number() - 1),
+            BlockNumberOrTag::Number(fixture.block_number()),
+            options,
+        ),
+    );
+    subscribe.set_is_subscription();
+    let id: B256 = subscribe.await?;
+    let mut subscription: Subscription<ChainBlockTraceResult> = ws.get_subscription(id).await?;
     let block_number = fixture.block_number();
-    let result = tokio::time::timeout(Duration::from_secs(10), subscription.next())
+    let item = tokio::time::timeout(Duration::from_secs(10), subscription.recv_any())
         .await
         .wrap_err_with(|| format!("traceChain yielded no result for block {block_number}"))?
-        .ok_or_else(|| eyre::eyre!("traceChain closed before block {block_number}"))??;
-    subscription.unsubscribe().await?;
+        .wrap_err_with(|| format!("traceChain closed before block {block_number}"))?;
+    let result = match item {
+        SubscriptionItem::Item(result) => result,
+        SubscriptionItem::Other(raw) => {
+            return Err(eyre::eyre!(
+                "traceChain yielded an undecodable result for block {block_number}: {raw}"
+            ));
+        }
+    };
+    // The subscription ends with the connection. alloy's pubsub client does not expose the
+    // server's subscription ID and unsubscribes through `eth_unsubscribe`, so this test cannot call
+    // `debug_unsubscribe`, and a failing `debug_unsubscribe` is no longer covered here.
+    drop(subscription);
+    drop(ws);
     Ok(result)
 }

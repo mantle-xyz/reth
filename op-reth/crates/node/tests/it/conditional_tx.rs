@@ -3,23 +3,19 @@
 //! transaction whose condition holds, and on a node with a sequencer endpoint forwards the
 //! transaction to the sequencer.
 
-use crate::lagoon::{TRANSFER_GAS, chain_spec, http_client, launch_node, signed_transaction};
+use crate::lagoon::{
+    RpcClient, TRANSFER_GAS, TransportError, chain_spec, http_client, launch_node, rpc_error,
+    signed_transaction,
+};
 use alloy_consensus::{BlockHeader, EMPTY_ROOT_HASH, TxReceipt};
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256, keccak256};
 use alloy_rpc_types_eth::erc4337::{AccountStorage, TransactionConditional};
-use jsonrpsee::{
-    core::client::Error as ClientError,
-    types::{
-        ErrorObjectOwned,
-        error::{INVALID_PARAMS_CODE, METHOD_NOT_FOUND_CODE},
-    },
-};
+use jsonrpsee::types::error::{INVALID_PARAMS_CODE, METHOD_NOT_FOUND_CODE};
 use reth_chainspec::EthChainSpec;
 use reth_e2e_test_utils::{NodeHelperType, wallet::Wallet};
 use reth_optimism_node::{OpNode, args::RollupArgs};
 use reth_optimism_txpool::conditional::MaybeConditionalTransaction;
 use reth_provider::ReceiptProvider;
-use reth_rpc_api::clients::L2EthApiExtClient;
 use reth_transaction_pool::TransactionPool;
 use std::iter;
 
@@ -53,11 +49,13 @@ fn known_storage(storage: AccountStorage) -> TransactionConditional {
     }
 }
 
-fn call_error(error: ClientError) -> ErrorObjectOwned {
-    let ClientError::Call(error) = error else {
-        panic!("expected a JSON-RPC error response, got {error:?}");
-    };
-    error
+/// Calls `eth_sendRawTransactionConditional`.
+async fn send_raw_transaction_conditional(
+    client: &RpcClient,
+    tx: Bytes,
+    condition: TransactionConditional,
+) -> Result<B256, TransportError> {
+    client.request("eth_sendRawTransactionConditional", (tx, condition)).await
 }
 
 /// Asserts that `node` included `hash` and that the transaction succeeded.
@@ -75,14 +73,14 @@ async fn method_not_found_when_disabled() -> eyre::Result<()> {
     let chain_spec = chain_spec()?;
     let node = launch_node(&chain_spec, RollupArgs::default()).await?;
 
-    let error = L2EthApiExtClient::send_raw_transaction_conditional(
+    let error = send_raw_transaction_conditional(
         &http_client(&node),
         transfer(chain_spec.chain_id()).await,
         TransactionConditional::default(),
     )
     .await
     .expect_err("the method must not be served");
-    assert_eq!(call_error(error).code(), METHOD_NOT_FOUND_CODE);
+    assert_eq!(rpc_error(&error).code, i64::from(METHOD_NOT_FOUND_CODE));
 
     Ok(())
 }
@@ -139,11 +137,13 @@ async fn invalid_condition_is_rejected() -> eyre::Result<()> {
     ];
     for (case, condition, message) in cases {
         let error =
-            L2EthApiExtClient::send_raw_transaction_conditional(&client, tx.clone(), condition)
-                .await
-                .expect_err(case);
-        let error = call_error(error);
-        assert_eq!((error.code(), error.message()), (INVALID_PARAMS_CODE, message), "{case}");
+            send_raw_transaction_conditional(&client, tx.clone(), condition).await.expect_err(case);
+        let error = rpc_error(&error);
+        assert_eq!(
+            (error.code, &*error.message),
+            (i64::from(INVALID_PARAMS_CODE), message),
+            "{case}"
+        );
     }
     assert!(node.inner.pool.is_empty(), "a rejected transaction must not enter the pool");
 
@@ -176,12 +176,8 @@ async fn condition_that_holds_is_included() -> eyre::Result<()> {
         timestamp_max: Some(latest.timestamp() + 1),
     };
 
-    let hash = L2EthApiExtClient::send_raw_transaction_conditional(
-        &http_client(&node),
-        tx.clone(),
-        condition.clone(),
-    )
-    .await?;
+    let hash = send_raw_transaction_conditional(&http_client(&node), tx.clone(), condition.clone())
+        .await?;
     assert_eq!(hash, keccak256(&tx));
     let pooled = node.inner.pool.get(&hash).expect("the transaction enters the pool");
     assert_eq!(pooled.transaction.conditional(), Some(&condition));
@@ -206,12 +202,9 @@ async fn forwarded_to_the_sequencer() -> eyre::Result<()> {
     let tx = transfer(chain_spec.chain_id()).await;
     let condition = TransactionConditional { timestamp_min: Some(0), ..Default::default() };
 
-    let hash = L2EthApiExtClient::send_raw_transaction_conditional(
-        &http_client(&forwarder),
-        tx.clone(),
-        condition.clone(),
-    )
-    .await?;
+    let hash =
+        send_raw_transaction_conditional(&http_client(&forwarder), tx.clone(), condition.clone())
+            .await?;
     assert_eq!(hash, keccak256(&tx));
     let pooled = sequencer.inner.pool.get(&hash).expect("the sequencer pools the transaction");
     assert_eq!(pooled.transaction.conditional(), Some(&condition));

@@ -1,16 +1,12 @@
 //! RPC integration tests.
 
+use crate::lagoon::RpcClient;
 use alloy_consensus::{SignableTransaction, TxEip1559};
+use alloy_eips::eip7910::EthConfig;
 use alloy_genesis::Genesis;
 use alloy_network::{TxSignerSync, eip2718::Encodable2718};
 use alloy_primitives::{Address, Bytes, TxKind};
-use jsonrpsee::{
-    RpcModule,
-    core::client::{ClientT, Error as ClientError},
-    rpc_params,
-    server::ServerBuilder,
-    types::error::METHOD_NOT_FOUND_CODE,
-};
+use jsonrpsee::{RpcModule, server::ServerBuilder, types::error::METHOD_NOT_FOUND_CODE};
 use reth_chainspec::{EthChainSpec, ForkCondition};
 use reth_e2e_test_utils::wallet::Wallet;
 use reth_network::types::NatResolver;
@@ -21,7 +17,7 @@ use reth_node_core::{
 };
 use reth_optimism_chainspec::{OP_SEPOLIA, OpChainSpecBuilder, OpHardfork};
 use reth_optimism_node::{OpNode, args::RollupArgs};
-use reth_rpc_api::{EthConfigApiClient, servers::AdminApiServer};
+use reth_rpc_api::servers::AdminApiServer;
 use reth_rpc_eth_api::helpers::EthTransactions;
 use reth_rpc_server_types::RpcModuleSelection;
 use reth_tasks::Runtime;
@@ -87,7 +83,7 @@ async fn test_retain_forwarded_txs() -> eyre::Result<()> {
     let server = ServerBuilder::default().build("127.0.0.1:0").await?;
     let sequencer_url = format!("http://{}", server.local_addr()?);
     let mut module = RpcModule::new(());
-    module.register_method("eth_sendRawTransaction", move |_params, _ctx, _ext| {
+    module.register_method("eth_sendRawTransaction", move |_params, _ctx| {
         Ok::<_, jsonrpsee::types::ErrorObjectOwned>(tx_hash)
     })?;
     let _server_handle = server.start(module);
@@ -141,7 +137,7 @@ async fn test_eth_config_endpoint_exists() -> eyre::Result<()> {
         NodeBuilder::new(node_config).testing_node(exec).node(OpNode::default()).launch().await?;
 
     let client = node.add_ons_handle.rpc_server_handles().rpc.http_client().unwrap();
-    let config = client.config().await?;
+    let config: EthConfig = client.request_noparams("eth_config").await?;
     assert_eq!(config.current.chain_id, network.clone().chain_id());
 
     Ok(())
@@ -175,7 +171,7 @@ async fn test_eth_capabilities_starts_at_bedrock() -> eyre::Result<()> {
         NodeBuilder::new(node_config).testing_node(exec).node(OpNode::default()).launch().await?;
 
     let client = node.add_ons_handle.rpc_server_handles().rpc.http_client().unwrap();
-    let capabilities: serde_json::Value = client.request("eth_capabilities", rpc_params![]).await?;
+    let capabilities: serde_json::Value = client.request_noparams("eth_capabilities").await?;
     for resource in ["state", "tx", "logs", "receipts", "blocks", "stateproofs"] {
         assert_eq!(
             capabilities[resource]["oldestBlock"],
@@ -196,11 +192,14 @@ const BLOCK_ACCESS_LIST_METHODS: [&str; 5] = [
     "debug_getRawBlockAccessList",
 ];
 
-async fn assert_block_access_list_methods_unserved(client: &impl ClientT, transport: &str) {
+async fn assert_block_access_list_methods_unserved(client: &RpcClient, transport: &str) {
     for method in BLOCK_ACCESS_LIST_METHODS {
-        let res = client.request::<serde_json::Value, _>(method, rpc_params![]).await;
+        let res = client.request_noparams::<serde_json::Value>(method).await;
         match res {
-            Err(ClientError::Call(err)) if err.code() == METHOD_NOT_FOUND_CODE => {}
+            Err(err)
+                if err
+                    .as_error_resp()
+                    .is_some_and(|err| err.code == i64::from(METHOD_NOT_FOUND_CODE)) => {}
             other => panic!("{method} is served over {transport}: {other:?}"),
         }
     }

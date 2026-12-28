@@ -2,14 +2,15 @@
 //! `debug_accountAt`.
 
 use super::fixture::{POST_EXEC_INDEX, SettledBlock};
+use alloy_eips::BlockId;
 use alloy_primitives::{U256, map::HashSet};
-use alloy_rpc_types_eth::TransactionRequest;
 use alloy_rpc_types_trace::{
     filter::TraceFilter,
-    parity::{Delta, StateDiff, TraceType},
+    parity::{
+        Delta, LocalizedTransactionTrace, StateDiff, TraceResultsWithTransactionHash, TraceType,
+    },
 };
 use op_evm2::constants::BASE_FEE_RECIPIENT;
-use reth_rpc_api::clients::TraceApiClient;
 
 /// Parity state diffs leave every account they change, the sender and the fee vaults alike, with
 /// the balance `debug_accountAt` replays at that index, per transaction and per block.
@@ -19,13 +20,17 @@ async fn parity_replays_report_settled_state_diffs() -> eyre::Result<()> {
     let fixture = SettledBlock::sequence().await?;
 
     for index in 0..POST_EXEC_INDEX {
-        let replay = TraceApiClient::<TransactionRequest>::replay_transaction(
-            fixture.client(),
-            fixture.transaction_hash(index),
-            HashSet::from_iter([TraceType::StateDiff, TraceType::Trace]),
-        )
-        .await?
-        .expect("transaction exists");
+        let replay: Option<TraceResultsWithTransactionHash> = fixture
+            .client()
+            .request(
+                "trace_replayTransaction",
+                (
+                    fixture.transaction_hash(index),
+                    HashSet::<TraceType>::from_iter([TraceType::StateDiff, TraceType::Trace]),
+                ),
+            )
+            .await?;
+        let replay = replay.expect("transaction exists");
         assert_settled_state_diff(
             &fixture,
             index,
@@ -35,13 +40,17 @@ async fn parity_replays_report_settled_state_diffs() -> eyre::Result<()> {
         .await?;
     }
 
-    let replays = TraceApiClient::<TransactionRequest>::replay_block_transactions(
-        fixture.client(),
-        fixture.block_hash().into(),
-        HashSet::from_iter([TraceType::StateDiff]),
-    )
-    .await?
-    .expect("block exists");
+    let replays: Option<Vec<TraceResultsWithTransactionHash>> = fixture
+        .client()
+        .request(
+            "trace_replayBlockTransactions",
+            (
+                BlockId::from(fixture.block_hash()),
+                HashSet::<TraceType>::from_iter([TraceType::StateDiff]),
+            ),
+        )
+        .await?;
+    let replays = replays.expect("block exists");
     assert_eq!(replays.len(), POST_EXEC_INDEX + 1, "trace_replayBlockTransactions replay count");
     for (index, replay) in replays.iter().take(POST_EXEC_INDEX).enumerate() {
         assert_settled_state_diff(
@@ -61,15 +70,17 @@ async fn trace_filter_covers_every_transaction() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
     let fixture = SettledBlock::sequence().await?;
 
-    let filtered = TraceApiClient::<TransactionRequest>::trace_filter(
-        fixture.client(),
-        TraceFilter {
-            from_block: Some(fixture.block_number()),
-            to_block: Some(fixture.block_number()),
-            ..Default::default()
-        },
-    )
-    .await?;
+    let filtered: Vec<LocalizedTransactionTrace> = fixture
+        .client()
+        .request(
+            "trace_filter",
+            (TraceFilter {
+                from_block: Some(fixture.block_number()),
+                to_block: Some(fixture.block_number()),
+                ..Default::default()
+            },),
+        )
+        .await?;
 
     let filtered_hashes: HashSet<_> =
         filtered.iter().filter_map(|trace| trace.transaction_hash).collect();
