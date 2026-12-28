@@ -75,7 +75,7 @@ A row is ported by a three-way merge of each of its files, `git merge-file` with
 | `txpool/src/transaction.rs` | `extra_balance_cost` replaces upstream's `set_op_fee_reservation`. Needs the `reth-transaction-pool` hook (§3). | not needed: upstream's `set_op_fee_reservation` does the same, and the validator row reserves Mantle's fees through it |
 | `txpool/src/estimated_da_size.rs` | The DA size estimate matches Mantle's executor: divide, then multiply by the scalar. | not needed: op-evm2's `tx_da_footprint` divides first too, and upstream's `pool_and_executor_footprints_agree` test passes |
 | `node/tests/it/debug_trace_post_exec.rs` | Test: deposit literals gain `eth_value` and `eth_tx_value`. Not in the patch. | ported |
-| `op-reth/DockerfileOp`, `op-reth/DockerfileOp.cross`, `op-reth/Cross.toml` | Image source label `mantle-xyz/reth`. `just docker-build-push-tags` builds the image from `DockerfileOp.cross`. Nothing references `op-reth/Cross.toml`; the release build uses the root one. | to port: `DockerfileOp.cross` (that recipe fails without it) and the label |
+| `op-reth/DockerfileOp`, `op-reth/DockerfileOp.cross`, `op-reth/Cross.toml` | Image source label `mantle-xyz/reth`. `just docker-build-push-tags` builds the image from `DockerfileOp.cross`. Nothing references `op-reth/Cross.toml`; the release build uses the root one. | done: the label and `DockerfileOp.cross`; `op-reth/Cross.toml` is left out |
 | `op-reth/dprint.json`, `examples/`, `flake.lock`, `flake.nix`, `funding.json`, `tests/` | Not carried by rc2. | `examples/` and `tests/` came back with #24591 |
 
 ## 3. Patched reth crates
