@@ -103,6 +103,11 @@ impl Estimate {
     }
 
     async fn run(self) -> Result<u64, ErrorObjectOwned> {
+        self.run_at(BlockId::latest()).await
+    }
+
+    /// Estimates at `at`. The provider has no pending block, as on a node between blocks.
+    async fn run_at(self, at: BlockId) -> Result<u64, ErrorObjectOwned> {
         let provider =
             MockEthProvider::<OpPrimitives>::new().with_chain_spec(MANTLE_MAINNET.clone());
         let header = Header {
@@ -140,7 +145,7 @@ impl Estimate {
         .build_inner();
         let api = OpEthApi::new(eth_api, None, U256::ZERO, None, false);
 
-        EthCall::estimate_gas_at(&api, self.request.into(), BlockId::latest(), self.overrides)
+        EthCall::estimate_gas_at(&api, self.request.into(), at, self.overrides)
             .await
             .map(|gas| gas.to())
             .map_err(Into::into)
@@ -279,7 +284,38 @@ async fn the_balance_covers_the_l1_data_fee_and_the_operator_fee() {
     assert_eq!(error(legacy.run().await).0, -32602);
 }
 
-/// Between blocks `pending` has no block, but its caller still has a balance.
+/// Estimates on `latest` and on `pending`, without a pending block in the provider, and checks
+/// that both fail the same way. `pending` then estimates on the latest block, so the funds have
+/// to be read there too.
+async fn fails_as_latest_on_pending(estimate: fn() -> Estimate) -> (i32, String) {
+    let latest = error(estimate().run_at(BlockId::latest()).await);
+    let pending = error(estimate().run_at(BlockId::pending()).await);
+    assert_eq!(pending, latest);
+    latest
+}
+
+/// The balance buys the gas of a transfer, but not its L1 data fee and operator fee.
+#[tokio::test]
+async fn pending_checks_the_l1_data_fee_as_latest() {
+    let transfer =
+        || Estimate::new(RICH, POOR).with_balance(RICH, 21_000 * GWEI).with_fee_cap(GWEI);
+    let (code, message) = fails_as_latest_on_pending(transfer).await;
+    assert_eq!(code, -32602);
+    let expected = "insufficient funds for gas + L1 data fee + operator fee + value: ";
+    assert!(message.starts_with(expected), "{message}");
+}
+
+/// Without a gas limit in the request, the error has the gas limit of the latest block.
+#[tokio::test]
+async fn pending_rejects_a_value_of_the_whole_balance_as_latest() {
+    let transfer =
+        || Estimate::new(POOR, RICH).with_balance(POOR, 5).with_value(5).with_fee_cap(GWEI);
+    let expected =
+        format!("failed with 60000000 gas: insufficient funds for transfer: address {POOR}");
+    assert_eq!(fails_as_latest_on_pending(transfer).await, (-32602, expected));
+}
+
+/// A block id with no block, but its caller still has a balance.
 #[test]
 fn the_balance_is_checked_without_a_block() {
     let funds = Funds {

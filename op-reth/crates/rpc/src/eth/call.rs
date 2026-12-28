@@ -6,7 +6,7 @@ use reth_chainspec::ChainSpecProvider;
 use reth_optimism_forks::OpHardforks;
 use reth_rpc_eth_api::{
     FromEthApiError, FromEvmError, RpcConvert, RpcTxReq,
-    helpers::{Call, EthCall, LoadState, SpawnBlocking, estimate::EstimateCall},
+    helpers::{Call, EthCall, LoadPendingBlock, LoadState, SpawnBlocking, estimate::EstimateCall},
 };
 use reth_rpc_eth_types::EthApiError;
 
@@ -32,14 +32,22 @@ where
         if let Some(fee_cap) = mantle_estimate::fee_cap(request.as_ref()) {
             let caller = request.as_ref().from.unwrap_or_default();
             let balance = overrides.state.as_ref().and_then(|state| state.get(&caller)?.balance);
+            // Without a pending block in the provider, upstream's estimate runs on the latest
+            // block, so read the funds there as well: `block_by_id(pending)` would find no block,
+            // and with it no L1 fees or block gas limit.
+            let funds_at = if at.is_pending() {
+                self.pending_block_env_and_cfg()?.origin.state_block_id()
+            } else {
+                at
+            };
             // As in upstream's `estimate_gas_at`, which takes its own permit after this one is
             // free.
             let permit = self.acquire_owned_blocking_io().await;
             let permit = permit.map_err(|_| EthApiError::InternalEthError)?;
             let read = self
-                .spawn_blocking_io_with_state(at, move |this, state| {
+                .spawn_blocking_io_with_state(funds_at, move |this, state| {
                     let _permit = permit;
-                    mantle_estimate::Funds::read(this.provider(), &state, at, caller, balance)
+                    mantle_estimate::Funds::read(this.provider(), &state, funds_at, caller, balance)
                         .map_err(Self::Error::from_eth_err)
                 })
                 .await?;
