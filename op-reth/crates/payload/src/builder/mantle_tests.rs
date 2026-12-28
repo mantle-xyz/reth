@@ -1,5 +1,5 @@
-//! `[MANTLE]` Builder-level tests of the EIP-7934 block size budget (`mantle-reth-block-size`).
-//! The budget's arithmetic is tested in that crate; these pin how the builder wires it in.
+//! `[MANTLE]` Builder-level tests of the EIP-7934 block size budget (`mantle-reth-block-size`),
+//! whose arithmetic is tested in that crate, and of pool transactions below the base fee.
 
 use super::{ExecutionInfo, OpPayloadBuilderCtx, RethPayloadTransactions};
 use crate::{OpPayloadBuilderAttributes, config::OpBuilderConfig};
@@ -100,12 +100,20 @@ fn the_builder_enables_the_budget_only_on_mantle_from_osaka() {
 
 /// Runs the pool loop on a funded signer with `budget`, returning the included transactions.
 fn included(budget: BlockSizeBudget, txs: Vec<OpPooledTransaction>) -> Vec<TxHash> {
-    let signer = Address::repeat_byte(0x11);
-    let state = MockEthProvider::<OpPrimitives>::new();
-    state.add_account(signer, ExtendedAccount::new(0, U256::MAX));
-    let mut db = StateProviderDatabase::new((&state).into_evm_state_provider());
     let chain_spec = Arc::new(OpChainSpecBuilder::optimism_mainnet().regolith_activated().build());
-    let ctx = ctx(chain_spec, 1, 100_000_000);
+    included_by(ctx(chain_spec, 1, 100_000_000), budget, txs)
+}
+
+fn included_by(
+    ctx: OpPayloadBuilderCtx<OpEvmConfig>,
+    budget: BlockSizeBudget,
+    txs: Vec<OpPooledTransaction>,
+) -> Vec<TxHash> {
+    let state = MockEthProvider::<OpPrimitives>::new();
+    for tx in &txs {
+        state.add_account(tx.sender(), ExtendedAccount::new(0, U256::MAX));
+    }
+    let mut db = StateProviderDatabase::new((&state).into_evm_state_provider());
     let mut builder = ctx.block_builder(&mut db).expect("block builder can be created");
     let mut info = ExecutionInfo { block_size: budget, ..ExecutionInfo::new() };
 
@@ -139,4 +147,37 @@ fn a_pool_tx_over_the_packing_target_is_skipped_only_when_the_budget_is_enabled(
     let enabled = BlockSizeBudget::new(true, true, 1, false);
     assert_eq!(included(enabled, txs.clone()), vec![*small.hash()]);
     assert_eq!(included(BlockSizeBudget::disabled(), txs), vec![*oversized.hash()]);
+}
+
+/// A pool transaction whose fee cap is below the block's base fee is skipped, and the build goes on
+/// to the next one.
+#[test]
+fn a_pool_tx_below_the_base_fee_is_skipped() {
+    let base_fee = 1_000_000_000;
+    let chain_spec = Arc::new(OpChainSpecBuilder::optimism_mainnet().regolith_activated().build());
+    let mut ctx = ctx(chain_spec, 1, 100_000_000);
+    ctx.config.parent_header = Arc::new(SealedHeader::seal_slow(Header {
+        base_fee_per_gas: Some(base_fee),
+        ..ctx.config.parent_header.header().clone()
+    }));
+    let pooled = |signer, max_fee_per_gas| {
+        let tx: OpTransactionSigned = TxEip1559 {
+            chain_id: 10,
+            gas_limit: 21_000,
+            max_fee_per_gas,
+            to: TxKind::Call(Address::repeat_byte(0x22)),
+            ..Default::default()
+        }
+        .into_signed(Signature::test_signature())
+        .into();
+        let encoded_length = tx.encode_2718_len();
+        let tx = Recovered::new_unchecked(tx, Address::repeat_byte(signer));
+        OpPooledTransaction::new(tx, encoded_length)
+    };
+    // The block's base fee is within an eighth of its parent's.
+    let underpriced = pooled(0x11, u128::from(base_fee / 2));
+    let covered = pooled(0x33, u128::from(base_fee * 2));
+
+    let txs = vec![underpriced, covered.clone()];
+    assert_eq!(included_by(ctx, BlockSizeBudget::disabled(), txs), vec![*covered.hash()]);
 }
