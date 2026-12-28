@@ -3,17 +3,17 @@
 use crate::sequencer::Error;
 use alloy_consensus::Header;
 use alloy_eips::{BlockId, BlockNumberOrTag};
-use alloy_json_rpc::{RpcRecv, RpcSend};
+use alloy_json_rpc::{RequestPacket, ResponsePacket, RpcRecv, RpcSend};
 use alloy_primitives::{B256, BlockNumber, Bytes, U64};
 use alloy_rlp::Decodable;
 use alloy_rpc_client::RpcClient;
 use alloy_rpc_types_eth::Filter;
-use alloy_transport::TransportErrorKind;
+use alloy_transport::{TransportError, TransportErrorKind, TransportFut, TransportResult};
 use jsonrpsee_core::{
     middleware::{Batch, BatchEntry, Notification, RpcServiceT},
     server::{BatchResponseBuilder, MethodResponse},
 };
-use jsonrpsee_types::{Params, Request};
+use jsonrpsee_types::{ErrorObjectOwned, Params, Request, error::reject_too_big_response};
 use parking_lot::Mutex;
 use reth_storage_api::{BlockReaderIdExt, TransactionsProvider};
 use schnellru::{ByLength, LruMap};
@@ -21,8 +21,10 @@ use serde_json::value::RawValue;
 use std::{
     future::Future,
     sync::Arc,
+    task,
     time::{Duration, Instant},
 };
+use tokio::sync::Semaphore;
 use tracing::{debug, warn};
 
 /// `[MANTLE]` Maximum number of filters installed on the historical endpoint that are tracked.
@@ -39,6 +41,145 @@ const MAX_MISSING_TRANSACTIONS: u32 = 16_384;
 /// only bounds how long a history backend that is still filling in would be skipped.
 const MISSING_TRANSACTION_TTL: Duration = Duration::from_secs(60);
 
+/// `[MANTLE]` Time allowed to connect to the historical endpoint.
+const HISTORICAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `[MANTLE]` Time allowed for one request to the historical endpoint, reading the body included.
+const HISTORICAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// `[MANTLE]` Requests forwarded to the historical endpoint at once. A forwarded answer is held in
+/// memory whole, so this times the response limit bounds what forwarding can occupy; further
+/// requests wait for a slot. Transaction and receipt lookups by hash take no slot, see
+/// [`takes_forwarding_slot`].
+const MAX_CONCURRENT_HISTORICAL_REQUESTS: usize = 8;
+
+/// `[MANTLE]` Whether a forwarded request waits for one of the
+/// [`MAX_CONCURRENT_HISTORICAL_REQUESTS`] slots.
+///
+/// A transaction is polled by hash until it lands. The node does not have it yet, so the first
+/// poll is forwarded, and again once [`MISSING_TRANSACTION_TTL`] has passed. Queued behind slow
+/// range queries, a receipt poll right after sending would wait for them. Both answers are a
+/// single transaction; flooding them is the gateway's to limit.
+fn takes_forwarding_slot(method: &str) -> bool {
+    !matches!(method, "eth_getTransactionByHash" | "eth_getTransactionReceipt")
+}
+
+/// `[MANTLE]` The node's own RPC limits, applied to forwarded answers. Forwarding runs in RPC
+/// middleware, ahead of the handlers that enforce these limits for local answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoricalRpcLimits {
+    /// Largest answer read from the historical endpoint and returned to the caller, in bytes
+    /// (`--rpc.max-response-size`).
+    pub max_response_bytes: usize,
+    /// Most logs a multi-block log query may return (`--rpc.max-logs-per-response`), `None` for
+    /// no limit.
+    pub max_logs_per_response: Option<usize>,
+}
+
+impl Default for HistoricalRpcLimits {
+    /// reth's defaults for `--rpc.max-response-size` (160 MB) and
+    /// `--rpc.max-logs-per-response` (20,000).
+    fn default() -> Self {
+        Self { max_response_bytes: 160 * 1024 * 1024, max_logs_per_response: Some(20_000) }
+    }
+}
+
+/// `[MANTLE]` A historical answer larger than [`HistoricalRpcLimits::max_response_bytes`]; reading
+/// stopped at the limit.
+#[derive(Debug, thiserror::Error)]
+#[error("historical response exceeds {limit} bytes")]
+struct ResponseTooLarge {
+    limit: usize,
+}
+
+/// `[MANTLE]` HTTP transport to the historical endpoint with timeouts and a cap on how much of an
+/// answer is read, so neither a slow endpoint nor a large answer can tie up the node.
+#[derive(Debug, Clone)]
+struct BoundedHttp {
+    client: reqwest::Client,
+    url: reqwest::Url,
+    max_response_bytes: usize,
+}
+
+impl BoundedHttp {
+    fn new(
+        url: reqwest::Url,
+        max_response_bytes: usize,
+        request_timeout: Duration,
+    ) -> Result<Self, Error> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(HISTORICAL_CONNECT_TIMEOUT)
+            .timeout(request_timeout)
+            .build()
+            .map_err(|err| Error::InvalidUrl(err.to_string()))?;
+        Ok(Self { client, url, max_response_bytes })
+    }
+
+    async fn send(self, req: RequestPacket) -> TransportResult<ResponsePacket> {
+        let body = serde_json::to_vec(&req).map_err(TransportError::ser_err)?;
+        let mut resp = self
+            .client
+            .post(self.url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(TransportErrorKind::custom)?;
+        let status = resp.status();
+        let too_large =
+            || TransportErrorKind::custom(ResponseTooLarge { limit: self.max_response_bytes });
+        if resp.content_length().is_some_and(|len| len > self.max_response_bytes as u64) {
+            return Err(too_large());
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(TransportErrorKind::custom)? {
+            if body.len() + chunk.len() > self.max_response_bytes {
+                return Err(too_large());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        if !status.is_success() {
+            // As alloy's HTTP transport: a JSON-RPC error carried by a non-2xx answer is still
+            // that error, anything else is an HTTP error.
+            if let Ok(response) = serde_json::from_slice::<ResponsePacket>(&body) &&
+                response.is_error()
+            {
+                return Ok(response);
+            }
+            return Err(TransportErrorKind::http_error(
+                status.as_u16(),
+                String::from_utf8_lossy(&body).into_owned(),
+            ));
+        }
+        serde_json::from_slice(&body)
+            .map_err(|err| TransportError::deser_err(err, String::from_utf8_lossy(&body)))
+    }
+}
+
+impl tower::Service<RequestPacket> for BoundedHttp {
+    type Response = ResponsePacket;
+    type Error = TransportError;
+    type Future = TransportFut<'static>;
+
+    fn poll_ready(&mut self, _cx: &mut task::Context<'_>) -> task::Poll<Result<(), Self::Error>> {
+        task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: RequestPacket) -> Self::Future {
+        Box::pin(self.clone().send(req))
+    }
+}
+
+/// `[MANTLE]` Returns the limit an answer exceeded, if the error is [`ResponseTooLarge`].
+fn response_too_large(err: &Error) -> Option<usize> {
+    let Error::TransportError(alloy_json_rpc::RpcError::Transport(TransportErrorKind::Custom(err))) =
+        err
+    else {
+        return None;
+    };
+    err.downcast_ref::<ResponseTooLarge>().map(|err| err.limit)
+}
+
 /// A client that can be used to forward RPC requests for historical data to an endpoint.
 ///
 /// This is intended to be used for OP-Mainnet pre-bedrock data, allowing users to query historical
@@ -50,15 +191,35 @@ pub struct HistoricalRpcClient {
 
 impl HistoricalRpcClient {
     /// Constructs a new historical RPC client with the given endpoint URL.
+    ///
+    /// `[MANTLE]` Applies reth's default limits; a node applies its own with
+    /// [`Self::with_limits`].
     pub fn new(endpoint: &str) -> Result<Self, Error> {
-        let client = RpcClient::new_http(
-            endpoint.parse::<reqwest::Url>().map_err(|err| Error::InvalidUrl(err.to_string()))?,
-        );
+        Self::with_limits(endpoint, HistoricalRpcLimits::default())
+    }
+
+    /// `[MANTLE]` Constructs a client that applies `limits` to forwarded answers. Requests time
+    /// out, and answers are read only up to [`HistoricalRpcLimits::max_response_bytes`].
+    pub fn with_limits(endpoint: &str, limits: HistoricalRpcLimits) -> Result<Self, Error> {
+        Self::with_request_timeout(endpoint, limits, HISTORICAL_REQUEST_TIMEOUT)
+    }
+
+    fn with_request_timeout(
+        endpoint: &str,
+        limits: HistoricalRpcLimits,
+        request_timeout: Duration,
+    ) -> Result<Self, Error> {
+        let url =
+            endpoint.parse::<reqwest::Url>().map_err(|err| Error::InvalidUrl(err.to_string()))?;
+        let is_local = alloy_transport::utils::guess_local_url(url.as_str());
+        let transport = BoundedHttp::new(url, limits.max_response_bytes, request_timeout)?;
+        let client = RpcClient::new(transport, is_local);
 
         Ok(Self {
             inner: Arc::new(HistoricalRpcClientInner {
                 historical_endpoint: endpoint.to_string(),
                 client,
+                limits,
             }),
         })
     }
@@ -70,6 +231,7 @@ impl HistoricalRpcClient {
             inner: Arc::new(HistoricalRpcClientInner {
                 historical_endpoint: "http://localhost:0".to_string(),
                 client,
+                limits: HistoricalRpcLimits::default(),
             }),
         }
     }
@@ -77,6 +239,11 @@ impl HistoricalRpcClient {
     /// Returns a reference to the underlying RPC client
     fn client(&self) -> &RpcClient {
         &self.inner.client
+    }
+
+    /// `[MANTLE]` The node's RPC limits applied to forwarded answers.
+    fn limits(&self) -> HistoricalRpcLimits {
+        self.inner.limits
     }
 
     /// Forwards a JSON-RPC request to the historical endpoint.
@@ -104,6 +271,7 @@ impl HistoricalRpcClient {
 struct HistoricalRpcClientInner {
     historical_endpoint: String,
     client: RpcClient,
+    limits: HistoricalRpcLimits,
 }
 
 /// A layer that provides historical RPC forwarding functionality for a given service.
@@ -204,14 +372,18 @@ where
                 return this.inner.batch(req).await;
             }
 
-            // the entire response is checked above so we can assume that these don't exceed
-            let mut batch_rp = BatchResponseBuilder::new_with_limit(usize::MAX);
+            // [MANTLE] Bounded like a local batch. Each call's answer is bounded on its own, but
+            // they accumulate here after the call has released its forwarding slot.
+            let mut batch_rp =
+                BatchResponseBuilder::new_with_limit(historical.client.limits().max_response_bytes);
             let mut got_notification = false;
 
             for batch_entry in req {
                 match batch_entry {
                     Ok(BatchEntry::Call(req)) => {
-                        let rp = this.call(req).await;
+                        // [MANTLE] As the server's own batch: a local answer may be streamed
+                        // (block traces over 1 MiB), and only its start would be joined.
+                        let rp = this.call(req).await.buffer().await;
                         if let Err(err) = batch_rp.append(rp) {
                             return err;
                         }
@@ -270,6 +442,9 @@ struct HistoricalRpcInner<P> {
     /// time of the report. Clients poll a pending transaction until it is included, and each
     /// poll would otherwise query the historical endpoint before the local pool.
     missing_transactions: Mutex<LruMap<B256, Instant, ByLength>>,
+    /// `[MANTLE]` Slots for requests in flight to the historical endpoint, see
+    /// [`MAX_CONCURRENT_HISTORICAL_REQUESTS`].
+    permits: Semaphore,
 }
 
 impl<P> HistoricalRpcInner<P> {
@@ -280,6 +455,7 @@ impl<P> HistoricalRpcInner<P> {
             bedrock_block,
             historical_filters: Mutex::new(LruMap::new(ByLength::new(MAX_HISTORICAL_FILTERS))),
             missing_transactions: Mutex::new(LruMap::new(ByLength::new(MAX_MISSING_TRANSACTIONS))),
+            permits: Semaphore::new(MAX_CONCURRENT_HISTORICAL_REQUESTS),
         }
     }
 }
@@ -456,6 +632,14 @@ where
             "forwarding request to historical endpoint"
         );
 
+        // [MANTLE] Hold a slot for the whole exchange, stitching included; see
+        // `MAX_CONCURRENT_HISTORICAL_REQUESTS`.
+        let _permit = if takes_forwarding_slot(req.method_name()) {
+            Some(self.permits.acquire().await.ok()?)
+        } else {
+            None
+        };
+
         let params = req.params();
         let params_str = params.as_str().unwrap_or("[]");
 
@@ -491,6 +675,13 @@ where
                     %err,
                     "historical endpoint request failed"
                 );
+                // [MANTLE] Answered as a local answer over the same limit would be.
+                if let Some(limit) = response_too_large(&err) {
+                    return Some(MethodResponse::error(
+                        req.id.clone(),
+                        reject_too_big_response(limit),
+                    ));
+                }
                 let error = match err {
                     Error::TransportError(alloy_transport::TransportError::ErrorResp(error)) => {
                         jsonrpsee_types::ErrorObject::owned(
@@ -534,8 +725,61 @@ where
             self.historical_filters.lock().insert(id, ());
         }
 
+        if let Some(error) = self.exceeds_max_logs(req, &raw) {
+            return Some(MethodResponse::error(req.id.clone(), error));
+        }
+
         let payload = jsonrpsee_types::ResponsePayload::success(raw);
-        Some(MethodResponse::response(req.id.clone(), payload, usize::MAX))
+        Some(MethodResponse::response(
+            req.id.clone(),
+            payload,
+            self.client.limits().max_response_bytes,
+        ))
+    }
+
+    /// `[MANTLE]` Applies `--rpc.max-logs-per-response` to a forwarded log query with the error a
+    /// local query gets: a multi-block query over the limit fails and names the range to retry,
+    /// which ends before the block in which the limit was crossed. A filter's range is known
+    /// only to the endpoint, so `eth_getFilterLogs` takes it from the logs returned.
+    fn exceeds_max_logs(&self, req: &Request<'_>, raw: &RawValue) -> Option<ErrorObjectOwned> {
+        #[derive(serde::Deserialize)]
+        struct LogBlock {
+            #[serde(rename = "blockNumber")]
+            block_number: Option<U64>,
+        }
+
+        let max_logs = self.client.limits().max_logs_per_response?;
+        let filter = match req.method_name() {
+            "eth_getLogs" => Some(req.params().one::<Filter>().ok()?),
+            "eth_getFilterLogs" => None,
+            _ => return None,
+        };
+        let logs = serde_json::from_str::<Vec<LogBlock>>(raw.get()).ok()?;
+        if logs.len() <= max_logs {
+            return None;
+        }
+        let block = |index: usize| logs[index].block_number.map(|number| number.to::<u64>());
+        let first = block(0)?;
+        let (from_block, multi_block) = match &filter {
+            Some(filter) if filter.get_block_hash().is_some() => return None,
+            Some(filter) => {
+                let from = filter.get_from_block().unwrap_or(first);
+                (from, filter.get_to_block() != Some(from))
+            }
+            None => (first, block(logs.len() - 1)? != first),
+        };
+        if !multi_block {
+            return None;
+        }
+        let crossed_in = block(max_logs)?;
+        let retry_to = if crossed_in <= from_block { from_block } else { crossed_in - 1 };
+        Some(ErrorObjectOwned::owned(
+            jsonrpsee_types::error::INVALID_PARAMS_CODE,
+            format!(
+                "query exceeds max results {max_logs}, retry with the range {from_block}-{retry_to}"
+            ),
+            None::<()>,
+        ))
     }
 
     /// Serves `eth_getBlockReceipts` against a historical endpoint that lacks the method by
@@ -549,7 +793,11 @@ where
         match self.fetch_stitched_block_receipts(req).await {
             Ok(raw) => {
                 let payload = jsonrpsee_types::ResponsePayload::success(raw);
-                MethodResponse::response(req.id.clone(), payload, usize::MAX)
+                MethodResponse::response(
+                    req.id.clone(),
+                    payload,
+                    self.client.limits().max_response_bytes,
+                )
             }
             Err(err) => {
                 warn!(

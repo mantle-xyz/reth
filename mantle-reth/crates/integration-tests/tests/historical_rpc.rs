@@ -392,3 +392,56 @@ async fn historical_rpc_configured_cutoff() {
     history.stop().unwrap();
     history.stopped().await;
 }
+
+/// The node's own `--rpc.max-logs-per-response` and `--rpc.max-response-size` apply to answers of
+/// the history endpoint.
+#[tokio::test]
+async fn historical_rpc_follows_the_node_s_limits() {
+    let server = Server::builder().build("127.0.0.1:0").await.unwrap();
+    let history_url = format!("http://{}", server.local_addr().unwrap());
+    let mut module = RpcModule::new(());
+    module
+        .register_method(
+            "eth_getLogs",
+            |_, _| json!([{ "blockNumber": "0x1" }, { "blockNumber": "0x2" }]),
+        )
+        .unwrap();
+    // Over the 1 MB limit below, and far under the default.
+    module.register_method("eth_getBlockByNumber", |_, _| "a".repeat(2 << 20)).unwrap();
+    let history = server.start(module);
+
+    let node =
+        MantleNode::new(RollupArgs { historical_rpc: Some(history_url), ..Default::default() });
+    let mut rpc = RpcServerArgs::default().with_unused_ports().with_http();
+    rpc.rpc_max_logs_per_response = 1.into();
+    rpc.rpc_max_response_size = 1.into();
+    with_configured_mantle_node_rpc_opts(
+        node,
+        mainnet_from_cutoff(),
+        mantle_payload_attributes,
+        TreeConfig::default(),
+        None,
+        rpc,
+        move |node, http| async move {
+            // Keeps the node, and so its RPC server, alive while the requests run.
+            let _node = node;
+            for (method, params, code, message) in [
+                (
+                    "eth_getLogs",
+                    json!([{ "fromBlock": "0x1", "toBlock": OLD_BLOCK }]),
+                    -32602,
+                    "query exceeds max results 1, retry with the range 1-1",
+                ),
+                ("eth_getBlockByNumber", json!([OLD_BLOCK, true]), -32008, "Response is too big"),
+            ] {
+                let params: Vec<Value> = serde_json::from_value(params).unwrap();
+                let error = http.request::<_, Value>(method, params).await.unwrap_err();
+                let RpcError::ErrorResp(error) = error else { panic!("{method}: {error:?}") };
+                assert_eq!((error.code, error.message.as_ref()), (code, message), "{method}");
+            }
+        },
+    )
+    .await;
+    history.stop().unwrap();
+    history.stopped().await;
+}

@@ -29,6 +29,9 @@ const COUNTERS: &[&str] = &[
     "preconf.build.resolved_payload_superseded_total",
     "preconf.build.pool_tx_on_committed_nonce_total",
     "preconf.build.pool_tx_already_applied_total",
+    // Pool transactions with a fee cap below the block's base fee, skipped by
+    // the build. The pool should never hand one out: steady state is 0.
+    "preconf.build.pool_tx_below_base_fee_total",
     "preconf.build.tx_nonce_already_used_total",
     "preconf.build.tx_over_block_limits_total",
     // The two halves of the block's RLP budget verdict; why they are counted
