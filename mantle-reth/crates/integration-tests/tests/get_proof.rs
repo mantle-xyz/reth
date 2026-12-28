@@ -1,12 +1,13 @@
-//! End-to-end regression guard for the Mantle `eth_getProof` override.
+//! End-to-end regression guard for `eth_getProof` on accounts that do not exist.
 //!
-//! The override mirrors upstream `EthState::get_proof` step-for-step and diverges only in
-//! the conversion: geth reports zero `codeHash`/`storageHash` for accounts that do not
-//! exist (go-ethereum#28357), not `KECCAK_EMPTY`/`EMPTY_ROOT_HASH`. This drives the real
-//! RPC handler — override wired, registered, and served — so a later refactor of the RPC
-//! wiring cannot pass silently, and covers the `keys != []` storage-proof branch plus the
-//! omitted-block-id (→ latest) path. Cross-client value comparison stays in the external
-//! `rpc_compat` suite (`eth_getProof_nonexistent_contract`).
+//! Upstream reth v2.12.1's `EthState::get_proof` converts the proof with
+//! `into_eip1186_response_with(keys, true)` (reth#28091): like geth (go-ethereum#28357), an
+//! account that does not exist reports a zero `codeHash`/`storageHash`, not
+//! `KECCAK_EMPTY`/`EMPTY_ROOT_HASH`. Mantle no longer overrides `eth_getProof`; this drives the
+//! real RPC handler so that a change upstream or in the RPC wiring cannot pass silently, and
+//! covers the `keys != []` storage-proof branch plus the omitted-block-id (→ latest) path.
+//! Cross-client value comparison stays in the external `rpc_compat` suite
+//! (`eth_getProof_nonexistent_contract`).
 
 use crate::helpers::with_mantle_rpc_client;
 use alloy_primitives::{Address, B256, U256, address, b256};

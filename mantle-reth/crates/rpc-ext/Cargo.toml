@@ -18,41 +18,31 @@ mantle-reth-flashblocks.workspace = true
 # The preconf response types and `DynPreconfHandler`, re-exported from here.
 mantle-reth-preconf.workspace = true
 reth-optimism-evm.workspace = true
+op-evm2 = { workspace = true, features = ["std"] }
 reth-optimism-forks.workspace = true
 
 # reth
 reth-chainspec.workspace = true
-reth-errors.workspace = true
 reth-primitives-traits.workspace = true
 reth-storage-api.workspace = true
-reth-evm.workspace = true
-reth-rpc.workspace = true
-reth-rpc-api.workspace = true
-reth-rpc-convert.workspace = true
 reth-rpc-eth-api.workspace = true
 reth-rpc-eth-types.workspace = true
 reth-rpc-server-types.workspace = true
-reth-tasks.workspace = true
-reth-trie-common = { workspace = true, features = ["eip1186"] }
 
 # alloy / op-alloy
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
-alloy-op-evm.workspace = true
 alloy-primitives.workspace = true
-alloy-rlp.workspace = true
 alloy-rpc-types-eth.workspace = true
-alloy-rpc-types-trace.workspace = true
-alloy-serde.workspace = true
-op-revm.workspace = true
-revm.workspace = true
-revm-inspectors.workspace = true
 
 # rpc
 jsonrpsee = { workspace = true, features = ["server", "macros"] }
-async-trait.workspace = true
 
 # misc
 metrics.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+# `MantleInsufficientFunds`, the funds check error that eth_estimateTotalFee wraps.
+mantle-reth-eth-api.workspace = true

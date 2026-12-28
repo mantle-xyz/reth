@@ -47,8 +47,8 @@ ported.
 | mantle-reth: chainspec, flashblocks-types, eth-api, ws-proxy | passes |
 | mantle-reth-preconf | passes, with its tests |
 | mantle-reth-flashblocks | passes, with its tests |
-| mantle-reth-rpc-ext | blocked by flashblocks. With flashblocks stubbed (12-23) it has about 20 errors, most in `debug_trace.rs` |
-| mantle-reth-cli | blocked by those two. With them and preconf stubbed (12-23) it compiles and passes its tests |
+| mantle-reth-rpc-ext | passes, with its tests |
+| mantle-reth-cli | passes, with its tests (formally accepted with the integration tests) |
 | mantle-reth-integration-tests | removed from the workspace: it needs jsonrpsee HTTP/WS clients, which reth v2.12's in-tree jsonrpsee no longer ships. Planned: this crate alone takes crates.io jsonrpsee `=0.26.2`, which `[patch]` does not replace, once the four crates above it compile |
 
 ## What changed to build op-reth on reth v2.12.1

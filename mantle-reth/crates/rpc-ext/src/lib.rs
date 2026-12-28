@@ -4,8 +4,11 @@
 //!
 //! - `eth_sendRawTransactionWithPreconf` — submits a raw transaction and returns a preconfirmation
 //!   event from the sequencer
-//! - `debug_traceBlock*` overrides that report a failed transaction trace per transaction, see
-//!   [`debug_trace`]
+//! - `eth_estimateTotalFee` — the L2 gas fee, the L1 data fee and the operator fee of a transaction
+//! - an `eth_simulateV1` override that rejects simulations crossing the Arsia activation, as
+//!   op-geth does
+//!
+//! `debug_traceBlock*` is upstream reth's.
 //!
 //! # Preconfirmation types
 //!
@@ -20,50 +23,41 @@
 )]
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
-pub mod debug_trace;
-pub use debug_trace::{MantleDebugTrace, MantleDebugTraceApiServer};
 pub use mantle_reth_preconf::wire::{
     DynPreconfHandler, PreconfLog, PreconfStatus, PreconfTxEvent, PreconfTxReceipt,
 };
 
 use alloy_consensus::{Header, Sealable};
 use alloy_eips::{BlockId, BlockNumberOrTag};
-use alloy_primitives::{Address, B256, Bytes, TxKind, U256};
-use alloy_rpc_types_eth::{
-    EIP1186AccountProofResponse, TransactionRequest, simulate::SimulatePayload,
-};
-use alloy_serde::JsonStorageKey;
-use async_trait::async_trait;
+use alloy_primitives::{B256, Bytes, TxKind, U256};
+use alloy_rpc_types_eth::{TransactionRequest, simulate::SimulatePayload, state::EvmOverrides};
 use jsonrpsee::{core::RpcResult, proc_macros::rpc, types::ErrorObject};
 use mantle_reth_flashblocks::{
     Metrics, PendingEthApi, PendingStateOverrides, rpc::CanonicalQueryAnchor,
 };
-use op_revm::constants::{GAS_ORACLE_CONTRACT, TOKEN_RATIO_SLOT};
+use op_evm2::constants::{GAS_ORACLE_CONTRACT, TOKEN_RATIO_SLOT};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
-use reth_errors::RethError;
 use reth_optimism_evm::extract_l1_info;
 use reth_optimism_forks::OpHardforks;
 use reth_optimism_rpc::SequencerClient;
 use reth_primitives_traits::{AlloyBlockHeader, Block, NodePrimitives};
 use reth_rpc_eth_api::{
-    EthApiTypes, FromEthApiError, FullEthApiTypes,
+    FromEthApiError, FullEthApiTypes, RpcTxReq,
     helpers::{EthApiSpec, EthCall, EthFees, EthState},
 };
-use reth_rpc_eth_types::{EthApiError, simulate};
-use reth_rpc_server_types::{constants::DEFAULT_MAX_PROOF_SLOTS, result::invalid_params_rpc_err};
+use reth_rpc_eth_types::simulate;
+use reth_rpc_server_types::result::invalid_params_rpc_err;
 use reth_storage_api::{
-    BlockIdReader, BlockNumReader, BlockReaderIdExt, StateProofProvider, StateProviderBox,
-    StateProviderFactory, errors::ProviderResult,
+    BlockIdReader, BlockNumReader, BlockReaderIdExt, StateProviderBox, StateProviderFactory,
+    errors::ProviderResult,
 };
-use reth_trie_common::AccountProof;
 use std::sync::Arc;
 use tracing::debug;
 
 // ─── RPC trait ───────────────────────────────────────────────────────────────
 
 /// Extension trait for the `eth_` namespace providing Mantle-specific RPC methods.
-#[cfg_attr(not(test), rpc(server, namespace = "eth"))]
-#[cfg_attr(test, rpc(server, client, namespace = "eth"))]
+#[rpc(server, namespace = "eth")]
 pub trait MantleEthApiExt {
     // eth_getBlockRange is retired and is not exposed over RPC.
 
@@ -105,27 +99,6 @@ pub trait MantleEthApiExt {
         payload: serde_json::Value,
         block_number: Option<BlockId>,
     ) -> RpcResult<serde_json::Value>;
-
-    /// Overrides `eth_getProof` to keep geth parity for accounts that do not exist.
-    ///
-    /// geth — including op-geth, Mantle's reference client — reports zero
-    /// `codeHash`/`storageHash` for nonexistent accounts
-    /// ([go-ethereum#28357](https://github.com/ethereum/go-ethereum/pull/28357)); reth's
-    /// standard conversion reports `KECCAK_EMPTY`/`EMPTY_ROOT_HASH`. The exclusion-proof
-    /// shape op-geth clients already parse must stay geth's, so this override routes the
-    /// proof through [`AccountProof::into_eip1186_response_with`] with
-    /// `zero_empty_account = true` (the knob upstream added for exactly this case), same as
-    /// the proofs-history node's `EthApiExt` override. Everything else — proof-window
-    /// enforcement, block-id resolution (pending included), off-thread trie walking —
-    /// delegates to the same helpers the standard implementation uses, so responses for
-    /// existing accounts are identical.
-    #[method(name = "getProof")]
-    async fn get_proof(
-        &self,
-        address: Address,
-        keys: Vec<JsonStorageKey>,
-        block_number: Option<BlockId>,
-    ) -> RpcResult<EIP1186AccountProofResponse>;
 }
 
 // ─── Implementation ───────────────────────────────────────────────────────────
@@ -134,7 +107,7 @@ pub trait MantleEthApiExt {
 ///
 /// Generic over:
 /// - `Provider` — used to resolve `BlockNumberOrTag` to concrete block numbers
-/// - `EthApi` — used for call simulation, fee estimation and the `eth_getProof` override
+/// - `EthApi` — used for call simulation and fee estimation
 #[derive(Debug, Clone)]
 pub struct MantleRpcExt<Provider, EthApi> {
     provider: Provider,
@@ -284,7 +257,6 @@ fn first_arsia_boundary_crossing(
     None
 }
 
-#[async_trait]
 impl<Provider, EthApi> MantleEthApiExtServer for MantleRpcExt<Provider, EthApi>
 where
     Provider: BlockIdReader
@@ -298,64 +270,11 @@ where
     EthApi: EthCall + EthFees + EthApiSpec + EthState + FullEthApiTypes + Send + Sync + 'static,
     EthApi::Primitives: NodePrimitives<BlockHeader = Header>,
     EthApi::Provider: ChainSpecProvider<ChainSpec: OpHardforks>,
+    RpcTxReq<EthApi::NetworkTypes>: AsRef<TransactionRequest> + AsMut<TransactionRequest>,
     // Lets `eth_simulateV1` surface the standard implementation's error verbatim, preserving the
     // spec-defined codes (-38010..-38026) instead of collapsing them into a generic -32000.
     ErrorObject<'static>: From<EthApi::Error>,
 {
-    async fn get_proof(
-        &self,
-        address: Address,
-        keys: Vec<JsonStorageKey>,
-        block_number: Option<BlockId>,
-    ) -> RpcResult<EIP1186AccountProofResponse> {
-        // [MANTLE] mirror of upstream `EthState::get_proof`
-        // (rpc-eth-api/src/helpers/state.rs) — re-sync on upstream bump. Sole divergence:
-        // the geth-parity conversion below.
-        //
-        // reth#27716: cap the key count before taking a proof permit.
-        if keys.len() > DEFAULT_MAX_PROOF_SLOTS {
-            return Err(ErrorObject::from(<EthApi as EthApiTypes>::Error::from_eth_err(
-                EthApiError::InvalidParams(format!(
-                    "storage key count {} exceeds limit {DEFAULT_MAX_PROOF_SLOTS}",
-                    keys.len(),
-                )),
-            )));
-        }
-
-        // The tracing permit (`--rpc.max-tracing-requests`) is the only concurrency bound on
-        // proof generation; it moves into the blocking task so it outlives a dropped request.
-        let permit = self
-            .eth_api()
-            .acquire_owned_tracing()
-            .await
-            .map_err(RethError::other)
-            .map_err(EthApiError::Internal)
-            .map_err(<EthApi as EthApiTypes>::Error::from_eth_err)
-            .map_err(ErrorObject::from)?;
-
-        // Omitted block param means latest, per the EIP-1898 geth convention
-        // (`BlockId::default()` is `Latest`, not a zero-ish hash/number).
-        let block_id = block_number.unwrap_or_default();
-        EthState::ensure_within_proof_window(self.eth_api(), block_id)
-            .map_err(ErrorObject::from)?;
-
-        self.eth_api()
-            .spawn_blocking_io_with_state(block_id, move |_, state| {
-                let _permit = permit;
-                let storage_keys = keys.iter().map(|key| key.as_b256()).collect::<Vec<_>>();
-                let proof: AccountProof = state
-                    .proof(Default::default(), address, &storage_keys)
-                    .map_err(<EthApi as EthApiTypes>::Error::from_eth_err)?;
-                // [MANTLE] geth parity (go-ethereum#28357): an account that does not exist
-                // reports zero `codeHash`/`storageHash` instead of `KECCAK_EMPTY`/
-                // `EMPTY_ROOT_HASH`, and a lone empty-trie sentinel node collapses to an empty
-                // proof array. Existing accounts are identical to the standard conversion.
-                Ok(proof.into_eip1186_response_with(keys, true))
-            })
-            .await
-            .map_err(ErrorObject::from)
-    }
-
     async fn send_raw_transaction_with_preconf(&self, bytes: Bytes) -> RpcResult<PreconfTxEvent> {
         // Path 1: local sequencer + preconf enabled → handle in-process.
         //
@@ -399,8 +318,10 @@ where
         block_number: Option<BlockId>,
     ) -> RpcResult<U256> {
         validate_estimate_total_fee_blob_fields(&request)?;
-        // reth#28690: hold a blocking IO permit like eth_estimateGas.
-        let _permit = self.eth_api().acquire_owned_blocking_io().await;
+        // No blocking IO permit is held across this request: the estimate takes its own
+        // (upstream's `estimate_gas_at`, and the pending entry's funds and L1 reads), and
+        // holding one around it deadlocks once every permit is held that way
+        // (`--rpc.max-blocking-io-requests 1` deadlocks on a single request).
 
         let block_id = block_number.unwrap_or(BlockId::Number(BlockNumberOrTag::Latest));
         // Capture once: gas execution, base fee, L1 attributes and token ratio must
@@ -484,13 +405,9 @@ where
             .run(|number| self.provider().block_hash(number), async {
                 let chain_spec = self.provider().chain_spec();
 
-                if !chain_spec.is_mantle_arsia_active_at_timestamp(timestamp) {
-                    return Err(ErrorObject::owned(
-                        -32000,
-                        "eth_estimateTotalFee is not supported for pre-Arsia blocks",
-                        None::<()>,
-                    ));
-                }
+                ensure_arsia_active(timestamp, |timestamp| {
+                    chain_spec.is_mantle_arsia_active_at_timestamp(timestamp)
+                })?;
 
                 let chain_id = chain_spec.chain().id();
                 validate_estimate_total_fee_request(&request, chain_id).map_err(|error| {
@@ -508,30 +425,24 @@ where
                     .map_err(|e| {
                         ErrorObject::owned(-32000, format!("invalid request: {e}"), None::<()>)
                     })?;
-                let overrides = context
-                    .as_ref()
-                    .map(|context| context.overrides(None, None))
-                    .unwrap_or_default();
                 let pending_api =
                     context.map(|context| PendingEthApi::new(self.eth_api().clone(), context));
-                // Estimate L2 gas through the same execution path as eth_estimateGas(pending).
-                let gas_estimate: U256 = async {
-                    if let Some(api) = pending_api.as_ref() {
-                        let estimate =
-                            EthCall::estimate_gas_at(api, transaction, block_id, overrides.clone())
-                                .await?;
-                        api.check_estimate_funds(request.clone(), estimate, overrides.state)
-                            .await?;
-                        Ok(estimate)
-                    } else {
-                        EthCall::estimate_gas_at(self.eth_api(), transaction, block_id, overrides)
-                            .await
-                    }
+                // Estimate L2 gas as eth_estimateGas does on the same block: on a preview,
+                // through the entry eth_estimateGas(pending) uses, which runs the funds checks
+                // of `latest` on the preview's state and applies the preview's changes itself;
+                // otherwise through `OpEthApi::estimate_gas_at` and its checks.
+                let gas_estimate: U256 = if let Some(api) = pending_api.as_ref() {
+                    api.estimate_gas_with_funds_checks(transaction, None, None).await
+                } else {
+                    EthCall::estimate_gas_at(
+                        self.eth_api(),
+                        transaction,
+                        block_id,
+                        EvmOverrides::default(),
+                    )
+                    .await
                 }
-                .await
-                .map_err(|e| {
-                    ErrorObject::owned(-32000, format!("failed to estimate gas: {e}"), None::<()>)
-                })?;
+                .map_err(estimate_gas_error)?;
 
                 let base_fee = U256::from(header_base_fee.unwrap_or(0));
 
@@ -593,7 +504,7 @@ where
                             header_base_fee,
                             chain_id,
                         )?;
-                        let spec_id = alloy_op_evm::spec_by_timestamp_after_bedrock(
+                        let spec_id = reth_optimism_evm::spec_by_timestamp_after_bedrock(
                             chain_spec.as_ref(),
                             timestamp,
                         );
@@ -742,6 +653,26 @@ where
             )
         })
     }
+}
+
+/// Refuses `eth_estimateTotalFee` on a block before Arsia, whose fee rules it does not model.
+///
+/// `is_arsia` reports whether Arsia is active at a given timestamp.
+fn ensure_arsia_active(timestamp: u64, is_arsia: impl Fn(u64) -> bool) -> RpcResult<()> {
+    if is_arsia(timestamp) {
+        Ok(())
+    } else {
+        Err(ErrorObject::owned(
+            -32000,
+            "eth_estimateTotalFee is not supported for pre-Arsia blocks",
+            None::<()>,
+        ))
+    }
+}
+
+/// Wraps an L2 gas estimation error, the funds checks' included, as rc2 does.
+fn estimate_gas_error(error: impl core::fmt::Display) -> ErrorObject<'static> {
+    ErrorObject::owned(-32000, format!("failed to estimate gas: {error}"), None::<()>)
 }
 
 fn validate_estimate_total_fee_blob_fields(request: &TransactionRequest) -> RpcResult<()> {
@@ -1002,7 +933,7 @@ mod tests {
         assert_eq!(
             test_l1_block_info().calculate_tx_l1_cost_for_estimate(
                 &envelope,
-                op_revm::OpSpecId::ARSIA,
+                op_evm2::OpSpecId::ARSIA,
                 80,
             ),
             U256::from(720_000_030_000_000u64)
@@ -1024,7 +955,7 @@ mod tests {
         assert_eq!(
             test_l1_block_info().calculate_tx_l1_cost_for_estimate(
                 &envelope,
-                op_revm::OpSpecId::ARSIA,
+                op_evm2::OpSpecId::ARSIA,
                 80,
             ),
             U256::from(720_000_030_000_000u64)
@@ -1054,7 +985,7 @@ mod tests {
         assert_eq!(
             test_l1_block_info().calculate_tx_l1_cost_for_estimate(
                 &envelope,
-                op_revm::OpSpecId::ARSIA,
+                op_evm2::OpSpecId::ARSIA,
                 80,
             ),
             U256::from(2_620_464_589_185_000u64)
@@ -1087,7 +1018,7 @@ mod tests {
         assert_eq!(
             test_l1_block_info().calculate_tx_l1_cost_for_estimate(
                 &envelope,
-                op_revm::OpSpecId::ARSIA,
+                op_evm2::OpSpecId::ARSIA,
                 80,
             ),
             U256::from(2_843_308_198_470_000u64)
@@ -1117,7 +1048,7 @@ mod tests {
         assert_eq!(
             test_l1_block_info().calculate_tx_l1_cost_for_estimate(
                 &envelope,
-                op_revm::OpSpecId::ARSIA,
+                op_evm2::OpSpecId::ARSIA,
                 80,
             ),
             U256::from(1_939_888_160_826_000u64)
@@ -1193,7 +1124,7 @@ mod tests {
         let signed = decoded.as_eip1559().expect("EIP-1559 envelope");
         assert_eq!(signed.tx().access_list, access_list);
 
-        let spec_id = op_revm::OpSpecId::ARSIA;
+        let spec_id = op_evm2::OpSpecId::ARSIA;
         let l1_info = test_l1_block_info();
         let without_list_cost =
             l1_info.calculate_tx_l1_cost_for_estimate(&without_list, spec_id, 80);
@@ -1244,7 +1175,7 @@ mod tests {
         assert_eq!(signed.tx().access_list, access_list);
         assert_eq!(signed.tx().authorization_list, authorization_list);
 
-        let spec_id = op_revm::OpSpecId::ARSIA;
+        let spec_id = op_evm2::OpSpecId::ARSIA;
         let l1_info = test_l1_block_info();
         let without_authorization_cost =
             l1_info.calculate_tx_l1_cost_for_estimate(&without_authorization, spec_id, 80);
@@ -1360,8 +1291,8 @@ mod tests {
 
     // ─── L1 data fee: deterministic tests with exact expected values ────
 
-    fn test_l1_block_info() -> op_revm::L1BlockInfo {
-        op_revm::L1BlockInfo {
+    fn test_l1_block_info() -> op_evm2::L1BlockInfo {
+        op_evm2::L1BlockInfo {
             l1_base_fee: U256::from(30_000_000_000u64),
             l1_base_fee_scalar: U256::from(5000u64),
             l1_blob_base_fee: Some(U256::from(1_000_000u64)),
@@ -1373,7 +1304,7 @@ mod tests {
 
     #[test]
     fn l1_cost_empty_calldata_hits_min_tx_size_floor() {
-        let spec_id = op_revm::OpSpecId::ARSIA;
+        let spec_id = op_evm2::OpSpecId::ARSIA;
         let request = TransactionRequest {
             to: Some(TxKind::Call(Default::default())),
             value: Some(U256::from(1)),
@@ -1395,7 +1326,7 @@ mod tests {
     fn l1_cost_empty_input_returns_zero() {
         let cost = test_l1_block_info().calculate_tx_l1_cost_for_estimate(
             &[],
-            op_revm::OpSpecId::ARSIA,
+            op_evm2::OpSpecId::ARSIA,
             80,
         );
         assert_eq!(cost, U256::ZERO);
@@ -1403,7 +1334,7 @@ mod tests {
 
     #[test]
     fn l1_cost_large_calldata_exceeds_min_tx_size() {
-        let spec_id = op_revm::OpSpecId::ARSIA;
+        let spec_id = op_evm2::OpSpecId::ARSIA;
         // High-entropy data defeats FastLZ compression → exceeds MinTxSizeScaled
         let data: Vec<u8> =
             (0u16..4096).map(|i| (i.wrapping_mul(31).wrapping_add(7)) as u8).collect();
@@ -1421,7 +1352,7 @@ mod tests {
 
     #[test]
     fn l1_cost_regression_full_envelope_vs_calldata_only() {
-        let spec_id = op_revm::OpSpecId::ARSIA;
+        let spec_id = op_evm2::OpSpecId::ARSIA;
         let request =
             TransactionRequest { to: Some(TxKind::Call(Default::default())), ..Default::default() };
         let envelope =
@@ -1520,7 +1451,7 @@ mod tests {
         //   slot 3 baseFeeScalar     = 169019  (bytes 16..20)
         //          blobBaseFeeScalar = 4544124 (bytes 20..24)
         //   slot 7 l1_blob_base_fee  = 0x0344616e
-        let info = |token_ratio: u64| op_revm::L1BlockInfo {
+        let info = |token_ratio: u64| op_evm2::L1BlockInfo {
             l1_base_fee: U256::from(0x411e_5766u64),
             l1_base_fee_scalar: U256::from(169_019u64),
             l1_blob_base_fee: Some(U256::from(0x0344_616eu64)),
@@ -1541,7 +1472,7 @@ mod tests {
         let envelope_gas = U256::from(capped_gas_for_l1_envelope(request.gas));
         let envelope = test_unsigned_tx_envelope(&request, envelope_gas, Some(0), 0x3569128);
 
-        let spec_id = op_revm::OpSpecId::ARSIA;
+        let spec_id = op_evm2::OpSpecId::ARSIA;
         // 3231 = parent (pre-update, the bug); 3224 = target post-state (correct, matches geth).
         let cost_parent = info(3231).calculate_tx_l1_cost_for_estimate(&envelope, spec_id, 80);
         let cost_target = info(3224).calculate_tx_l1_cost_for_estimate(&envelope, spec_id, 80);
@@ -1712,6 +1643,41 @@ mod tests {
                 None
             );
         }
+    }
+
+    // ─── eth_estimateTotalFee: Arsia gate and error wrapping ────────────
+
+    #[test]
+    fn estimate_total_fee_rejects_pre_arsia_blocks() {
+        let error = ensure_arsia_active(ARSIA_TIME - 1, is_arsia).unwrap_err();
+        assert_eq!(error.code(), -32000);
+        assert_eq!(error.message(), "eth_estimateTotalFee is not supported for pre-Arsia blocks");
+
+        assert!(ensure_arsia_active(ARSIA_TIME, is_arsia).is_ok());
+        assert!(ensure_arsia_active(ARSIA_TIME + 2, is_arsia).is_ok());
+    }
+
+    /// The funds checks' error reaches the caller with rc2's prefix and code, whichever path
+    /// (the pending entry or `OpEthApi::estimate_gas_at`) reported it. Built as at runtime:
+    /// `Funds::check_estimate` turns `MantleInsufficientFunds` into `EthApiError::InvalidParams`,
+    /// which reaches `estimate_gas_error` as an `OpEthApiError`.
+    #[test]
+    fn estimate_total_fee_keeps_the_funds_error_text() {
+        let funds = mantle_reth_eth_api::MantleInsufficientFunds {
+            total: U256::from(1_000_000u64),
+            balance: U256::from(999_999u64),
+        };
+        let runtime_error = reth_optimism_rpc::OpEthApiError::from(
+            reth_rpc_eth_types::EthApiError::InvalidParams(funds.to_string()),
+        );
+        let error = estimate_gas_error(runtime_error);
+        assert_eq!(error.code(), -32000);
+        assert_eq!(
+            error.message(),
+            "failed to estimate gas: insufficient funds for gas + L1 data fee + operator fee + \
+             value: have 999999, need 1000000"
+        );
+        assert!(error.data().is_none());
     }
 
     // ─── preconf event forwarding: byte-identity round-trip ─────────────
