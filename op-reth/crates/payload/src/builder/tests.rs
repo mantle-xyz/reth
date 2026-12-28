@@ -678,6 +678,47 @@ fn on_commit_reports_canonical_and_pre_refund_gas_separately_under_sdm_refund() 
     );
 }
 
+// zenith-security/2026-12-mantle#32: a pool candidate whose fee cap is below the block base fee
+// is skipped, and the build goes on, instead of a panic that leaves the slot without a payload.
+#[test]
+fn execute_best_transactions_skips_pool_tx_below_base_fee() {
+    let gas_limit = 1_000_000;
+    let chain_spec = Arc::new(OpChainSpecBuilder::optimism_mainnet().regolith_activated().build());
+    let mut ctx = payload_builder_ctx(chain_spec, gas_limit);
+    let parent_base_fee = 1_000_000_000;
+    ctx.config.parent_header = Arc::new(SealedHeader::seal_slow(Header {
+        gas_limit,
+        number: 0,
+        timestamp: 0,
+        base_fee_per_gas: Some(parent_base_fee),
+        ..Default::default()
+    }));
+
+    let signer = Address::repeat_byte(0x11);
+    let covered = op_pooled_tx_from(
+        signer,
+        TxEip1559 {
+            max_fee_per_gas: parent_base_fee as u128 * 2,
+            ..base_pooled_tx(0, Address::repeat_byte(0x22), MIN_TRANSACTION_GAS)
+        },
+    );
+    // max_fee_per_gas 1 wei, far below the next block's base fee
+    let underpriced = op_pooled_tx(1, signer, Address::repeat_byte(0x33));
+    let expected = vec![*covered.hash()];
+
+    let mut committed_txs = Vec::new();
+    let (_info, block_tx_hashes) = run_execute_best_transactions_with_ctx(
+        ctx,
+        signer,
+        vec![covered, underpriced],
+        None,
+        Some(&mut committed_txs),
+    );
+
+    assert_eq!(tx_hashes(&committed_txs), expected);
+    assert_eq!(block_tx_hashes, expected);
+}
+
 #[test]
 fn execute_best_transactions_respects_gas_limit_cap() {
     let mut committed_txs = Vec::new();
