@@ -109,6 +109,10 @@ use crate::{
 /// applied — so the log decides *whether*, and the calldata is decoded
 /// afterwards to learn *what*.
 ///
+/// An invalid transaction is left out of a block this node sequences, but fails
+/// a `derived` build (`no_tx_pool=true`), as upstream: that block has to be
+/// reproduced exactly.
+///
 /// Returns the deltas in block order; applying them out of order would let an
 /// add-then-remove of the same rule resolve backwards.
 fn execute_sequencer_transactions_watching_whitelist<'a, B>(
@@ -117,6 +121,7 @@ fn execute_sequencer_transactions_watching_whitelist<'a, B>(
     fifo: &PreconfTxSet,
     whitelist_contract: Option<Address>,
     block_size: BlockSizeBudget,
+    derived: bool,
 ) -> Result<(ExecutionInfo<OpTransactionSigned>, Vec<WhitelistDelta>), PayloadBuilderError>
 where
     B: OpBlockBuilder<'a>,
@@ -157,7 +162,7 @@ where
                 Err(BlockExecutionError::Validation(BlockValidationError::InvalidTx {
                     error,
                     ..
-                })) => {
+                })) if !derived => {
                     debug!(
                         target: "mantle::preconf::payload_builder",
                         %error, ?recovered,
@@ -2248,6 +2253,7 @@ impl<Pool, Client, Evm> PreconfPayloadBuilder<Pool, Client, Evm> {
                 ctx.parent().number().saturating_add(1),
                 produce_post_exec,
             ),
+            ctx.attributes().no_tx_pool,
         )?;
 
         // The allowlist this block is judged against — see `barred_by_allowlist`
