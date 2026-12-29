@@ -1,6 +1,5 @@
-//! Derived (`noTxPool`) payload attributes that reach a node while a preconf build is in progress.
-//!
-//! The payload service is assembled as `MantleNode` does it, on op-reth's node.
+//! Derived (`noTxPool`) payload attributes on a node with the preconf payload service: while a
+//! preconf build is in progress, and handed to the preconf service itself.
 
 use alloy_consensus::{Sealable, SignableTransaction, TxEip1559, TxEnvelope};
 use alloy_eips::eip2718::Encodable2718;
@@ -17,6 +16,7 @@ use mantle_reth_preconf::{
 };
 use op_alloy_consensus::{OpTxEnvelope, TxDeposit};
 use reth_chainspec::EthChainSpec;
+use reth_node_api::PayloadKind;
 use reth_node_builder::{Node, NodeBuilder, NodeConfig};
 use reth_optimism_node::{
     DerivedPayloadServiceBuilder, OpEngineTypes, OpNode, utils::optimism_payload_attributes,
@@ -37,34 +37,36 @@ use tokio::{
 /// Well under the three slots after which the stall watchdog would end the build by itself.
 const SOON: Duration = Duration::from_secs(2);
 
-/// Launches the node. A macro, because the type of a launched node cannot be written down.
+/// The preconf payload service, answering the transactions queued in `fifo`.
+fn preconf_service(fifo: &Arc<PreconfTxSet>) -> MantlePreconfServiceBuilder<OpPrimitives> {
+    let cfg = Arc::new(PreconfConfig {
+        enabled: true,
+        all_preconfs: true,
+        // No client gives up during the test.
+        preconf_timeout: Duration::from_secs(60),
+        ..Default::default()
+    });
+    MantlePreconfServiceBuilder::new(
+        cfg.clone(),
+        Arc::new(PreconfClassifier::from_config(&cfg)),
+        fifo.clone(),
+        None,
+        OpBuilderConfig::default(),
+        None,
+    )
+}
+
+/// Launches op-reth's node with `$payload_service`. A macro, because the type of a launched node
+/// cannot be written down.
 macro_rules! launch {
-    ($fifo:expr) => {{
-        let cfg = Arc::new(PreconfConfig {
-            enabled: true,
-            all_preconfs: true,
-            // No client gives up during the test.
-            preconf_timeout: Duration::from_secs(60),
-            ..Default::default()
-        });
-        let preconf = MantlePreconfServiceBuilder::<OpPrimitives>::new(
-            cfg.clone(),
-            Arc::new(PreconfClassifier::from_config(&cfg)),
-            $fifo.clone(),
-            None,
-            OpBuilderConfig::default(),
-            None,
-        );
-        let live_build = Arc::new(preconf.live_build());
-        let payload_service =
-            DerivedPayloadServiceBuilder::new(preconf).with_request_listener(live_build);
+    ($payload_service:expr) => {{
         // Every Mantle fork up to Arsia is active at Hoodi's genesis.
         let config = NodeConfig::test().map_chain(MANTLE_HOODI.clone()).with_unused_ports();
         let op_node = OpNode::default();
         NodeBuilder::new(config)
             .testing_node(Runtime::test())
             .with_types::<OpNode>()
-            .with_components(op_node.components().payload(payload_service))
+            .with_components(op_node.components().payload($payload_service))
             .with_add_ons(op_node.add_ons())
             .launch()
             .await?
@@ -170,7 +172,11 @@ async fn is_abandoned(payloads: &PayloadBuilderHandle<OpEngineTypes>, id: Payloa
 async fn a_derived_build_ends_the_preconf_build_in_progress() -> eyre::Result<()> {
     let signer = PrivateKeySigner::random();
     let fifo = queue();
-    let node = launch!(fifo);
+    let preconf = preconf_service(&fifo);
+    let live_build = Arc::new(preconf.live_build());
+    // As `MantleNode` assembles it.
+    let node =
+        launch!(DerivedPayloadServiceBuilder::new(preconf).with_request_listener(live_build));
 
     let build = start_build!(node, attributes(false, 0, vec![deposit(&signer)]));
     let first = submit(&fifo, &signer, transfer(&signer, 1, 0)).await;
@@ -194,5 +200,34 @@ async fn a_derived_build_ends_the_preconf_build_in_progress() -> eyre::Result<()
     // The consensus layer asks again, and gets the payload that is already built.
     start_build!(node, derived);
     assert!(is_abandoned(&node.payload_builder_handle, build).await, "after a repeated request");
+    Ok(())
+}
+
+/// `DerivedPayloadServiceBuilder` hands a derived build that failed for a reason of the node's own
+/// to the service it wraps. The preconf service must then build the block in full or not at all: it
+/// may not leave a transaction out, as it does in a block the node sequences.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_derived_build_of_the_preconf_service_leaves_no_transaction_out() -> eyre::Result<()> {
+    // Not wrapped, so the attributes reach the preconf service directly.
+    let node = launch!(preconf_service(&queue()));
+    let (signer, unfunded) = (PrivateKeySigner::random(), PrivateKeySigner::random());
+    let valid: Bytes = transfer(&signer, 1, 1).encoded_2718().into();
+    let invalid: Bytes = transfer(&unfunded, 0, 0).encoded_2718().into();
+
+    let id = start_build!(node, attributes(true, 0, vec![deposit(&signer), valid.clone()]));
+    let payload = node.payload_builder_handle.resolve_kind(id, PayloadKind::Earliest).await;
+    let payload = payload.expect("the job exists")?;
+    assert_eq!(payload.block().body().transactions.len(), 2, "a valid batch is built in full");
+
+    let batch = vec![deposit(&signer), invalid, valid];
+    let id = start_build!(node, attributes(true, 1, batch.clone()));
+    let payload = node.payload_builder_handle.resolve_kind(id, PayloadKind::Earliest).await;
+    let built = payload.expect("the job exists").map(|p| p.block().body().transactions.len());
+    assert!(built.is_err(), "built a block with {built:?} of 3 transactions");
+
+    let id = start_build!(node, attributes(false, 2, batch));
+    let payload = node.payload_builder_handle.resolve_kind(id, PayloadKind::Earliest).await;
+    let payload = payload.expect("the job exists")?;
+    assert_eq!(payload.block().body().transactions.len(), 2, "a sequenced block goes without it");
     Ok(())
 }
