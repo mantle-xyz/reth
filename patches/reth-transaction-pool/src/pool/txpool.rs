@@ -2090,6 +2090,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
 
         // The next transaction of this sender
         let on_chain_id = TransactionId::new(transaction.sender_id(), on_chain_nonce);
+        let base_fee = self.pending_fees.base_fee;
         {
             // Tracks the next nonce we expect if the transactions are gapless
             let mut next_nonce = on_chain_id.nonce;
@@ -2131,10 +2132,15 @@ impl<T: PoolTransaction> AllTransactions<T> {
                 } else {
                     tx.state.insert(TxState::NO_PARKED_ANCESTORS);
                 }
-                has_parked_ancestor = !tx.state.is_pending();
+
+                // Recheck the fee cap: a transaction parked behind a nonce gap keeps the
+                // `ENOUGH_FEE_CAP_BLOCK` it got on insertion, because a base fee increase only
+                // rechecks the pending sub-pool and `update` skips gapped senders.
+                Self::update_tx_base_fee(base_fee, tx);
 
                 // update the pool based on the state
                 tx.subpool = tx.state.into();
+                has_parked_ancestor = !tx.state.is_pending();
 
                 if inserted_tx_id.eq(id) {
                     // if it is the new transaction, track its updated state
@@ -3388,6 +3394,77 @@ mod tests {
         let InsertOk { state, .. } =
             pool.insert_tx(f.validated(tx), on_chain_balance, on_chain_nonce).unwrap();
         assert!(state.contains(TxState::NOT_TOO_MUCH_GAS));
+    }
+
+    /// Inserts a gapped transaction whose fee cap covers the base fee, raises the base fee above
+    /// it, then fills the gap. Returns the pool, the raised base fee and the ids of nonces 0..=2.
+    fn gap_fill_after_basefee_rise(
+        with_descendant: bool,
+    ) -> (TxPool<MockOrdering>, u64, Vec<TransactionId>) {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = TxPool::new(MockOrdering::default(), Default::default());
+        let start = pool.all_transactions.pending_fees.base_fee;
+        let raised = start + 100;
+        let balance = U256::from(u64::MAX);
+
+        let tx0 = MockTransaction::eip1559().with_max_fee(raised as u128 * 10).with_priority_fee(1);
+        let tx1 = tx0.next().with_max_fee(start as u128 + 10);
+        let tx2 = tx1.next().with_max_fee(raised as u128 * 10);
+
+        let mut ids = Vec::new();
+        let gapped = if with_descendant { vec![tx1, tx2] } else { vec![tx1] };
+        for tx in gapped {
+            let tx = f.validated(tx);
+            ids.push(*tx.id());
+            pool.add_transaction(tx, balance, 0, None).unwrap();
+        }
+        // parked behind the gap, yet flagged as covering the base fee at insertion
+        let tx1_state = pool.all_transactions.txs.get(&ids[0]).unwrap().state;
+        assert!(tx1_state.contains(TxState::ENOUGH_FEE_CAP_BLOCK));
+        assert_eq!(pool.all_transactions.txs.get(&ids[0]).unwrap().subpool, SubPool::Queued);
+
+        // only the pending sub-pool is rechecked, so the flag goes stale
+        pool.update_basefee(raised, |_| {});
+
+        let tx0 = f.validated(tx0);
+        ids.insert(0, *tx0.id());
+        pool.add_transaction(tx0, balance, 0, None).unwrap();
+        (pool, raised, ids)
+    }
+
+    // zenith-security/2026-12-mantle#32: closing a nonce gap promoted a transaction whose fee cap
+    // no longer covered the base fee, and the payload builder panicked on it.
+    #[test]
+    fn gap_fill_rechecks_fee_cap() {
+        let (pool, raised, ids) = gap_fill_after_basefee_rise(false);
+
+        assert_eq!(pool.all_transactions.txs.get(&ids[0]).unwrap().subpool, SubPool::Pending);
+        let tx1 = pool.all_transactions.txs.get(&ids[1]).unwrap();
+        assert!(!tx1.state.contains(TxState::ENOUGH_FEE_CAP_BLOCK));
+        assert_eq!(tx1.subpool, SubPool::BaseFee);
+
+        // what the payload builders iterate: block fees equal to the pool's
+        let attrs = BestTransactionsAttributes::new(
+            raised,
+            Some(pool.all_transactions.pending_fees.blob_fee as u64),
+        );
+        for tx in pool.best_transactions_with_attributes(attrs) {
+            assert!(tx.effective_tip_per_gas(raised).is_some(), "underpriced {:?}", tx.id());
+        }
+    }
+
+    // The parked-ancestor flag is derived after the fee recheck, so a transaction behind the
+    // repriced one stays parked too.
+    #[test]
+    fn gap_fill_parks_descendants_of_underpriced_tx() {
+        let (pool, _, ids) = gap_fill_after_basefee_rise(true);
+
+        assert_eq!(pool.all_transactions.txs.get(&ids[0]).unwrap().subpool, SubPool::Pending);
+        assert_eq!(pool.all_transactions.txs.get(&ids[1]).unwrap().subpool, SubPool::BaseFee);
+        let tx2 = pool.all_transactions.txs.get(&ids[2]).unwrap();
+        assert!(!tx2.state.contains(TxState::NO_PARKED_ANCESTORS));
+        assert_ne!(tx2.subpool, SubPool::Pending);
+        assert_eq!(pool.pending_pool.len(), 1);
     }
 
     #[test]

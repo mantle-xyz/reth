@@ -1376,9 +1376,22 @@ where
     let tx_da_size = tx.estimated_da_size();
     let tx_hash = *tx.hash();
     // Pool wrappers may override the tip, so read it before unwrapping.
-    let miner_fee = tx.effective_tip_per_gas(constraints.base_fee).expect(
-        "selected pool transaction must have a valid effective miner tip at the block base fee",
-    );
+    //
+    // `None` means the fee cap is below the block base fee. The pool should
+    // not hand such a transaction out (zenith-security/2026-12-mantle#32 was
+    // a way it did), but a value read from the pool must not end the build:
+    // skip it and its descendants, as for any other refused candidate.
+    let Some(miner_fee) = tx.effective_tip_per_gas(constraints.base_fee) else {
+        metrics::counter!("preconf.build.pool_tx_below_base_fee_total").increment(1);
+        warn!(
+            target: "mantle::preconf::payload_builder",
+            candidate = ?tx_hash, sender = ?tx.sender(), nonce = tx.nonce(),
+            max_fee_per_gas = tx.max_fee_per_gas(), base_fee = constraints.base_fee,
+            "pool transaction fee cap is below the block base fee; skipping it and its descendants"
+        );
+        best_txs.mark_invalid(tx.sender(), tx.nonce());
+        return Ok(BestTxStep::Continue);
+    };
     let tx = tx.into_consensus();
     let tx_uncompressed_size = tx.encode_2718_len() as u64;
 
@@ -1429,11 +1442,15 @@ where
     let Some(ticket) = pacer.reserve(tx.gas_limit(), tx_da_size) else {
         // Too big for what is left of this slice's allowance. Skipped rather
         // than treated as the end of the arm: stopping here would hold back
-        // every smaller transaction behind it for the rest of the tick, and a
-        // transaction declaring more gas than one slice's whole allowance would
-        // hold them back for the rest of the block. The iterator is rebuilt at
-        // the next boundary, so the skip lasts one slice and this transaction
-        // gets another chance against a larger allowance.
+        // every smaller transaction behind it for the rest of the tick. The
+        // iterator is rebuilt at the next boundary, so this transaction gets
+        // another chance against a larger allowance. One declaring more than a
+        // whole slice's share is not skipped for that alone: the pacer lets it
+        // borrow ahead of later slices, since otherwise every cheaper
+        // transaction would spend the allowance first and could keep it out of
+        // a block that had room for it. Once this slice has skipped anything,
+        // nothing after it may borrow, so a lower-tip transaction cannot jump
+        // the one skipped here.
         //
         // The one rejection slicing introduces, and the one to watch: a rate
         // that climbs means the per-slice allowance is holding transactions
@@ -1442,6 +1459,13 @@ where
         best_txs.mark_invalid(tx.signer(), tx.nonce());
         return Ok(BestTxStep::Continue);
     };
+    if ticket.borrowed() {
+        // Admitted past this slice's allowance. Watch it alongside the
+        // declared gas of what lands: a rate that climbs with declarations
+        // just above one slice's share means senders are inflating gas limits
+        // to jump the slice.
+        metrics::counter!("flashblocks.slice_borrow_total").increment(1);
+    }
 
     let recovered = tx.clone();
     let mut evm_gas_used = 0u64;
@@ -4116,6 +4140,56 @@ mod tests {
             // `natural_fees`.
             assert_eq!(info.total_fees, expected_fees);
             assert_ne!(info.total_fees, natural_fees);
+        }
+
+        // zenith-security/2026-12-mantle#32: a pool candidate whose fee cap is
+        // below the block base fee is skipped, not unwrapped into a panic that
+        // costs the slot its payload.
+        #[tokio::test]
+        async fn pool_tx_below_base_fee_is_skipped() {
+            let gas_limit = 1_000_000;
+            let signer = Address::repeat_byte(0x11);
+
+            let ctx = payload_builder_ctx(gas_limit);
+            let mut cache = CacheDB::new(EmptyDB::default());
+            cache.insert_account_info(
+                signer,
+                AccountInfo { balance: U256::MAX, ..Default::default() },
+            );
+            let mut db = State::builder().with_database(cache).with_bundle_update().build();
+            let mut builder = ctx.block_builder(&mut db).expect("block builder can be created");
+
+            let fee_cap: u128 = 1;
+            let tx = transfer(signer, fee_cap);
+            let mut best_txs = PayloadTransactionsFixed::new(vec![tx]);
+            let mut info = ExecutionInfo::<OpTransactionSigned>::default();
+            let fifo = PreconfTxSet::new(8);
+            let constraints = BuildConstraints {
+                block_gas_limit: gas_limit,
+                block_da_limit: None,
+                tx_da_limit: None,
+                da_footprint_gas_scalar: None,
+                base_fee: fee_cap as u64 + 1,
+                predicted_height: 1,
+                timestamp: 1,
+                max_uncompressed_block_size: None,
+            };
+            let mut pacer = AdmissionPacer::sweeping(gas_limit, gas_limit);
+
+            let step = apply_one_best_tx::<OpPrimitives, _>(
+                &mut best_txs,
+                &mut builder,
+                &mut info,
+                &fifo,
+                None,
+                &constraints,
+                &mut pacer,
+            )
+            .await
+            .expect("an underpriced candidate is refused, not a build error");
+            assert!(matches!(step, BestTxStep::Continue));
+            assert_eq!(info.cumulative_gas_used, 0, "the underpriced transfer was not included");
+            assert_eq!(info.total_fees, U256::ZERO);
         }
     }
 }

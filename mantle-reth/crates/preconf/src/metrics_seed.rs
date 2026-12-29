@@ -20,6 +20,7 @@
 /// `increment(0)` never clobbers.
 const COUNTERS: &[&str] = &[
     "flashblocks.slice_allowance_exhausted_total",
+    "flashblocks.slice_borrow_total",
     "flashblocks.oversized_slices_total",
     // Subscribers the publisher closed because `--flashblocks.max-subscribers`
     // were already connected. Steady state is 0.
@@ -28,6 +29,10 @@ const COUNTERS: &[&str] = &[
     "preconf.build.resolved_payload_superseded_total",
     "preconf.build.pool_tx_on_committed_nonce_total",
     "preconf.build.pool_tx_already_applied_total",
+    // Pool candidates whose fee cap is below the block base fee, skipped
+    // instead of ending the build. The pool should never hand one out, so
+    // steady state is 0 and any increment means its fee flags went stale.
+    "preconf.build.pool_tx_below_base_fee_total",
     "preconf.build.tx_nonce_already_used_total",
     "preconf.build.tx_over_block_limits_total",
     // The two halves of the block's RLP budget verdict; why they are counted
@@ -195,6 +200,8 @@ const HISTOGRAMS: &[&str] = &[
     "flashblocks.pool_maintenance_accounts",
     "flashblocks.best_txs_refresh_duration_ms",
     "preconf.api.handle_duration_ms",
+    // Validator call in admission, queue wait included.
+    "preconf.admit.validate_duration_ms",
     "preconf.build.lock_wait_ms",
     "preconf.build.canon_catchup_wait_ms",
     "preconf.execute.duration_ms",

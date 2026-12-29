@@ -186,10 +186,11 @@ where
         let BuildNewPayload { attributes: rpc_attrs, parent_hash, cache, state_root_handle } =
             input;
 
-        // Look up parent header — mirrors Base's pattern. Genesis edge
-        // case (parent_hash zero) intentionally surfaces as
-        // MissingParentBlock; the payload service handles that via the
-        // empty-payload fallback path.
+        // Look up parent header — mirrors Base's pattern. A missing parent
+        // (including the genesis edge case, parent_hash zero) surfaces as
+        // MissingParentBlock: the payload service counts a failed job and
+        // returns the error to the forkchoiceUpdated caller. There is no
+        // empty-payload fallback.
         let parent_header = self
             .builder
             .client()
