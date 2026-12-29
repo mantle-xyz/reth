@@ -203,6 +203,8 @@ const HISTOGRAMS: &[&str] = &[
     "flashblocks.pool_maintenance_accounts",
     "flashblocks.best_txs_refresh_duration_ms",
     "preconf.api.handle_duration_ms",
+    // Validator call in admission, queue wait included.
+    "preconf.admit.validate_duration_ms",
     "preconf.build.lock_wait_ms",
     "preconf.build.canon_catchup_wait_ms",
     "preconf.execute.duration_ms",
