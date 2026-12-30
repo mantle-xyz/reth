@@ -177,14 +177,19 @@ test-ci:
   cargo nextest run -p mantle-reth-integration-tests --tests
   cargo test --doc --workspace
 
-# Run the full local test suite (examples + benches + all features); see `test-ci` for the skip
+# Run the full local test suite (examples + benches + all features); see `test-ci` for the skip.
+# `reth-provider` is tested on its own, for the reason given at `clippy`: with it in the
+# `--workspace --all-features` build, the pinned `reth-evm` does not compile. The skip is not
+# needed there: `deny_args_set_through_env` is not one of its tests.
 test:
-  cargo test --workspace --lib --examples --tests --benches --all-features -- --skip deny_args_set_through_env
-  cargo test --workspace --lib --examples --tests --benches --all-features deny_args_set_through_env
+  cargo test --workspace --exclude reth-provider --lib --examples --tests --benches --all-features -- --skip deny_args_set_through_env
+  cargo test --workspace --exclude reth-provider --lib --examples --tests --benches --all-features deny_args_set_through_env
+  cargo test -p reth-provider --lib --examples --tests --benches --all-features
 
-# Run documentation tests
+# Run documentation tests (`reth-provider` on its own, as in `test`)
 test-doc:
-  cargo test --doc --workspace --all-features
+  cargo test --doc --workspace --exclude reth-provider --all-features
+  cargo test --doc -p reth-provider --all-features
 
 # Tests quarantined with `#[ignore]` for failing under parallel load only. Run
 # serially (`--test-threads=1`) they are deterministic; nightly runs this.
