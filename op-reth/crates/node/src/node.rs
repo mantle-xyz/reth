@@ -90,21 +90,34 @@ use url::Url;
 
 use reth_optimism_payload_builder::OpPayloadAttrs;
 
-/// `[MANTLE]` Mantle mainnet's first complete block after imported anchor 87,370,342.
-const MANTLE_MAINNET_HISTORY_START: u64 = 87_370_343;
+/// `[MANTLE]` Mantle mainnet's first Arsia block.
+///
+/// The node cannot execute blocks before Arsia: op-evm2 implements only Arsia's Mantle rules.
+/// So the default cutoff hands every request before Arsia to the historical endpoint (op-geth),
+/// which runs the rules those blocks were produced under. A method op-geth does not serve is
+/// answered locally and fails before Arsia.
+const MANTLE_MAINNET_FIRST_ARSIA_BLOCK: u64 = 94_355_444;
+
+/// `[MANTLE]` Mantle Sepolia's first Arsia block. See [`MANTLE_MAINNET_FIRST_ARSIA_BLOCK`].
+const MANTLE_SEPOLIA_FIRST_ARSIA_BLOCK: u64 = 36_438_664;
 
 /// `[MANTLE]` Returns the first block served locally when historical forwarding is on: the
-/// configured cutoff, else Mantle mainnet's first complete block after its state-import anchor,
-/// else the Bedrock block. Forwarding stays off when this is `None`.
+/// configured cutoff, else the first Arsia block on Mantle mainnet (5000) and Sepolia (5003), else
+/// the Bedrock block. Forwarding stays off when this is `None`.
+///
+/// Mantle Hoodi (50002) has no default: Arsia is active from its genesis, so it has no block
+/// before Arsia, and its Bedrock block 0 leaves forwarding off.
 fn resolve_historical_rpc_cutoff(
     configured: Option<u64>,
     chain_id: u64,
     bedrock_block: Option<u64>,
 ) -> Option<u64> {
-    configured
-        .or_else(|| (chain_id == 5000).then_some(MANTLE_MAINNET_HISTORY_START))
-        .or(bedrock_block)
-        .filter(|cutoff| *cutoff > 0)
+    let mantle_first_arsia_block = match chain_id {
+        5000 => Some(MANTLE_MAINNET_FIRST_ARSIA_BLOCK),
+        5003 => Some(MANTLE_SEPOLIA_FIRST_ARSIA_BLOCK),
+        _ => None,
+    };
+    configured.or(mantle_first_arsia_block).or(bedrock_block).filter(|cutoff| *cutoff > 0)
 }
 
 /// Builds [`OpPayloadAttrs`] for local/dev-mode payload generation.
@@ -773,7 +786,7 @@ where
             .block_number()
             .unwrap_or_default();
 
-        // [MANTLE] The cutoff may be configured or Mantle's, not only Bedrock.
+        // [MANTLE] The cutoff may be configured or Mantle's first Arsia block, not only Bedrock.
         let historical_rpc_cutoff = resolve_historical_rpc_cutoff(
             historical_rpc_cutoff,
             ctx.node.provider().chain_spec().chain().id(),
@@ -2014,19 +2027,27 @@ mod tests {
         );
     }
 
-    /// `[MANTLE]` A configured cutoff wins over the Mantle mainnet default, which wins over
-    /// Bedrock. A zero cutoff leaves forwarding off.
+    /// `[MANTLE]` A configured cutoff wins over the first Arsia block on Mantle mainnet and
+    /// Sepolia, which wins over Bedrock. A zero cutoff leaves forwarding off. Hoodi, Arsia from
+    /// genesis, has no default.
     #[test]
     fn historical_rpc_cutoff_precedence() {
+        assert_eq!(MANTLE_MAINNET_FIRST_ARSIA_BLOCK, 94_355_444);
+        assert_eq!(MANTLE_SEPOLIA_FIRST_ARSIA_BLOCK, 36_438_664);
         for (configured, chain_id, bedrock_block, expected) in [
-            (None, 5000, Some(0), Some(MANTLE_MAINNET_HISTORY_START)),
+            (None, 5000, Some(0), Some(MANTLE_MAINNET_FIRST_ARSIA_BLOCK)),
+            (None, 5000, None, Some(MANTLE_MAINNET_FIRST_ARSIA_BLOCK)),
             (Some(90_000_001), 5000, Some(0), Some(90_000_001)),
             (Some(0), 5000, Some(0), None),
             (None, 10, Some(105_235_063), Some(105_235_063)),
             (Some(42), 10, Some(105_235_063), Some(42)),
-            (None, 5003, Some(0), None),
-            (None, 5003, None, None),
+            (None, 5003, Some(0), Some(MANTLE_SEPOLIA_FIRST_ARSIA_BLOCK)),
+            (None, 5003, None, Some(MANTLE_SEPOLIA_FIRST_ARSIA_BLOCK)),
             (Some(42), 5003, Some(0), Some(42)),
+            (Some(0), 5003, Some(0), None),
+            (None, 50002, Some(0), None),
+            (None, 50002, None, None),
+            (Some(42), 50002, Some(0), Some(42)),
         ] {
             assert_eq!(
                 resolve_historical_rpc_cutoff(configured, chain_id, bedrock_block),

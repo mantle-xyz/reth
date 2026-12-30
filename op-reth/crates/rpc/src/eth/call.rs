@@ -30,6 +30,11 @@ where
     ) -> Result<U256, Self::Error> {
         // `mantle-reth-flashblocks` runs these steps on its preview for `pending`
         // (`estimate_with_funds_checks`): keep the two in step.
+        if !at.is_pending() {
+            // A Mantle block before Arsia is refused there (`evm_env_for_header`), before the
+            // funds checks below could report a balance error for it instead.
+            self.evm_env_at(at).await?;
+        }
         let (mut funds, mut allowance) = (None, None);
         if let Some(fee_cap) = mantle_estimate::fee_cap(request.as_ref()) {
             let caller = request.as_ref().from.unwrap_or_default();
@@ -73,7 +78,7 @@ where
 
 impl<N, Rpc> EstimateCall for OpEthApi<N, Rpc>
 where
-    N: RpcNodeCore,
+    N: RpcNodeCore<Provider: ChainSpecProvider<ChainSpec: OpHardforks>>,
     OpEthApiError: FromEvmError<N::Evm>,
     Rpc: RpcConvert<Primitives = N::Primitives, Error = OpEthApiError, Evm = N::Evm>,
 {
@@ -81,7 +86,7 @@ where
 
 impl<N, Rpc> Call for OpEthApi<N, Rpc>
 where
-    N: RpcNodeCore,
+    N: RpcNodeCore<Provider: ChainSpecProvider<ChainSpec: OpHardforks>>,
     OpEthApiError: FromEvmError<N::Evm>,
     Rpc: RpcConvert<Primitives = N::Primitives, Error = OpEthApiError, Evm = N::Evm>,
 {

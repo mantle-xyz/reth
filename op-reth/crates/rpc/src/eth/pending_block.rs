@@ -1,13 +1,18 @@
 //! Loads OP pending block for a RPC response.
 
-use crate::{OpEthApi, OpEthApiError, eth::memory_overlay::MemoryOverlayStateProvider};
+use crate::{
+    OpEthApi, OpEthApiError, error::MantlePreArsiaUnsupported,
+    eth::memory_overlay::MemoryOverlayStateProvider,
+};
 use alloy_consensus::BlockHeader;
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::B256;
 use alloy_rpc_types_eth::BlockOverrides;
-use reth_chainspec::Chain;
-use reth_evm::ConfigureEvm;
+use reth_chainspec::{Chain, ChainSpecProvider};
+use reth_errors::RethError;
+use reth_evm::{ConfigureEvm, EvmEnv as _, EvmEnvFor};
 use reth_optimism_flashblocks::PendingFlashBlock;
+use reth_optimism_forks::OpHardforks;
 use reth_primitives_traits::{HeaderTy, NodePrimitives, SealedHeader};
 use reth_rpc_eth_api::{
     FromEvmError, RpcConvert, RpcNodeCore, RpcNodeCoreExt,
@@ -21,7 +26,8 @@ use reth_rpc_eth_types::{
     error::FromEthApiError,
 };
 use reth_storage_api::{
-    BlockReaderIdExt, StateProviderBox, StateProviderFactory, errors::ProviderResult,
+    BlockReaderIdExt, ProviderHeader, StateProviderBox, StateProviderFactory,
+    errors::ProviderResult,
 };
 use tracing::{trace, warn};
 
@@ -160,10 +166,43 @@ where
 
 impl<N, Rpc> LoadPendingBlock for OpEthApi<N, Rpc>
 where
-    N: RpcNodeCore,
+    N: RpcNodeCore<Provider: ChainSpecProvider<ChainSpec: OpHardforks>>,
     OpEthApiError: FromEvmError<N::Evm>,
     Rpc: RpcConvert<Primitives = N::Primitives, Error = OpEthApiError>,
 {
+    /// `[MANTLE]` Upstream's default, refusing a next block before Mantle's Arsia
+    /// ([`MantlePreArsiaUnsupported`]).
+    ///
+    /// `eth_callBundle` and `mev_simBundle` run on this environment directly, without a block
+    /// executor, and their `timestamp` / `blockOverrides.time` may put the block before Arsia,
+    /// where op-evm2 would run OP's rules. The next block of the node's own chain is after Arsia,
+    /// so `pending` is not affected.
+    ///
+    /// `eth_callBundle` with a `pending` state block does not come here: upstream builds the
+    /// pending block's environment, whose rules are Arsia's, and then sets its `timestamp`, which
+    /// only changes the `TIMESTAMP` opcode and the base fee, not the rules. The same `timestamp`
+    /// with a state block that is not `pending` selects the rules here and is refused.
+    fn next_evm_env_with_overrides(
+        &self,
+        parent: &SealedHeader<ProviderHeader<Self::Provider>>,
+        block_overrides: Option<&BlockOverrides>,
+    ) -> Result<EvmEnvFor<Self::Evm>, Self::Error> {
+        let attributes =
+            self.pending_env_builder().pending_env_attributes(parent, block_overrides)?;
+        let evm_env = self
+            .evm_config()
+            .next_evm_env(parent, &attributes)
+            .map_err(RethError::other)
+            .map_err(Self::Error::from_eth_err)?;
+        // `N::Provider`'s chain spec: through `Self` the `OpHardforks` bound is not visible.
+        let chain_spec = self.inner.eth_api.provider().chain_spec();
+        let timestamp = evm_env.block_env().timestamp.saturating_to::<u64>();
+        if chain_spec.is_mantle() && !chain_spec.is_mantle_arsia_active_at_timestamp(timestamp) {
+            return Err(Self::Error::from_eth_err(EthApiError::other(MantlePreArsiaUnsupported)));
+        }
+        Ok(evm_env)
+    }
+
     #[inline]
     fn pending_block(&self) -> &tokio::sync::Mutex<Option<PendingBlock<N::Primitives>>> {
         self.inner.eth_api.pending_block()

@@ -28,9 +28,9 @@ use std::{
 use tokio::{sync::Semaphore, time::timeout};
 
 /// The first block served locally.
-const CUTOFF: u64 = 87_370_343;
-const OLD: &str = "0x5352a66"; // CUTOFF - 1
-const LOCAL: &str = "0x5352a67"; // CUTOFF
+const CUTOFF: u64 = 94_355_444;
+const OLD: &str = "0x59fbff3"; // CUTOFF - 1
+const LOCAL: &str = "0x59fbff4"; // CUTOFF
 
 type Historical = HistoricalRpcInner<MockEthProvider<OpPrimitives>>;
 

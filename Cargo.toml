@@ -451,6 +451,8 @@ dirs-next = "2.0.0"
 either = "1.15.0"
 eyre = "0.6.12"
 humantime = "2.3"
+# The JS tracer timeout syntax of reth v2.12.1 (`reth-rpc`'s `JsTraceInterrupt`).
+jiff = { version = "0.2.37", default-features = false, features = ["std"] }
 itertools = "0.14"
 mockall = "0.14.0"
 modular-bitfield = "0.13.1"
