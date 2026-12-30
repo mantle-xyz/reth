@@ -110,7 +110,7 @@ async fn proofs_history_wiring_serves_sidecar_rpc() {
     .await;
 }
 
-/// The auth port's `eth_getProof` is the sidecar's too (code review 2026-12-29, item 13).
+/// The auth port serves the sidecar-backed `eth_getProof` too.
 ///
 /// reth serves `eth_getProof` on the auth port through `EngineEthApi` whatever modules are
 /// selected, and that version refuses anything further below the tip than `--rpc.eth-proof-window`
