@@ -133,10 +133,9 @@ fn chain_spec_with_l1_fee_scalars(chain_id: u64) -> Arc<OpChainSpec> {
 ///   address `reth_optimism_evm::extract_l1_info` actually attributes the deposit to.
 /// - `is_system_transaction` is left `false` (`..Default::default()`), not `true` — this
 ///   transaction is actually executed (unlike `l1_info_deposit`'s callers, which only hash or
-///   re-encode its bytes without running it through the EVM), and `OpRevm`'s `validate_env` rejects
-///   a system-flagged deposit outright once Regolith is active
-///   (`OpTransactionError::DepositSystemTxPostRegolith`, `op-revm/src/handler.rs`) — which this
-///   chain is, from genesis.
+///   re-encode its bytes without running it through the EVM), and op-evm2 fails a system-flagged
+///   deposit without executing it once Regolith is active (`DepositFailure::SystemTxPostRegolith`)
+///   — which this chain is, from genesis.
 fn l1_info_tx(timestamp: u64) -> alloy_primitives::Bytes {
     let mut payload = [0u8; 174];
     payload[0..4].copy_from_slice(&L1_BASE_FEE_SCALAR.to_be_bytes());

@@ -1600,9 +1600,9 @@ async fn get_logs_takes_blocks_at_or_below_the_tip_from_canonical_only() {
 
 /// A code-less account touched by the overlay must not gain code in the overrides.
 ///
-/// REVM pads bytecode for jump-destination analysis, so the execution-time form of
-/// empty code is a trailing `STOP`. Serialising that into the pending override makes
-/// `EXTCODESIZE` report 1 for a plain wallet, which flips every `isContract()` guard.
+/// evm2 pads bytecode with trailing zero bytes, so the execution-time form of empty
+/// code is not empty. Serialising that into the pending override makes `EXTCODESIZE`
+/// report a size for a plain wallet, which flips every `isContract()` guard.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_touched_account_without_code_stays_without_code_in_the_overrides() {
     let (harness, _node) = launch_flashblocks_consumer!(3, 3);
@@ -2148,7 +2148,7 @@ async fn a_contract_destroyed_in_its_creating_transaction_is_empty_at_pending() 
 
 /// A wallet the overlay touched must still report no code.
 ///
-/// Guards the same REVM-padding trap as
+/// Guards the same bytecode-padding trap as
 /// `a_touched_account_without_code_stays_without_code_in_the_overrides`, one
 /// layer further out: there the padding would be written into the override,
 /// here it would be served straight to a client by `eth_getCode`. Canonical

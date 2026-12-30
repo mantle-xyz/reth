@@ -14,7 +14,7 @@ ported.
 | evm2, evm2-inspectors | crates.io `1.0.0`, as reth v2.12.1 pins |
 | `op-reth/` | `ethereum-optimism/optimism#24591` head `af8db35f` (op-reth on evm2), copied over the rc2 tree |
 | op-evm2 | `mantle-xyz/mantle-v2` branch `dev/eip-8141`, vendored from `ethereum-optimism/optimism#24540` head `63b1867c` and ported to evm2 1.0 |
-| op-alloy, alloy-op-hardforks, op-revm, alloy-op-evm | `mantle-xyz/mantle-v2` branch `dev/eip-8141` |
+| op-alloy, alloy-op-hardforks | `mantle-xyz/mantle-v2` branch `dev/eip-8141` |
 | alloy | `2.7.0`, as reth v2.12.1 pins |
 | Rust | `1.100`, the MSRV of reth v2.12.1 and evm2 1.0 |
 

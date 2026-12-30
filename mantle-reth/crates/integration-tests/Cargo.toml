@@ -120,14 +120,10 @@ op-alloy-rpc-types-engine = { workspace = true }
 # the wrong thing.
 op-alloy-rpc-types = { workspace = true }
 
-# op-evm2: Mantle predeploy constants, and the executor `token_ratio_midblock`
-# drives directly.
+# op-evm2: Mantle predeploy constants, and the executor `token_ratio_midblock` and
+# `replay` drive directly.
 op-evm2 = { workspace = true, features = ["std"] }
 evm2 = { workspace = true, features = ["std"] }
-
-# revm / op-revm: only `tests/replay.rs` (offline mainnet replays) still uses them.
-revm = { workspace = true, features = ["std"] }
-op-revm = { workspace = true, features = ["std"] }
 
 # misc
 arc-swap = { workspace = true }

@@ -33,7 +33,7 @@ pub fn mantle_test_chain_spec() -> Arc<OpChainSpec> {
 ///   leaving the paths Jovian changes — `blob_gas_used` carrying a block's DA footprint among them
 ///   — unexercised.
 /// * the `L1Block` predeploy at `0x42..15`, holding the DA footprint gas scalar at slot 8, big-
-///   endian at byte offset 18 (`DA_FOOTPRINT_GAS_SCALAR_SLOT` / `_OFFSET` in op-revm). On a real
+///   endian at byte offset 18 (`DA_FOOTPRINT_GAS_SCALAR_SLOT` / `_OFFSET` in op-evm2). On a real
 ///   chain that value arrives in each block's L1 info transaction; [`mantle_payload_attributes`]
 ///   sends none, so genesis is the only way it can be there. Its value, 100, is the devnet's: a
 ///   bare transfer sits at the 100-byte DA floor and produces the footprint of 10000 seen in devnet
