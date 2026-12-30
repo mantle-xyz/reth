@@ -121,36 +121,17 @@ impl From<TxConditionalErr> for jsonrpsee_types::error::ErrorObject<'static> {
     }
 }
 
-/// JSON-RPC code of [`MantlePreArsiaUnsupported`]: `-32000`, the code `mantle-reth-rpc-ext`
-/// gives its other refusals around Arsia (`eth_estimateTotalFee is not supported for pre-Arsia
-/// blocks`, and `eth_simulateV1 does not support crossing the Mantle Arsia activation boundary`
-/// for a simulation that crosses it).
+/// JSON-RPC code of [`MantlePreArsiaUnsupported`], the same `-32000` that
+/// `mantle-reth-rpc-ext` uses for its other refusals around Arsia.
 pub const MANTLE_PRE_ARSIA_UNSUPPORTED_CODE: i32 = -32000;
 
-/// A request that would run the EVM at a Mantle block before Arsia without a block executor.
+/// A request that would run the EVM at a Mantle block before Arsia outside a block executor.
 ///
-/// op-evm2 implements only Arsia's Mantle rules: before Arsia it falls back to OP's spec and
-/// precompiles, so such a request would silently return OP's result. Where it is refused:
-///
-/// - `OpEthApi::evm_env_for_header`, the environment of an existing block: `eth_call`,
-///   `eth_estimateGas` (before its funds checks), `eth_createAccessList`, `eth_callMany`,
-///   `trace_call`, `trace_callMany`, `debug_traceCall`, and the replaying methods that take their
-///   environment from there.
-/// - `OpEthApi::next_evm_env_with_overrides`, the environment of the block after a state block:
-///   `eth_callBundle` and `mev_simBundle`, whose `timestamp` / `blockOverrides.time` may date it
-///   before Arsia. `mev_simBundle` also takes its parent's environment first
-///   (`evm_env_and_recovered_block_at`, through `evm_env_for_header` unless the parent is
-///   `pending`), so a parent before Arsia is refused even when the next block is after it: with
-///   Arsia's last block before it (94,355,443 on mainnet) as parent, `mev_simBundle` is refused
-///   while `eth_callBundle` on the same state block runs in the first Arsia block.
-/// - `mantle-reth-rpc-ext`'s `eth_simulateV1` override, for a simulation whose parent is before
-///   Arsia. One that crosses Arsia keeps that override's own op-geth message.
-///
-/// Requests that execute whole blocks are refused by op-evm2's block executor instead
-/// (`MantlePreArsiaBlock`, in `apply_pre_execution_changes`): raw `debug_traceBlock`,
-/// `debug_traceBadBlock`, `debug_executionWitness` and `debug_executePayload`. With
-/// `--rollup.historicalrpc` the methods op-geth serves are forwarded for blocks before the cutoff
-/// before reaching any of these.
+/// op-evm2 implements only Arsia's Mantle rules, so such a request would silently return
+/// OP's result. It is returned by `OpEthApi::evm_env_for_header`,
+/// `OpEthApi::next_evm_env_with_overrides` and `mantle-reth-rpc-ext`'s `eth_simulateV1`
+/// override; see those for the methods each covers. Requests that execute whole blocks are
+/// refused by op-evm2's block executor instead (`MantlePreArsiaBlock`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("this method is not supported for pre-Arsia blocks")]
 pub struct MantlePreArsiaUnsupported;
