@@ -3,7 +3,8 @@
 //! The sidecar has three pieces that must be installed together:
 //!
 //! - the [`OpProofsExEx`] writer, which mirrors each block's trie updates into the MDBX sidecar,
-//! - the `eth_getProof` / `debug_*` RPC overrides, which serve reads from that sidecar,
+//! - the `eth_getProof` / `debug_*` RPC overrides, which serve reads from that sidecar (the
+//!   `eth_getProof` override also on the auth port),
 //! - a metrics task reporting sidecar DB stats ([`spawn_proofs_db_metrics`]).
 //!
 //! They live here rather than in `main.rs` so the integration tests exercise the same wiring the
@@ -81,6 +82,7 @@ macro_rules! install_proofs_history {
                     "Installing proofs-history RPC overrides (eth_getProof, debug_*)"
                 );
                 let api_ext = EthApiExt::new(ctx.registry.eth_api().clone(), storage.clone());
+                let auth_api_ext = EthApiExt::new(ctx.registry.eth_api().clone(), storage.clone());
                 let debug_ext = DebugApiExt::new(
                     ctx.node().provider().clone(),
                     ctx.registry.eth_api().clone(),
@@ -92,6 +94,10 @@ macro_rules! install_proofs_history {
                 // methods of the same name. The debug overrides only go where the debug namespace
                 // is enabled: `replace_configured` would add them to every transport.
                 ctx.modules.replace_configured(api_ext.into_rpc())?;
+                // The auth port serves `eth_getProof` regardless of the module selection
+                // (reth's `EngineEthApi`), bounded by `--rpc.eth-proof-window` and blind to the
+                // sidecar. op-node with `--fetch-withdrawal-root-from-state` asks it there.
+                ctx.auth_module.replace_auth_methods(auth_api_ext.into_rpc())?;
                 ctx.modules.add_or_replace_if_module_configured(
                     reth_rpc_builder::RethRpcModule::Debug,
                     debug_ext.into_rpc(),

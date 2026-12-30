@@ -110,6 +110,66 @@ async fn proofs_history_wiring_serves_sidecar_rpc() {
     .await;
 }
 
+/// The auth port serves the sidecar-backed `eth_getProof` too.
+///
+/// reth serves `eth_getProof` on the auth port through `EngineEthApi` whatever modules are
+/// selected, and that version refuses anything further below the tip than `--rpc.eth-proof-window`
+/// (default 0) with `ExceedsMaxProofWindow`. op-node with `--fetch-withdrawal-root-from-state`
+/// asks the auth port for these proofs to compute output roots, so the hook has to replace the
+/// method there as well as on HTTP/WS/IPC. Genesis is in the sidecar (it is seeded there) but two
+/// blocks below the tip: only the sidecar's `eth_getProof` answers it.
+#[tokio::test]
+async fn proofs_history_serves_auth_port_get_proof() {
+    let sidecar = tempfile::tempdir().expect("tempdir");
+    let sidecar_path = sidecar.path().join("proofs");
+
+    let args = RollupArgs {
+        proofs_history: true,
+        history: ProofsHistoryStorageArgs {
+            storage_path: Some(sidecar_path.clone()),
+            storage_version: Some(ProofsStorageVersion::V2),
+        },
+        ..Default::default()
+    };
+
+    // Pin the window reth's own `eth_getProof` allows: the test tells the two versions apart only
+    // while genesis, two blocks below the tip, is outside it.
+    let mut rpc = RpcServerArgs::default().with_unused_ports().with_http();
+    rpc.rpc_eth_proof_window = 0;
+    with_configured_mantle_node_rpc_opts(
+        MantleNode::default(),
+        mantle_test_chain_spec(),
+        mantle_payload_attributes,
+        TreeConfig::default(),
+        Some((args, sidecar_path)),
+        rpc,
+        async |node, client| {
+            let mut node = node;
+            for _ in 0..2 {
+                let block = node.advance_block().await.expect("mine block");
+                node.sync_to(block.block().hash()).await.expect("settle block");
+            }
+
+            let params = (Address::ZERO, Vec::<String>::new(), "0x0");
+            let auth = node.inner.auth_server_handle().http_client();
+            let from_auth: Value =
+                auth.request("eth_getProof", params.clone()).await.unwrap_or_else(|error| {
+                    panic!(
+                        "auth port eth_getProof below the proof window must be served from the \
+                         sidecar, got {error:?}"
+                    )
+                });
+            assert!(from_auth["accountProof"].is_array(), "expected an account proof back");
+
+            // Same answer as the HTTP override, which reads the sidecar.
+            let from_http: Value =
+                client.request("eth_getProof", params).await.expect("HTTP eth_getProof");
+            assert_eq!(from_auth, from_http, "auth and HTTP eth_getProof must agree");
+        },
+    )
+    .await;
+}
+
 /// Regression: enabling `--proofs-history` must not drop the Mantle RPC extensions.
 ///
 /// reth keeps a single `extend_rpc_modules` hook slot. The proofs-history wiring installs its own
