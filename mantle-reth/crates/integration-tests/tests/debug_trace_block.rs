@@ -19,6 +19,7 @@ use alloy_primitives::{Address, B256, Bytes, TxKind, U256, address};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
 use mantle_reth_cli::node::MantleNode;
 use mantle_reth_integration_tests::{RpcClient, TransportError};
+use op_alloy_consensus::TxDeposit;
 use reth_chainspec::EthChainSpec;
 use reth_e2e_test_utils::{NodeHelperType, transaction::TransactionTestContext, wallet::Wallet};
 use reth_node_api::TreeConfig;
@@ -34,17 +35,33 @@ const LATER_TO: Address = address!("00000000000000000000000000000000000000bb");
 /// one empty log.
 const LOGGER_INIT_CODE: [u8; 15] = alloy_primitives::hex!("6560006000a0006000526006601af3");
 
+/// A deposit that mints and transfers `BVM_ETH`, then logs. Its receipt has the `Mint` and the
+/// `Transfer` the protocol emits before the creation, then the empty log of the init code,
+/// `PUSH1 0 PUSH1 0 LOG0 STOP`.
+fn minting_deposit() -> TxDeposit {
+    TxDeposit {
+        source_hash: B256::with_last_byte(2),
+        from: LATER_TO,
+        to: TxKind::Create,
+        gas_limit: 100_000,
+        eth_value: U256::from(2),
+        eth_tx_value: Some(U256::from(1)),
+        input: alloy_primitives::hex!("60006000a000").into(),
+        ..Default::default()
+    }
+}
+
 /// `mantle_payload_attributes` plus an Arsia L1-attributes deposit (all fee
-/// parameters zero) as the first transaction of every block.
+/// parameters zero) and [`minting_deposit`] as the first transactions of every block.
 ///
 /// The receipt RPCs derive each receipt's L1 fee fields from the block's
 /// L1-attributes transaction and refuse a block without one, so the block whose
 /// log indexes are checked against `eth_getBlockReceipts` needs it.
-fn attrs_with_l1_info(timestamp: u64) -> reth_optimism_node::payload::OpPayloadAttrs {
+fn attrs_with_deposits(timestamp: u64) -> reth_optimism_node::payload::OpPayloadAttrs {
     const L1_BLOCK: Address = address!("4200000000000000000000000000000000000015");
     let mut calldata = vec![0u8; 178];
     calldata[0..4].copy_from_slice(&alloy_primitives::hex!("49e72383")); // setL1BlockValuesArsia
-    let deposit = op_alloy_consensus::TxDeposit {
+    let l1_info = TxDeposit {
         source_hash: B256::with_last_byte(1),
         from: Address::ZERO,
         to: TxKind::Call(L1_BLOCK),
@@ -54,7 +71,8 @@ fn attrs_with_l1_info(timestamp: u64) -> reth_optimism_node::payload::OpPayloadA
         ..Default::default()
     };
     let mut attrs = mantle_payload_attributes(timestamp);
-    attrs.0.transactions = Some(vec![deposit.encoded_2718().into()]);
+    attrs.0.transactions =
+        Some(vec![l1_info.encoded_2718().into(), minting_deposit().encoded_2718().into()]);
     attrs
 }
 
@@ -219,30 +237,17 @@ fn quantity(value: &Value) -> u64 {
     .unwrap_or_else(|| panic!("not a quantity: {value}"))
 }
 
-/// Removes the `index` of every log in a callTracer frame and its subcalls, returning the removed
-/// indexes in order.
-fn take_log_indexes(frame: &mut Value) -> Vec<u64> {
-    let mut indexes = Vec::new();
-    if let Some(logs) = frame.get_mut("logs").and_then(Value::as_array_mut) {
-        for log in logs {
-            if let Some(index) = log.as_object_mut().and_then(|log| log.remove("index")) {
-                indexes.push(quantity(&index));
-            }
-        }
-    }
-    if let Some(calls) = frame.get_mut("calls").and_then(Value::as_array_mut) {
-        for call in calls {
-            indexes.extend(take_log_indexes(call));
-        }
-    }
-    indexes
+/// The `index` of every log in a callTracer frame and its subcalls.
+fn log_indexes(frame: &Value) -> Vec<u64> {
+    let logs = frame["logs"].as_array().into_iter().flatten().map(|log| quantity(&log["index"]));
+    let calls = frame["calls"].as_array().into_iter().flatten().flat_map(log_indexes);
+    logs.chain(calls).collect()
 }
 
 /// `debug_traceBlockByNumber` with callTracer returns one entry per transaction, with its hash,
-/// whose result is `debug_traceTransaction`'s for the same transaction (R11). The one difference
-/// is that log indexes run across the block (reth#28592, `set_next_log_index` in upstream's
-/// `trace_block_with`), so they are compared separately, against the receipts' `logIndex`: the
-/// block's system transactions come first and may log too.
+/// whose result is `debug_traceTransaction`'s for the same transaction (R11). Both number logs
+/// across the block, as the receipts' `logIndex` does (reth#28592), counting the logs the protocol
+/// emits for a deposit's `BVM_ETH`: no call emitted those, so the traces don't list them.
 #[tokio::test]
 async fn trace_block_call_tracer_matches_per_transaction_traces() {
     let chain_spec = mantle_test_chain_spec();
@@ -253,7 +258,7 @@ async fn trace_block_call_tracer_matches_per_transaction_traces() {
     with_configured_mantle_node_rpc_opts(
         MantleNode::default(),
         chain_spec,
-        attrs_with_l1_info,
+        attrs_with_deposits,
         TreeConfig::default(),
         None,
         debug_rpc(),
@@ -285,7 +290,7 @@ async fn trace_block_call_tracer_matches_per_transaction_traces() {
                 "one per transaction"
             );
 
-            // Each transaction's `logIndex`es, numbered across the block, from its receipt.
+            // Each transaction's `logIndex`es, from its receipt.
             let receipts: Vec<Value> = client
                 .request("eth_getBlockReceipts", (format!("{number:#x}"),))
                 .await
@@ -304,26 +309,23 @@ async fn trace_block_call_tracer_matches_per_transaction_traces() {
                     .collect()
             };
 
-            let mut call_logs = 0;
-            for hash in &hashes {
-                let mut in_block = entry(&traces, *hash)["result"].clone();
-                let mut alone: Value = client
-                    .request("debug_traceTransaction", (*hash, options.clone()))
+            // Each transaction's `logIndex`es and the log indexes its traces list.
+            let expected: [(B256, &[u64], &[u64]); 4] = [
+                (minting_deposit().tx_hash(), &[0, 1, 2], &[2]),
+                (hashes[0], &[], &[]),
+                (hashes[1], &[3], &[3]),
+                (hashes[2], &[4], &[4]),
+            ];
+            for (hash, in_receipt, in_traces) in expected {
+                let in_block = &entry(&traces, hash)["result"];
+                let alone: Value = client
+                    .request("debug_traceTransaction", (hash, options.clone()))
                     .await
                     .expect("debug_traceTransaction");
-
-                let block_indexes = take_log_indexes(&mut in_block);
-                take_log_indexes(&mut alone);
-                assert_eq!(in_block, alone, "the block trace of {hash} is its own trace");
-
-                // The block trace numbers logs across the block, as the receipts do.
-                let expected = receipt_log_indexes(*hash);
-                assert_eq!(block_indexes, expected, "log indexes of {hash} in the block trace");
-                call_logs += block_indexes.len();
+                assert_eq!(in_block, &alone, "the block trace of {hash} is its own trace");
+                assert_eq!(receipt_log_indexes(hash), in_receipt, "`logIndex`es of {hash}");
+                assert_eq!(log_indexes(in_block), in_traces, "log indexes in the traces of {hash}");
             }
-            // The deployment does not log and each call logs once, so the index check above
-            // compared two indexes, the second call's one above the first's.
-            assert_eq!(call_logs, 2, "each call logs once");
         },
     )
     .await;
