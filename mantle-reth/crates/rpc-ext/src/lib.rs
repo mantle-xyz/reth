@@ -7,8 +7,9 @@
 //! - `eth_estimateTotalFee` — the L2 gas fee, the L1 data fee and the operator fee of a transaction
 //! - an `eth_simulateV1` override that rejects simulations crossing the Arsia activation, as
 //!   op-geth does
-//!
-//! `debug_traceBlock*` is upstream reth's.
+//! - with the `js-tracer` feature, `debug_traceBlock*` overrides that apply a JS tracer's `timeout`
+//!   to each transaction, as `debug_traceTransaction` does (the `debug_trace` module); requests
+//!   without a JS tracer go to upstream reth's `DebugApi` unchanged
 //!
 //! # Preconfirmation types
 //!
@@ -22,6 +23,11 @@
     issue_tracker_base_url = "https://github.com/paradigmxyz/reth/issues/"
 )]
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
+
+#[cfg(feature = "js-tracer")]
+pub mod debug_trace;
+#[cfg(feature = "js-tracer")]
+pub use debug_trace::{MantleDebugTrace, MantleDebugTraceApiServer};
 
 pub use mantle_reth_preconf::wire::{
     DynPreconfHandler, PreconfLog, PreconfStatus, PreconfTxEvent, PreconfTxReceipt,

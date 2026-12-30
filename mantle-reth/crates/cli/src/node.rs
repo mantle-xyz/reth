@@ -759,6 +759,23 @@ where
     // Override existing methods only on transports that enable the eth namespace.
     ctx.modules.add_or_replace_if_module_configured(RethRpcModule::Eth, mantle_ext.into_rpc())?;
 
+    // `debug_traceBlock*` with a JS tracer's timeout applied to each transaction, which upstream
+    // reth only applies to `debug_traceTransaction` and `debug_traceCall`; other tracers are served
+    // by upstream's `DebugApi` unchanged. The same three methods upstream registers, replaced only
+    // on transports that enable the debug namespace: `replace_configured` would add them to every
+    // transport. The proofs-history overrides (`proofs_history.rs`) replace other debug methods.
+    #[cfg(feature = "js-tracer")]
+    {
+        let debug_trace = mantle_reth_rpc_ext::MantleDebugTrace::new(
+            ctx.registry.debug_api(),
+            ctx.config().rpc.rpc_max_tracing_requests,
+        );
+        ctx.modules.add_or_replace_if_module_configured(
+            RethRpcModule::Debug,
+            mantle_reth_rpc_ext::MantleDebugTraceApiServer::into_rpc(debug_trace),
+        )?;
+    }
+
     info!(target: "reth::cli", "Mantle RPC extensions registered");
 
     Ok(())

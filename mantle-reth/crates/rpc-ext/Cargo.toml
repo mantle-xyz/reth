@@ -38,11 +38,42 @@ alloy-rpc-types-eth.workspace = true
 # rpc
 jsonrpsee = { workspace = true, features = ["server", "macros"] }
 
+# `debug_traceBlock*` with the JS tracer timeout (`js-tracer` feature)
+reth-rpc = { workspace = true, optional = true }
+reth-evm = { workspace = true, optional = true }
+reth-errors = { workspace = true, optional = true }
+reth-consensus = { workspace = true, optional = true }
+reth-tasks = { workspace = true, optional = true }
+evm2-inspectors = { workspace = true, optional = true }
+alloy-rlp = { workspace = true, optional = true }
+alloy-rpc-types-trace = { workspace = true, optional = true }
+jiff = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["rt", "sync", "time", "macros"] }
+
 # misc
 metrics.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 
+[features]
+# Times out JS tracers in `debug_traceBlock*` (`debug_trace` module). Enabled by
+# `mantle-reth-cli`'s `js-tracer` feature, which turns on JS tracing in reth.
+js-tracer = [
+    "dep:reth-rpc",
+    "dep:reth-evm",
+    "dep:reth-errors",
+    "dep:reth-consensus",
+    "dep:reth-tasks",
+    "dep:evm2-inspectors",
+    "dep:alloy-rlp",
+    "dep:alloy-rpc-types-trace",
+    "dep:jiff",
+    "dep:tokio",
+    "reth-rpc/js-tracer",
+    "evm2-inspectors/js-tracer",
+]
+
 [dev-dependencies]
 # `MantleInsufficientFunds`, the funds check error that eth_estimateTotalFee wraps.
 mantle-reth-eth-api.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "test-util"] }
