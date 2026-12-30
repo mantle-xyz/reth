@@ -256,12 +256,12 @@ pub struct RollupArgs {
     )]
     pub historical_rpc: Option<String>,
 
-    // [MANTLE] Nodes initialised from a state snapshot have no usable blocks up to the anchor.
+    // [MANTLE] The node cannot execute blocks before Arsia, so they are left to op-geth.
     /// First block served from the local database when `--rollup.historicalrpc` is set.
-    /// Requests for earlier blocks go to the historical endpoint.
+    /// Requests for earlier blocks go to the historical endpoint, for the methods it serves.
     ///
-    /// For a database initialised from a state snapshot, this is the block after the snapshot
-    /// anchor. Defaults to 87,370,343 on Mantle mainnet (anchor 87,370,342) and to the Bedrock
+    /// Defaults to the first Arsia block on Mantle mainnet (94,355,444) and Mantle Sepolia
+    /// (36,438,664), because this node cannot execute blocks before Arsia, and to the Bedrock
     /// block on other chains. 0 turns forwarding off.
     #[arg(long = "rollup.historicalrpc.cutoff", value_name = "BLOCK", requires = "historical_rpc")]
     pub historical_rpc_cutoff: Option<u64>,

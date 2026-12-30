@@ -15,6 +15,7 @@ mod get_proof;
 mod historical_rpc;
 mod hoodi_bvm_upgrade;
 mod payload_block_size;
+mod pre_arsia;
 mod preconf_forwarding;
 mod proofs_history;
 mod simulate;

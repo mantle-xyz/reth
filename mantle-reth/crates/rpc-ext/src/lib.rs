@@ -45,13 +45,13 @@ use op_evm2::constants::{GAS_ORACLE_CONTRACT, TOKEN_RATIO_SLOT};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_optimism_evm::extract_l1_info;
 use reth_optimism_forks::OpHardforks;
-use reth_optimism_rpc::SequencerClient;
+use reth_optimism_rpc::{SequencerClient, error::MantlePreArsiaUnsupported};
 use reth_primitives_traits::{AlloyBlockHeader, Block, NodePrimitives};
 use reth_rpc_eth_api::{
     FromEthApiError, FullEthApiTypes, RpcTxReq,
     helpers::{EthApiSpec, EthCall, EthFees, EthState},
 };
-use reth_rpc_eth_types::simulate;
+use reth_rpc_eth_types::{error::ToRpcError, simulate};
 use reth_rpc_server_types::result::invalid_params_rpc_err;
 use reth_storage_api::{
     BlockIdReader, BlockNumReader, BlockReaderIdExt, StateProviderBox, StateProviderFactory,
@@ -631,6 +631,14 @@ where
                     "eth_simulateV1 does not support crossing the Mantle Arsia activation boundary",
                     None::<()>,
                 ));
+            }
+            // Without a crossing, a parent before Arsia means every simulated block is before
+            // it, where op-evm2's executor refuses with an internal error. Answer as `eth_call`
+            // does there instead.
+            if !chain_spec.is_mantle_arsia_active_at_timestamp(parent.timestamp) {
+                debug!(target: "rpc::eth", base_timestamp = parent.timestamp,
+                    "rejecting eth_simulateV1 before the Mantle Arsia activation");
+                return Err(MantlePreArsiaUnsupported.to_rpc_error());
             }
         }
         let blocks = if let Some(context) = context {

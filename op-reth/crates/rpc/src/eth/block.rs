@@ -1,6 +1,8 @@
 //! Loads and formats OP block RPC response.
 
 use crate::{OpEthApi, OpEthApiError, eth::RpcNodeCore};
+use reth_chainspec::ChainSpecProvider;
+use reth_optimism_forks::OpHardforks;
 use reth_rpc_eth_api::{
     FromEvmError, RpcConvert,
     helpers::{EthBlocks, LoadBlock},
@@ -8,7 +10,7 @@ use reth_rpc_eth_api::{
 
 impl<N, Rpc> EthBlocks for OpEthApi<N, Rpc>
 where
-    N: RpcNodeCore,
+    N: RpcNodeCore<Provider: ChainSpecProvider<ChainSpec: OpHardforks>>,
     OpEthApiError: FromEvmError<N::Evm>,
     Rpc: RpcConvert<Primitives = N::Primitives, Error = OpEthApiError>,
 {
@@ -16,7 +18,7 @@ where
 
 impl<N, Rpc> LoadBlock for OpEthApi<N, Rpc>
 where
-    N: RpcNodeCore,
+    N: RpcNodeCore<Provider: ChainSpecProvider<ChainSpec: OpHardforks>>,
     OpEthApiError: FromEvmError<N::Evm>,
     Rpc: RpcConvert<Primitives = N::Primitives, Error = OpEthApiError>,
 {

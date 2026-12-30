@@ -22,7 +22,9 @@ use reth_chainspec::ChainSpecProvider;
 use reth_evm::{EvmEnvFor, database::StateProviderDatabase};
 use reth_optimism_forks::OpHardforks;
 use reth_optimism_rpc::eth::mantle_estimate;
-use reth_primitives_traits::{Block, BlockTy, NodePrimitives, RecoveredBlock, SealedHeader};
+use reth_primitives_traits::{
+    Block, BlockTy, NodePrimitives, RecoveredBlock, SealedHeader, SealedHeaderFor,
+};
 use reth_rpc_eth_api::{
     AsEthApiError, EthApiTypes, FromEthApiError, RpcNodeCore, RpcNodeCoreExt, RpcTxReq,
     helpers::{
@@ -34,7 +36,7 @@ use reth_rpc_eth_types::{
     EthApiError, EthApiSettings, EthStateCache, PendingBlock, StateCacheDb,
     builder::config::PendingBlockKind, cache::db::apply_state_overrides,
 };
-use reth_storage_api::{EvmStateProvider, StateProvider as _};
+use reth_storage_api::{EvmStateProvider, ProviderHeader, StateProvider as _};
 use reth_tasks::{
     Runtime,
     pool::{BlockingTaskGuard, BlockingTaskPool},
@@ -369,6 +371,16 @@ impl<Eth: LoadPendingBlock> LoadPendingBlock for PendingEthApi<Eth> {
     fn pending_block_kind(&self) -> PendingBlockKind {
         self.inner.pending_block_kind()
     }
+    /// The wrapped API's, so its checks apply here too: `OpEthApi` refuses a next block before
+    /// Mantle's Arsia, which upstream's default would not. Nothing calls it on this type yet
+    /// (`eth_callBundle` and `mev_simBundle` run on the node's API); it is defensive.
+    fn next_evm_env_with_overrides(
+        &self,
+        parent: &SealedHeader<ProviderHeader<Self::Provider>>,
+        block_overrides: Option<&BlockOverrides>,
+    ) -> Result<EvmEnvFor<Self::Evm>, Self::Error> {
+        self.inner.next_evm_env_with_overrides(parent, block_overrides)
+    }
 }
 
 impl<Eth: EthCall> LoadState for PendingEthApi<Eth>
@@ -384,6 +396,15 @@ where
         } else {
             self.inner.evm_env_at(at).await
         }
+    }
+
+    /// The wrapped API's, so its checks apply here too: `OpEthApi` refuses a Mantle header
+    /// before Arsia, which upstream's default (`evm_config().evm_env`) would not.
+    fn evm_env_for_header(
+        &self,
+        header: &SealedHeaderFor<Self::Primitives>,
+    ) -> Result<EvmEnvFor<Self::Evm>, Self::Error> {
+        self.inner.evm_env_for_header(header)
     }
 }
 

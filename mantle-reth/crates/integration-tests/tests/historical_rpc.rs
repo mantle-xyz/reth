@@ -21,9 +21,9 @@ use std::sync::{Arc, Mutex};
 
 const HISTORY_RESULT: &str = r#"{"source":"history","gasUsedRatio":[0.0015845666666666667]}"#;
 const HISTORY_FILTER: &str = "0xf11e7";
-const OLD_BLOCK: &str = "0x5352a66"; // C - 1
-const LOCAL_BLOCK: &str = "0x5352a67"; // C = 87,370,343
-const NEXT_BLOCK: &str = "0x5352a68"; // C + 1
+const OLD_BLOCK: &str = "0x59fbff3"; // C - 1
+const LOCAL_BLOCK: &str = "0x59fbff4"; // C = 94,355,444, the first Arsia block
+const NEXT_BLOCK: &str = "0x59fbff5"; // C + 1
 const ADDRESS: &str = "0x4200000000000000000000000000000000000015";
 type Requests = Arc<Mutex<Vec<Vec<Value>>>>;
 

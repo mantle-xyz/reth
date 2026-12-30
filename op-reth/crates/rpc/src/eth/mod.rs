@@ -8,6 +8,8 @@ pub mod transaction;
 
 mod block;
 mod call;
+#[cfg(test)]
+mod mantle_tests;
 pub use call::mantle_estimate;
 mod memory_overlay;
 mod pending_block;
@@ -15,9 +17,10 @@ pub use pending_block::OpPendingEnvBuilder;
 
 use crate::{
     OpEthApiError, SequencerClient,
+    error::MantlePreArsiaUnsupported,
     eth::{receipt::OpReceiptConverter, transaction::OpTxInfoMapper},
 };
-use alloy_consensus::Header;
+use alloy_consensus::{BlockHeader, Header};
 use alloy_primitives::{Bloom, U256};
 use alloy_rpc_types_eth::Filter;
 use eyre::WrapErr;
@@ -29,6 +32,8 @@ use pending_block::unsuperseded_pending_flashblock;
 pub use receipt::{OpReceiptBuilder, OpReceiptFieldsBuilder};
 use reqwest::Url;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks, Hardforks};
+use reth_errors::RethError;
+use reth_evm::{ConfigureEvm, EvmEnvFor};
 use reth_node_api::{FullNodeComponents, FullNodeTypes, HeaderTy, NodeTypes};
 use reth_node_builder::rpc::{EthApiBuilder, EthApiCtx, RpcNodeCoreFor};
 use reth_optimism_evm::ConfigurePostExecEvm;
@@ -37,19 +42,20 @@ use reth_optimism_flashblocks::{
     FlashBlockConsensusClient, FlashBlockRx, FlashBlockService, FlashblockCachedReceipt,
     FlashblocksListeners, PendingBlockRx, PendingFlashBlock, WsFlashBlockStream,
 };
+use reth_optimism_forks::OpHardforks;
 use reth_optimism_primitives::OpTransactionSigned;
-use reth_primitives_traits::{NodePrimitives, SealedHeader};
+use reth_primitives_traits::{NodePrimitives, SealedHeader, SealedHeaderFor};
 use reth_rpc::eth::core::EthApiInner;
 use reth_rpc_eth_api::{
-    EthApiTypes, FromEvmError, FullEthApiServer, RpcConvert, RpcConverter, RpcLog, RpcNodeCore,
-    RpcNodeCoreExt,
+    EthApiTypes, FromEthApiError, FromEvmError, FullEthApiServer, RpcConvert, RpcConverter, RpcLog,
+    RpcNodeCore, RpcNodeCoreExt,
     helpers::{
         EthApiSpec, EthFees, EthState, EthSubscriptions, LoadFee, LoadPendingBlock, LoadState,
         SpawnBlocking, Trace, bal::GetBlockAccessList, pending_block::BuildPendingEnv,
     },
 };
 use reth_rpc_eth_types::{
-    EthApiSettings, EthStateCache, FeeHistoryCache, GasPriceOracle,
+    EthApiError, EthApiSettings, EthStateCache, FeeHistoryCache, GasPriceOracle,
     logs_utils::matching_block_logs_with_tx_hashes,
 };
 use reth_storage_api::{BlockNumReader, ProviderHeader};
@@ -374,7 +380,7 @@ where
 
 impl<N, Rpc> LoadFee for OpEthApi<N, Rpc>
 where
-    N: RpcNodeCore,
+    N: RpcNodeCore<Provider: ChainSpecProvider<ChainSpec: OpHardforks>>,
     OpEthApiError: FromEvmError<N::Evm>,
     Rpc: RpcConvert<Primitives = N::Primitives, Error = OpEthApiError>,
 {
@@ -400,15 +406,46 @@ where
 
 impl<N, Rpc> LoadState for OpEthApi<N, Rpc>
 where
-    N: RpcNodeCore,
+    N: RpcNodeCore<Provider: ChainSpecProvider<ChainSpec: OpHardforks>>,
     Rpc: RpcConvert<Primitives = N::Primitives>,
     Self: LoadPendingBlock,
 {
+    /// Refuses a Mantle header before Arsia ([`MantlePreArsiaUnsupported`]), otherwise as
+    /// upstream's default.
+    ///
+    /// op-evm2 has only Arsia's Mantle rules, so before Arsia `evm_env` picks OP's spec and
+    /// precompiles. `eth_call`, `eth_estimateGas`, `eth_createAccessList`, `eth_callMany`,
+    /// `trace_call`, `trace_callMany` and `debug_traceCall` only take this environment, through
+    /// `evm_env_at` or directly, and would return OP's result; the replaying `trace_*` and
+    /// `debug_trace*` methods for an existing block take it here too.
+    ///
+    /// Not every path does. Raw `debug_traceBlock` and `debug_traceBadBlock` build their
+    /// environment with `evm_config().evm_env` and are refused by op-evm2's block executor in
+    /// `apply_pre_execution_changes`. `eth_callBundle`, `mev_simBundle` and `eth_simulateV1` take
+    /// the next block's environment (`next_evm_env*`): the first two are refused in
+    /// `next_evm_env_with_overrides`, the last in `mantle-reth-rpc-ext`'s override. `pending`
+    /// builds its environment from the pending block, which is after Arsia.
+    fn evm_env_for_header(
+        &self,
+        header: &SealedHeaderFor<Self::Primitives>,
+    ) -> Result<EvmEnvFor<Self::Evm>, Self::Error> {
+        // `N::Provider`'s chain spec: through `Self` the `OpHardforks` bound is not visible.
+        let chain_spec = self.inner.eth_api.provider().chain_spec();
+        if chain_spec.is_mantle() &&
+            !chain_spec.is_mantle_arsia_active_at_timestamp(header.timestamp())
+        {
+            return Err(Self::Error::from_eth_err(EthApiError::other(MantlePreArsiaUnsupported)));
+        }
+        self.evm_config()
+            .evm_env(header)
+            .map_err(RethError::other)
+            .map_err(Self::Error::from_eth_err)
+    }
 }
 
 impl<N, Rpc> EthState for OpEthApi<N, Rpc>
 where
-    N: RpcNodeCore,
+    N: RpcNodeCore<Provider: ChainSpecProvider<ChainSpec: OpHardforks>>,
     Rpc: RpcConvert<Primitives = N::Primitives, Error = OpEthApiError>,
     Self: LoadPendingBlock,
 {
@@ -420,7 +457,7 @@ where
 
 impl<N, Rpc> EthFees for OpEthApi<N, Rpc>
 where
-    N: RpcNodeCore,
+    N: RpcNodeCore<Provider: ChainSpecProvider<ChainSpec: OpHardforks>>,
     OpEthApiError: FromEvmError<N::Evm>,
     Rpc: RpcConvert<Primitives = N::Primitives, Error = OpEthApiError>,
 {
@@ -435,7 +472,7 @@ where
 
 impl<N, Rpc> Trace for OpEthApi<N, Rpc>
 where
-    N: RpcNodeCore,
+    N: RpcNodeCore<Provider: ChainSpecProvider<ChainSpec: OpHardforks>>,
     OpEthApiError: FromEvmError<N::Evm>,
     Rpc: RpcConvert<Primitives = N::Primitives, Error = OpEthApiError, Evm = N::Evm>,
 {
@@ -445,7 +482,7 @@ where
 // op-reth explicitly removes the untested BAL endpoints in `op-reth/crates/node/src/node.rs`.
 impl<N, Rpc> GetBlockAccessList for OpEthApi<N, Rpc>
 where
-    N: RpcNodeCore,
+    N: RpcNodeCore<Provider: ChainSpecProvider<ChainSpec: OpHardforks>>,
     OpEthApiError: FromEvmError<N::Evm>,
     Rpc: RpcConvert<Primitives = N::Primitives, Error = OpEthApiError, Evm = N::Evm>,
 {
