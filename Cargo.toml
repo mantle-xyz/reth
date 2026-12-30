@@ -8,8 +8,7 @@
 # Dependency strategy on this branch:
 #   reth crates    → paradigmxyz/reth tag v2.12.1 (upstream release, 2026-12-08)
 #   evm2           → crates.io 1.0.0 (what reth v2.12.1 pins)
-#   op-evm2 / op-revm / alloy-op-evm / alloy-op-hardforks / op-alloy → mantle-xyz/mantle-v2 branch dev/eip-8141
-#   revm / revm-inspectors → still pinned for the mantle-reth crates that have not moved to evm2 yet
+#   op-evm2 / alloy-op-hardforks / op-alloy → mantle-xyz/mantle-v2 branch dev/eip-8141
 #
 # patches/ holds reth crates vendored from v2.12.1 with a Mantle change (MANTLE_CHANGES.md §3):
 # reth-provider, reth-storage-overlay. The other crates rc2 patched are listed in
@@ -280,32 +279,10 @@ reth-trie = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-trie-common = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
 reth-trie-db = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 
-# ==================== REVM (Mantle fork: mantle-xyz/revm, pinned by tag) ====================
-# Release-line pin: revm family points at the private GHSA fork (embargoed advisory fixes),
-# fixed by rev to keep the pin reproducible. revm-inspectors stays on the public fork below.
-revm = { git = "https://github.com/mantle-xyz/revm", tag = "v120-mantle.1", default-features = false }
-revm-bytecode = { git = "https://github.com/mantle-xyz/revm", tag = "v120-mantle.1", default-features = false }
-revm-database = { git = "https://github.com/mantle-xyz/revm", tag = "v120-mantle.1", default-features = false }
-revm-state = { git = "https://github.com/mantle-xyz/revm", tag = "v120-mantle.1", default-features = false }
-revm-primitives = { git = "https://github.com/mantle-xyz/revm", tag = "v120-mantle.1", default-features = false }
-revm-interpreter = { git = "https://github.com/mantle-xyz/revm", tag = "v120-mantle.1", default-features = false }
-revm-database-interface = { git = "https://github.com/mantle-xyz/revm", tag = "v120-mantle.1", default-features = false }
-revm-inspector = { git = "https://github.com/mantle-xyz/revm", tag = "v120-mantle.1", default-features = false }
-revm-context = { git = "https://github.com/mantle-xyz/revm", tag = "v120-mantle.1", default-features = false }
-revm-context-interface = { git = "https://github.com/mantle-xyz/revm", tag = "v120-mantle.1", default-features = false }
-
-# ==================== REVM-INSPECTORS (Mantle fork: mantle-xyz/revm-inspectors, pinned by tag) ====================
-revm-inspectors = { git = "https://github.com/mantle-xyz/revm-inspectors", tag = "v0.44.3-mantle.1" }
-
-# ==================== ALLOY-EVM (upstream crates.io, no Mantle patches; see mantle-v2#359) ====================
-alloy-evm = { version = "0.39.0", default-features = false }
-
-# ==================== ALLOY-OP-EVM / ALLOY-OP-HARDFORKS (Mantle: mantle-xyz/mantle-v2) ====================
-alloy-op-evm = { git = "https://github.com/mantle-xyz/mantle-v2", branch = "dev/eip-8141", default-features = false }
+# ==================== ALLOY-OP-HARDFORKS (Mantle: mantle-xyz/mantle-v2) ====================
 alloy-op-hardforks = { git = "https://github.com/mantle-xyz/mantle-v2", branch = "dev/eip-8141", default-features = false }
 
-# ==================== OP-REVM (Mantle fork: mantle-xyz/revm, same repo as revm) ====================
-op-revm = { git = "https://github.com/mantle-xyz/mantle-v2", branch = "dev/eip-8141", default-features = false }
+# ==================== EVM2 (crates.io) / OP-EVM2 (Mantle: mantle-xyz/mantle-v2) ====================
 evm2 = { version = "1.0.0", default-features = false }
 evm2-inspectors = { version = "1.0.0", default-features = false }
 op-evm2 = { git = "https://github.com/mantle-xyz/mantle-v2", branch = "dev/eip-8141", default-features = false }
@@ -484,8 +461,8 @@ reth-provider = { path = "patches/reth-provider" }
 reth-storage-overlay = { path = "patches/reth-storage-overlay" }
 
 # ==================== [patch.crates-io] — Force all deps to use our git versions ====================
-# Without this, paradigmxyz/reth uses crates.io revm while we use git revm,
-# creating incompatible duplicate types in the dependency graph.
+# Without this, crates that take these from crates.io would bring a second, incompatible copy of
+# their types into the dependency graph.
 [patch.crates-io]
 # jsonrpsee: reth v2.12.1's in-tree server-only copy, for the mantle-v2 crates that depend on crates.io jsonrpsee.
 jsonrpsee = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
@@ -493,24 +470,7 @@ jsonrpsee-core = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" 
 jsonrpsee-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 jsonrpsee-server = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 jsonrpsee-proc-macros = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
-# revm family: mantle-xyz/revm
-revm = { git = "https://github.com/mantle-xyz/revm", tag = "v120-mantle.1" }
-revm-bytecode = { git = "https://github.com/mantle-xyz/revm", tag = "v120-mantle.1" }
-revm-database = { git = "https://github.com/mantle-xyz/revm", tag = "v120-mantle.1" }
-revm-state = { git = "https://github.com/mantle-xyz/revm", tag = "v120-mantle.1" }
-revm-primitives = { git = "https://github.com/mantle-xyz/revm", tag = "v120-mantle.1" }
-revm-interpreter = { git = "https://github.com/mantle-xyz/revm", tag = "v120-mantle.1" }
-revm-database-interface = { git = "https://github.com/mantle-xyz/revm", tag = "v120-mantle.1" }
-revm-inspector = { git = "https://github.com/mantle-xyz/revm", tag = "v120-mantle.1" }
-revm-context = { git = "https://github.com/mantle-xyz/revm", tag = "v120-mantle.1" }
-revm-context-interface = { git = "https://github.com/mantle-xyz/revm", tag = "v120-mantle.1" }
-# revm-inspectors: mantle-xyz/revm-inspectors
-revm-inspectors = { git = "https://github.com/mantle-xyz/revm-inspectors", tag = "v0.44.3-mantle.1" }
-# op-revm moved out of mantle-xyz/revm into the mantle-v2 workspace when upstream
-# bluealloy dropped crates/op-revm after revm v107.
-op-revm = { git = "https://github.com/mantle-xyz/mantle-v2", branch = "dev/eip-8141" }
-# alloy-op-evm / alloy-op-hardforks: mantle-xyz/mantle-v2 (Mantle version)
-alloy-op-evm = { git = "https://github.com/mantle-xyz/mantle-v2", branch = "dev/eip-8141" }
+# alloy-op-hardforks: mantle-xyz/mantle-v2 (Mantle version)
 alloy-op-hardforks = { git = "https://github.com/mantle-xyz/mantle-v2", branch = "dev/eip-8141" }
 # op-alloy: mantle-xyz/mantle-v2 (Mantle version)
 op-alloy-consensus = { git = "https://github.com/mantle-xyz/mantle-v2", branch = "dev/eip-8141" }

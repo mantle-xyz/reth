@@ -671,9 +671,9 @@ impl PendingBlocks {
         };
 
         if let Some(code) = info.code.as_ref() {
-            // `original_bytes`, not `bytes`: REVM pads bytecode with a trailing
-            // `STOP` for jump-destination analysis, which would make
-            // `EXTCODESIZE` report 1 for an account that holds no code.
+            // `original_bytes`, not `bytes`: evm2 pads bytecode with trailing
+            // zero bytes, which would make `EXTCODESIZE` report a size for an
+            // account that holds no code.
             return Some(code.original_bytes());
         }
         // Accounts loaded from the database arrive with `code: None`, so this
