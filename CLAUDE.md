@@ -60,9 +60,21 @@ race, so `cargo build --workspace` and `cargo build --bin op-reth` produce
 alternated between the two). See rust-lang/cargo#6313 — it may become a hard
 error some day, but today it is only a warning that is easy to scroll past.
 
-Picking up the wrong one fails loudly rather than quietly: upstream's parser has
-no `mantle` chain, so `--chain mantle` is rejected at startup. `MantleChainSpecParser`
-(`mantle`, `mantle-mainnet`, `mantle-sepolia`) lives in `mantle-reth/crates/cli`.
+Picking up the wrong one usually does **not** fail. Both binaries parse `--chain`
+with the same `OpChainSpecParser` (`op-reth/crates/cli/src/chainspec.rs`;
+`MantleChainSpecParser` in `mantle-reth/crates/cli` is only an alias of it), which
+accepts `mantle` (the default), `mantle-mainnet`, `mantle-sepolia` and
+`mantle-hoodi`, among others (OP Superchain chain names, a genesis file path or
+JSON). So upstream's binary starts on `--chain mantle` as a plain `OpNode`,
+quietly without `mantle-reth-cli`'s extensions: no Mantle flashblocks
+(`--flashblocks.*`; upstream's own `--flashblocks-url` consumer is still there),
+no preconf, none of the `mantle-reth-rpc-ext` methods (`eth_estimateTotalFee`,
+`eth_sendRawTransactionWithPreconf`), and no Mantle transaction pool checks
+(`MantleTransactionValidator`): legacy transactions without EIP-155 chain ID
+protection, and legacy `MetaTx` transactions (disabled since `MantleEverest`),
+are accepted into the pool without any error. Only a command line that passes a
+Mantle-only flag (`--preconf.*`, `--flashblocks.*`) is rejected, as an unknown
+argument. Hence: always name the package.
 
 Both Dockerfiles already disambiguate via `--manifest-path`; the root
 `DockerfileOp` is the one that builds the shipped binary.

@@ -9,9 +9,10 @@ default:
 all: build test-e2e-sysgo
 
 # Build op-reth (release)
+# [MANTLE] Two workspace members declare an `op-reth` binary; name the shipped one's package.
 build:
   @echo "Building op-reth binary..."
-  cd .. && cargo build --release --bin op-reth
+  cd .. && cargo build --release -p mantle-reth-cli --bin op-reth
 
 # Build smart contract artifacts with Foundry
 build-contracts:

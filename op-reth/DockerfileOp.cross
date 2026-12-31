@@ -1,7 +1,12 @@
 # This image is meant to enable cross-architecture builds.
 # It assumes the reth binary has already been compiled for `$TARGETPLATFORM` and is
 # locatable in `./dist/bin/$TARGETARCH`
-FROM --platform=$TARGETPLATFORM ubuntu:22.04
+# [MANTLE] The root Cross.toml compiles x86_64 and aarch64 on ubuntu:24.04 (glibc 2.39), so the
+# runtime must have at least that glibc; it matches the root DockerfileOp's runtime.
+FROM --platform=$TARGETPLATFORM ubuntu:24.04
+
+# [MANTLE] TLS to `--rollup.sequencer` / `--rollup.historicalrpc` reads the system certificate store.
+RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
 
 LABEL org.opencontainers.image.source=https://github.com/mantle-xyz/reth
 LABEL org.opencontainers.image.licenses="MIT OR Apache-2.0"

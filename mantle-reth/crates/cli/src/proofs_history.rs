@@ -46,8 +46,12 @@ macro_rules! install_proofs_history {
         let storage: OpProofsStorage<Arc<_>> = $mdbx.into();
         let storage_exec = storage.clone();
 
-        let RollupArgs { proofs_history_window, proofs_history_verification_interval, .. } =
-            *$args;
+        let RollupArgs {
+            proofs_history_window,
+            proofs_history_verification_interval,
+            proofs_history_prefetch_threads,
+            ..
+        } = *$args;
 
         let sequencer_url = $sequencer_url;
         let sequencer_headers = $sequencer_headers;
@@ -59,6 +63,7 @@ macro_rules! install_proofs_history {
                 Ok(OpProofsExEx::builder(exex_context, storage_exec)
                     .with_proofs_history_window(proofs_history_window.window)
                     .with_verification_interval(proofs_history_verification_interval)
+                    .with_prefetch_threads(proofs_history_prefetch_threads as usize)
                     .build()
                     .run()
                     .boxed())
@@ -91,9 +96,12 @@ macro_rules! install_proofs_history {
                     ctx.node().evm_config().clone(),
                 );
                 // After the Mantle hook: the sidecar's overrides go on last, so that they win over
-                // methods of the same name. The debug overrides only go where the debug namespace
-                // is enabled: `replace_configured` would add them to every transport.
-                ctx.modules.replace_configured(api_ext.into_rpc())?;
+                // methods of the same name. Each override only goes where its namespace is
+                // enabled: `replace_configured` would add it to every transport.
+                ctx.modules.add_or_replace_if_module_configured(
+                    reth_rpc_builder::RethRpcModule::Eth,
+                    api_ext.into_rpc(),
+                )?;
                 // The auth port serves `eth_getProof` regardless of the module selection
                 // (reth's `EngineEthApi`), bounded by `--rpc.eth-proof-window` and blind to the
                 // sidecar. op-node with `--fetch-withdrawal-root-from-state` asks it there.

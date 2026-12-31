@@ -10,7 +10,7 @@ use alloy_rlp::Encodable;
 use alloy_rpc_types_debug::ExecutionWitness;
 use alloy_rpc_types_engine::PayloadId;
 use evm2::evm::{CacheDB, Db, DynDatabase};
-use mantle_reth_block_size::{BlockSizeBudget, RawSizeAdmission};
+use mantle_reth_block_size::{BlockSizeBudget, BlockSizeError, RawSizeAdmission};
 use op_alloy_consensus::{
     ParsedPostExecPayload, PostExecPayloadValidationError, SDMGasEntry, TxPostExec,
     build_post_exec_tx, parse_post_exec_payload_from_transactions, total_gas_refund,
@@ -578,9 +578,17 @@ pub fn is_invalid_derived_payload_error(err: &PayloadBuilderError) -> bool {
             e.downcast_ref::<BlockExecutionError>().is_some_and(is_invalid_payload_error)
         }
         // An undecodable, blob or unrecoverable transaction, or a malformed `0x7D`.
+        //
+        // [MANTLE] Or a block over the EIP-7934 size limit (from Limb). op-geth builds it and
+        // rejects it at `engine_newPayload` with `ErrBlockOversized`, which makes the rollup node
+        // derive a deposits-only block from Arsia (Holocene on Mantle); `-38003` here leads to the
+        // same block. Before Arsia the rollup node handles the two errors differently, which
+        // does not apply: op-evm2 does not execute Mantle blocks before Arsia, so the node starts
+        // from Arsia's data and derives no block before it.
         PayloadBuilderError::Other(e) => {
             e.is::<alloy_rlp::Error>() ||
                 e.is::<PostExecPayloadValidationError>() ||
+                e.is::<BlockSizeError>() ||
                 e.downcast_ref::<OpPayloadBuilderError>()
                     .is_some_and(is_invalid_op_payload_error)
         }

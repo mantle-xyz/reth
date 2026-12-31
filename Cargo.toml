@@ -451,6 +451,7 @@ url = "2.5.8"
 criterion = { package = "codspeed-criterion-compat", version = "2.10" }
 crossbeam-channel = "0.5.13"
 libc = "0.2"
+libproc = "0.14"
 rustls = { version = "0.23", default-features = false }
 tar = "0.4.44"
 

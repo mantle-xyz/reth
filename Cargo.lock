@@ -5544,6 +5544,7 @@ dependencies = [
  "futures",
  "futures-util",
  "jsonrpsee",
+ "libproc",
  "mantle-reth-block-size",
  "mantle-reth-chainspec",
  "mantle-reth-cli",

@@ -490,11 +490,19 @@ pub async fn launch_node(
                     ctx.node().task_executor().clone(),
                     ctx.node().evm_config().clone(),
                 );
-                let eth_replaced = ctx.modules.replace_configured(api_ext.into_rpc())?;
+                // [MANTLE] Each override only goes where its namespace is enabled, as upstream
+                // ethereum-optimism/optimism c943e63fda: `replace_configured` would add it to
+                // every transport.
+                ctx.modules
+                    .add_or_replace_if_module_configured(RethRpcModule::Eth, api_ext.into_rpc())?;
+                // The auth port serves `eth_getProof` regardless of the module selection.
                 let auth_eth_replaced =
                     ctx.auth_module.replace_auth_methods(auth_api_ext.into_rpc())?;
-                let debug_replaced = ctx.modules.replace_configured(debug_ext.into_rpc())?;
-                info!(target: "reth::cli", eth_replaced, auth_eth_replaced, debug_replaced, "Proofs-history RPC overrides installed");
+                ctx.modules.add_or_replace_if_module_configured(
+                    RethRpcModule::Debug,
+                    debug_ext.into_rpc(),
+                )?;
+                info!(target: "reth::cli", auth_eth_replaced, "Proofs-history RPC overrides installed");
                 Ok(())
             })
     } else {

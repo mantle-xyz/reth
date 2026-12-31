@@ -197,3 +197,38 @@ async fn fill_transaction_derives_max_fee_from_priority_fee() {
     })
     .await;
 }
+
+/// The gas limit is estimated with `eth_estimateGas`'s funds checks: a caller that cannot pay
+/// for 21,000 gas at its `maxFeePerGas` gets op-geth's `gas required exceeds allowance`, as
+/// from `eth_estimateGas` on the same block, rather than a transaction it cannot pay for.
+/// Without the checks, a transfer is filled with 21,000 gas whatever the balance.
+#[tokio::test]
+async fn fill_transaction_estimate_runs_the_funds_checks() {
+    with_rpc_client(|client| async move {
+        // `FROM` holds 1e24 wei: at a fee cap of 1e20 it can pay for 10,000 gas. Upstream's
+        // estimate divides by the effective price instead, far below the cap.
+        let request = serde_json::json!({
+            "from": FROM,
+            "to": TO,
+            "maxFeePerGas": "0x56bc75e2d63100000",
+            "maxPriorityFeePerGas": "0x1",
+        });
+
+        let estimate: Result<Value, _> = client
+            .request("eth_estimateGas", vec![request.clone(), serde_json::json!("pending")])
+            .await;
+        let estimate =
+            estimate.expect_err("eth_estimateGas must reject a caller that cannot pay for the gas");
+        let fill: Result<Value, _> = client.request("eth_fillTransaction", vec![request]).await;
+        let fill =
+            fill.expect_err("eth_fillTransaction must reject a caller that cannot pay for the gas");
+
+        let estimate = estimate.to_string();
+        assert!(
+            estimate.contains("gas required exceeds allowance"),
+            "unexpected eth_estimateGas error: {estimate}"
+        );
+        assert_eq!(fill.to_string(), estimate, "eth_fillTransaction and eth_estimateGas differ");
+    })
+    .await;
+}

@@ -170,6 +170,152 @@ async fn proofs_history_serves_auth_port_get_proof() {
     .await;
 }
 
+/// The sidecar's `eth_getProof` only goes on the transports whose module selection enables `eth`.
+///
+/// Here HTTP serves `net,web3` and WS serves `eth`. reth does not put `eth_getProof` on HTTP, and
+/// neither must the proofs-history hook. On WS the method is the sidecar's: genesis is two blocks
+/// below the tip, outside reth's own `--rpc.eth-proof-window` (0), and only the sidecar answers it.
+#[tokio::test]
+async fn proofs_history_get_proof_follows_module_selection() {
+    let sidecar = tempfile::tempdir().expect("tempdir");
+    let sidecar_path = sidecar.path().join("proofs");
+
+    let args = RollupArgs {
+        proofs_history: true,
+        history: ProofsHistoryStorageArgs {
+            storage_path: Some(sidecar_path.clone()),
+            storage_version: Some(ProofsStorageVersion::V2),
+        },
+        ..Default::default()
+    };
+
+    // Different modules need their own WS port.
+    let ws_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut rpc = RpcServerArgs::default()
+        .with_unused_ports()
+        .with_http()
+        .with_http_api("net,web3".parse().unwrap())
+        .with_ws()
+        .with_ws_api("eth".parse().unwrap());
+    rpc.ws_port = ws_port.local_addr().unwrap().port();
+    drop(ws_port);
+    rpc.rpc_eth_proof_window = 0;
+    with_configured_mantle_node_rpc_opts(
+        MantleNode::default(),
+        mantle_test_chain_spec(),
+        mantle_payload_attributes,
+        TreeConfig::default(),
+        Some((args, sidecar_path)),
+        rpc,
+        async |node, client| {
+            let mut node = node;
+            for _ in 0..2 {
+                let block = node.advance_block().await.expect("mine block");
+                node.sync_to(block.block().hash()).await.expect("settle block");
+            }
+            let params = (Address::ZERO, Vec::<String>::new(), "0x0");
+
+            let error = client
+                .request::<_, Value>("eth_getProof", params.clone())
+                .await
+                .expect_err("eth is not enabled on HTTP");
+            assert!(
+                matches!(&error, RpcError::ErrorResp(error) if error.code == -32601),
+                "eth_getProof must not be registered on HTTP: {error:?}"
+            );
+
+            let ws = node.inner.rpc_server_handle().ws_client().await.expect("ws client");
+            let proof: Value = ws.request("eth_getProof", params).await.unwrap_or_else(|error| {
+                panic!(
+                    "WS eth_getProof below the proof window must be served from the sidecar, got \
+                     {error:?}"
+                )
+            });
+            assert!(proof["accountProof"].is_array(), "expected an account proof back");
+        },
+    )
+    .await;
+}
+
+/// `--proofs-history.prefetch-threads` reaches the ExEx.
+///
+/// With a non-zero value the ExEx's engine spawns a `proofs-prefetch` thread that warms the
+/// sidecar's pages; with 0, the default, it spawns none. No other test sets the flag, so the
+/// thread showing up in this process means this node's ExEx got the value.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn proofs_history_passes_prefetch_threads() {
+    const PREFETCH_THREAD: &str = "proofs-prefetch";
+
+    let sidecar = tempfile::tempdir().expect("tempdir");
+    let sidecar_path = sidecar.path().join("proofs");
+
+    let args = RollupArgs {
+        proofs_history: true,
+        proofs_history_prefetch_threads: 2,
+        history: ProofsHistoryStorageArgs {
+            storage_path: Some(sidecar_path.clone()),
+            storage_version: Some(ProofsStorageVersion::V2),
+        },
+        ..Default::default()
+    };
+
+    with_configured_mantle_node_opts(
+        MantleNode::default(),
+        mantle_test_chain_spec(),
+        mantle_payload_attributes,
+        TreeConfig::default(),
+        Some((args, sidecar_path)),
+        async |_node, _client| {
+            // The ExEx starts its engine shortly after launch, not before it.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !thread_names().iter().any(|name| name == PREFETCH_THREAD) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no {PREFETCH_THREAD} thread: --proofs-history.prefetch-threads did not reach \
+                     the ExEx"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        },
+    )
+    .await;
+}
+
+/// The names of this process's threads.
+#[cfg(target_os = "linux")]
+fn thread_names() -> Vec<String> {
+    std::fs::read_dir("/proc/self/task")
+        .expect("list /proc/self/task")
+        .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("comm")).ok())
+        .map(|name| name.trim_end().to_owned())
+        .collect()
+}
+
+/// The names of this process's threads.
+#[cfg(target_os = "macos")]
+fn thread_names() -> Vec<String> {
+    use libproc::{
+        proc_pid::{ListThreads, listpidinfo, pidinfo},
+        task_info::TaskAllInfo,
+        thread_info::ThreadInfo,
+    };
+
+    let pid = std::process::id() as i32;
+    let count = pidinfo::<TaskAllInfo>(pid, 0).expect("task info").ptinfo.pti_threadnum;
+    // Room for threads started since the count was read.
+    listpidinfo::<ListThreads>(pid, count as usize * 2)
+        .expect("list threads")
+        .into_iter()
+        .filter_map(|thread| pidinfo::<ThreadInfo>(pid, thread).ok())
+        .map(|info| {
+            let name: Vec<u8> =
+                info.pth_name.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+            String::from_utf8_lossy(&name).into_owned()
+        })
+        .collect()
+}
+
 /// Regression: enabling `--proofs-history` must not drop the Mantle RPC extensions.
 ///
 /// reth keeps a single `extend_rpc_modules` hook slot. The proofs-history wiring installs its own

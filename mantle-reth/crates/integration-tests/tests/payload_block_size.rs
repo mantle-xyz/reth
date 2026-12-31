@@ -38,7 +38,8 @@ use reth_chainspec::{EthChainSpec, ForkCondition};
 use reth_consensus::Consensus;
 use reth_e2e_test_utils::{NodeHelperType, transaction::TransactionTestContext, wallet::Wallet};
 use reth_node_api::{
-    BuiltPayload, PayloadAttributes, PayloadBuilderError, PayloadKind, TreeConfig,
+    BeaconForkChoiceUpdateError, BuiltPayload, PayloadAttributes, PayloadBuilderError, PayloadKind,
+    TreeConfig,
 };
 use reth_optimism_chainspec::OpChainSpec;
 use reth_optimism_consensus::OpBeaconConsensus;
@@ -493,44 +494,57 @@ async fn mandatory_case(preconf: bool, count: usize) {
         TreeConfig::default(),
         move |mut node, _| async move {
             let attrs = mandatory_attributes(&mut node, &txs);
-            let result =
-                if preconf { build(&mut node, attrs).await } else { build_normal(&node, attrs) };
             if count == 78 {
-                let err = result.expect_err(
-                    "oversized mandatory attributes must fail before publishing an executed \
-                     payload",
-                );
-                if preconf {
-                    // The preconf job reports a build task that exited without
-                    // a payload as `MissingPayload` and keeps the cause in the
-                    // log, so the cause can only be pinned on the ordinary
-                    // builder's leg below. What is pinned here is the safety
-                    // property both legs share: nothing was published.
-                    assert!(
-                        matches!(err, PayloadBuilderError::MissingPayload),
-                        "the build must end with no payload; got: {err}"
+                // Derived attributes are built at `engine_forkchoiceUpdated`, with or without
+                // preconf, and a block over the cap makes them invalid: `-38003`, after which the
+                // rollup node derives a deposits-only block, as with op-geth, which rejects the
+                // block at `engine_newPayload` instead.
+                let refused = node
+                    .inner
+                    .add_ons_handle
+                    .beacon_engine_handle
+                    .fork_choice_updated(
+                        node.current_forkchoice_state().unwrap(),
+                        Some(attrs.clone()),
+                    )
+                    .await;
+                match refused {
+                    Err(BeaconForkChoiceUpdateError::PayloadJob(
+                        err @ PayloadBuilderError::InvalidAttributes(_),
+                    )) => assert!(
+                        err.to_string().contains("exceeds maximum"),
+                        "the refusal must be the final block-size check rather than any other \
+                         build failure; got: {err}"
+                    ),
+                    other => panic!("oversized derived attributes must be invalid; got {other:?}"),
+                }
+                if !preconf {
+                    let err = build_normal(&node, attrs).expect_err(
+                        "oversized mandatory attributes must fail before publishing an executed \
+                         payload",
                     );
-                } else {
                     assert!(
                         err.to_string().contains("exceeds maximum"),
                         "the refusal must be the final block-size check rather than any other \
                          build failure; got: {err}"
                     );
                 }
-            } else {
-                let payload = result.expect("legal mandatory attributes");
-                assert_eq!(payload.block().body().transactions.len(), count);
-                assert!(
-                    payload.block().rlp_length() > PACKING_TARGET,
-                    "fixture must exceed optional packing target"
-                );
-                assert_valid_size(&node, &payload);
-                eprintln!(
-                    "{} mandatory block: {count} txs / {} RLP bytes",
-                    if preconf { "preconf" } else { "normal" },
-                    payload.block().rlp_length()
-                );
+                return;
             }
+            let result =
+                if preconf { build(&mut node, attrs).await } else { build_normal(&node, attrs) };
+            let payload = result.expect("legal mandatory attributes");
+            assert_eq!(payload.block().body().transactions.len(), count);
+            assert!(
+                payload.block().rlp_length() > PACKING_TARGET,
+                "fixture must exceed optional packing target"
+            );
+            assert_valid_size(&node, &payload);
+            eprintln!(
+                "{} mandatory block: {count} txs / {} RLP bytes",
+                if preconf { "preconf" } else { "normal" },
+                payload.block().rlp_length()
+            );
         },
     )
     .await;
