@@ -2,7 +2,9 @@
 //! whose arithmetic is tested in that crate, and of pool transactions below the base fee.
 
 use super::{ExecutionInfo, OpPayloadBuilderCtx, RethPayloadTransactions};
-use crate::{OpPayloadBuilderAttributes, config::OpBuilderConfig};
+use crate::{
+    OpPayloadBuilderAttributes, config::OpBuilderConfig, is_invalid_derived_payload_error,
+};
 use alloy_consensus::{
     Header, SignableTransaction, TxEip1559,
     transaction::{Recovered, TxHashRef},
@@ -18,6 +20,7 @@ use reth_optimism_chainspec::{OpChainSpec, OpChainSpecBuilder};
 use reth_optimism_evm::OpEvmConfig;
 use reth_optimism_primitives::{OpPrimitives, OpTransactionSigned};
 use reth_optimism_txpool::OpPooledTransaction;
+use reth_payload_builder_primitives::PayloadBuilderError;
 use reth_payload_util::PayloadTransactionsFixed;
 use reth_primitives_traits::SealedHeader;
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
@@ -133,6 +136,21 @@ fn included_by(
         .expect("builder finishes")
         .block;
     block.into_block().body.transactions.iter().map(|tx| *TxHashRef::tx_hash(tx)).collect()
+}
+
+/// A derived block over the size limit makes its attributes invalid (`-38003`), so the rollup node
+/// derives a deposits-only block, rather than a node-local failure that is retried forever.
+#[test]
+fn a_block_over_the_size_limit_is_an_invalid_derived_payload() {
+    let budget = BlockSizeBudget::new(true, true, 1, false);
+    assert!(budget.validate_final_rlp_length(BLOCK_SIZE_PACKING_TARGET).is_ok());
+
+    // As `OpBuilder::build` reports it.
+    let err = budget
+        .validate_final_rlp_length(usize::MAX)
+        .map_err(PayloadBuilderError::other)
+        .expect_err("a block over the limit fails");
+    assert!(is_invalid_derived_payload_error(&err), "{err:?}");
 }
 
 #[test]
