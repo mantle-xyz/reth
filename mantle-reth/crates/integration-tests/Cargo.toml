@@ -155,3 +155,7 @@ alloy-transport-ws = { workspace = true }
 reth-node-metrics.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt"] }
+
+# The prefetch-threads test lists this process's thread names; Linux reads them from `/proc`.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+libproc.workspace = true
