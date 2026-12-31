@@ -9,6 +9,7 @@ use reth_rpc_eth_api::{
     helpers::{Call, EthCall, LoadPendingBlock, LoadState, SpawnBlocking, estimate::EstimateCall},
 };
 use reth_rpc_eth_types::EthApiError;
+use reth_storage_api::StateProvider;
 
 pub mod mantle_estimate;
 #[cfg(test)]
@@ -20,8 +21,20 @@ where
     OpEthApiError: FromEvmError<N::Evm>,
     Rpc: RpcConvert<Primitives = N::Primitives, Error = OpEthApiError, Evm = N::Evm>,
 {
+}
+
+impl<N, Rpc> EstimateCall for OpEthApi<N, Rpc>
+where
+    N: RpcNodeCore<Provider: ChainSpecProvider<ChainSpec: OpHardforks>>,
+    OpEthApiError: FromEvmError<N::Evm>,
+    Rpc: RpcConvert<Primitives = N::Primitives, Error = OpEthApiError, Evm = N::Evm>,
+{
     /// `[MANTLE]` Upstream's estimate between op-geth's checks of the caller's balance, see the
     /// module `mantle_estimate`.
+    ///
+    /// Overridden here rather than in `EthCall`: `eth_fillTransaction` and `eth_sendTransaction`
+    /// call `EstimateCall::estimate_gas_at` directly, and `EthCall`'s default (`eth_estimateGas`)
+    /// forwards to it, so all three run the checks.
     async fn estimate_gas_at(
         &self,
         mut request: RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>,
@@ -63,9 +76,28 @@ where
         }
         mantle_estimate::limit_gas(request.as_mut(), allowance, self.call_gas_limit());
 
-        let estimate = EstimateCall::estimate_gas_at(self, request.clone(), at, overrides)
+        // Upstream's default `EstimateCall::estimate_gas_at`.
+        let estimate = async {
+            let permit = self
+                .acquire_owned_blocking_io()
+                .await
+                .map_err(|_| EthApiError::InternalEthError)?;
+            let (evm_env, at) = self.evm_env_at(at).await?;
+            let request = request.clone();
+            self.spawn_blocking_io_with_state(at, move |this, state| {
+                let _permit = permit;
+                EstimateCall::estimate_gas_with(
+                    &this,
+                    evm_env,
+                    request,
+                    state.into_evm_state_provider(),
+                    overrides,
+                )
+            })
             .await
-            .map_err(mantle_estimate::out_of_gas_as_op_geth)?;
+        }
+        .await
+        .map_err(mantle_estimate::out_of_gas_as_op_geth)?;
 
         if let Some((funds, fee_cap)) = funds {
             let chain_spec = self.provider().chain_spec();
@@ -74,14 +106,6 @@ where
         }
         Ok(estimate)
     }
-}
-
-impl<N, Rpc> EstimateCall for OpEthApi<N, Rpc>
-where
-    N: RpcNodeCore<Provider: ChainSpecProvider<ChainSpec: OpHardforks>>,
-    OpEthApiError: FromEvmError<N::Evm>,
-    Rpc: RpcConvert<Primitives = N::Primitives, Error = OpEthApiError, Evm = N::Evm>,
-{
 }
 
 impl<N, Rpc> Call for OpEthApi<N, Rpc>

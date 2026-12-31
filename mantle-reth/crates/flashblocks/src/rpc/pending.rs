@@ -480,8 +480,9 @@ where
         state: S,
         overrides: EvmOverrides,
     ) -> Result<U256, Self::Error> {
-        // The inner estimator is #318's empty override, upstream v2.12.1's estimate. #318's
-        // checks before and after it run around this in `estimate_gas_with_funds_checks`.
+        // The inner estimator is upstream v2.12.1's: `OpEthApi` overrides `estimate_gas_at`
+        // only. #318's checks before and after it run around this in
+        // `estimate_gas_with_funds_checks`.
         self.inner.estimate_gas_with(env, request, state, overrides)
     }
 }

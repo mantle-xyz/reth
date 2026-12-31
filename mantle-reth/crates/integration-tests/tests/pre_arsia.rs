@@ -63,6 +63,14 @@ async fn requests_before_arsia_are_refused_via_rpc() {
             let unfunded =
                 json!({ "from": EMPTY, "to": FUNDED, "value": "0x1", "maxFeePerGas": "0x3b9aca00" });
             refused(&client, "eth_estimateGas", json!([unfunded, "latest"])).await;
+            // `eth_fillTransaction` estimates its gas limit on `pending` with `eth_estimateGas`'s
+            // checks, so it fails as `eth_estimateGas` on `pending`. `pending` skips the pre-Arsia
+            // refusal: its environment assumes, as in production, that the node's own next block is
+            // after Arsia. This chain never reaches Arsia, so this only checks the two errors match.
+            let estimate =
+                client.request::<_, Value>("eth_estimateGas", json!([unfunded, "pending"])).await;
+            let fill = client.request::<_, Value>("eth_fillTransaction", json!([unfunded])).await;
+            assert_eq!(fill.unwrap_err().to_string(), estimate.unwrap_err().to_string());
 
             // No crossing, so not the override's op-geth message, nor op-evm2's internal error.
             let simulate = json!({ "blockStateCalls": [{ "calls": [call] }] });
